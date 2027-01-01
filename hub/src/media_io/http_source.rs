@@ -325,10 +325,10 @@ impl MediaByteSource for HttpByteSource {
             }
             let capped_len = len.min(MAX_SINGLE_RANGE_READ_BYTES);
             let meta = self.metadata().await?;
-            if let Some(total) = meta.total_size {
-                if offset >= total {
-                    return Ok(Vec::new());
-                }
+            if let Some(total) = meta.total_size
+                && offset >= total
+            {
+                return Ok(Vec::new());
             }
             let desired_end = match meta.total_size {
                 Some(total) => offset

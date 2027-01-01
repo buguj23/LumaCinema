@@ -642,6 +642,70 @@ void testNativeSdrIccAndDebandContract() {
     ctrl.setNativeVideoEngineEnabled(false);
 }
 
+void testMidQueueShuffleEofTraversal() {
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Created temporary directory for shuffle EOF test");
+
+    const QString t0 = tmp.filePath(QStringLiteral("01_alpha.wav"));
+    const QString t1 = tmp.filePath(QStringLiteral("02_beta.wav"));
+    const QString t2 = tmp.filePath(QStringLiteral("03_gamma.wav"));
+    const QString t3 = tmp.filePath(QStringLiteral("04_delta.wav"));
+    expect(writeSilentWav(t0, 350) && writeSilentWav(t1, 350)
+               && writeSilentWav(t2, 350) && writeSilentWav(t3, 350),
+           "Generated four short silent WAV fixtures for shuffle EOF traversal");
+
+    PipeWireController pipewire(nullptr);
+    AudioCapabilitySnapshot nullCaps;
+    nullCaps.pipewireAvailable = false;
+    nullCaps.alsaAvailable = false;
+    pipewire.outputArbiter()->setCapabilities(nullCaps);
+
+    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
+    ctrl.ensureInitialized();
+    expect(ctrl.rawHandle() != nullptr, "MpvPlayerController initialized for shuffle EOF test");
+    mpv_set_option_string(ctrl.rawHandle(), "ao", "null");
+    mpv_set_option_string(ctrl.rawHandle(), "audio-display", "no");
+
+    // Deterministic RNG=0 produces shuffle bag [0, 2, 3, 1] when starting at mid-queue index 0.
+    ctrl.setQueueShuffleRng([](int) { return 0; });
+    ctrl.setAutoPlayNext(true);
+    ctrl.setQueueLoopMode(QStringLiteral("shuffle"));
+    ctrl.setQueue({t0, t1, t2, t3},
+                  {QStringLiteral("Alpha"), QStringLiteral("Beta"), QStringLiteral("Gamma"), QStringLiteral("Delta")},
+                  0);
+    expect(ctrl.hasNextInQueue(), "Shuffle mode reports hasNextInQueue() == true");
+    expect(ctrl.nextQueueTitle() == QStringLiteral("Gamma"),
+           "Shuffle mode nextQueueTitle() previews shuffled next track (Gamma), not linear track (Beta)");
+
+    ctrl.loadMedia(t0, 0.0, QStringLiteral("Alpha"));
+
+    // Mid-queue EOF on index 0 must advance to index 2 (Gamma), NOT sequential index 1 (Beta)
+    const bool shuffledToGamma = waitForCondition([&]() {
+        return ctrl.queueIndex() == 2 && ctrl.currentPath() == t2;
+    }, 6000);
+    expect(shuffledToGamma,
+           "Mid-queue EOF in shuffle mode advances 0 -> 2 (Gamma) instead of falling back to sequential 0 -> 1");
+
+    const bool shuffledToDelta = waitForCondition([&]() {
+        return ctrl.queueIndex() == 3 && ctrl.currentPath() == t3;
+    }, 6000);
+    expect(shuffledToDelta, "Shuffle EOF continues full-cycle traversal to index 3 (Delta)");
+
+    const bool shuffledToBeta = waitForCondition([&]() {
+        return ctrl.queueIndex() == 1 && ctrl.currentPath() == t1;
+    }, 6000);
+    expect(shuffledToBeta, "Shuffle EOF completes full-cycle coverage at index 1 (Beta)");
+
+    // Next EOF crosses cycle boundary: must NOT repeat index 1 (Beta)
+    const bool crossedCycleWithoutRepeat = waitForCondition([&]() {
+        return ctrl.queueIndex() != 1 && ctrl.currentPath() != t1;
+    }, 6000);
+    expect(crossedCycleWithoutRepeat,
+           "Shuffle EOF crosses cycle boundary without immediate back-to-back repeat");
+
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -653,6 +717,7 @@ int main(int argc, char **argv) {
     testExternalPrimaryAndSecondarySubtitles();
     testSingleFileLoadClearsOldQueue();
     testNativeSdrIccAndDebandContract();
+    testMidQueueShuffleEofTraversal();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

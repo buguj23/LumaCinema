@@ -19,7 +19,6 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
-#include <QRandomGenerator>
 #include <QGuiApplication>
 #include <QImage>
 #include <QScreen>
@@ -1543,6 +1542,7 @@ void MpvPlayerController::setQueue(const QStringList &paths,
         m_queueLogicalPaths.append(i < logicalPaths.size() ? logicalPaths[i] : QString());
     }
     m_queueIndex = std::clamp(startIndex, -1, static_cast<int>(paths.size()) - 1);
+    m_queuePolicy.onQueueReset(static_cast<int>(m_queuePaths.size()), m_queueIndex);
     m_queueLoadPending = (m_queueIndex >= 0 && !m_queuePaths.isEmpty());
     clearPreQueuedEntries(true);
     if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
@@ -1563,6 +1563,7 @@ void MpvPlayerController::resetQueueState() {
     m_queueClipEnds.clear();
     m_queueLogicalPaths.clear();
     m_queueIndex = -1;
+    m_queuePolicy.onQueueReset(0, -1);
     if (hadQueue) {
         emit queueChanged();
     }
@@ -1600,30 +1601,65 @@ bool MpvPlayerController::consumeQueueLoadMatch(const QString &pathOrUrl,
     return false;
 }
 
-bool MpvPlayerController::playNextInQueue() {
-    if (m_queueIndex >= 0 && m_queueIndex + 1 < m_queuePaths.size()) {
-        clearPreQueuedEntries(true);
-        ++m_queueIndex;
-        const QString path = m_queuePaths[m_queueIndex];
-        const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
-        const int sid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
-        const QStringList hdrs = (m_queueIndex < m_queueHeaders.size()) ? m_queueHeaders[m_queueIndex] : QStringList{};
-        const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
-        const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
-        const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
-        m_queueLoadPending = true;
-        emit queueChanged();
-        if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
-            // Remote episode needs live auth header resolution via HubClient before loadMedia!
-            emit queueRemoteItemRequested(path, title, sid);
-            showOsd(QStringLiteral("下一项：%1").arg(title.isEmpty() ? QFileInfo(path).completeBaseName() : title));
-            return true;
-        }
-        loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream, cs, ce, lpath);
-        showOsd(QStringLiteral("下一项：%1").arg(m_mediaTitle));
+void MpvPlayerController::setQueueShuffleRng(QueueTraversalPolicy::BoundedRng rng) {
+    m_queuePolicy.setRng(std::move(rng));
+}
+
+bool MpvPlayerController::playQueueIndexInternal(int index, bool fromPolicy, const QString &osdPrefix) {
+    if (index < 0 || index >= m_queuePaths.size()) {
+        return false;
+    }
+    const QString path = m_queuePaths[index];
+    if (path.trimmed().isEmpty()) {
+        return false;
+    }
+    clearPreQueuedEntries(true);
+    m_queueIndex = index;
+    if (!fromPolicy) {
+        m_queuePolicy.onCurrentIndexSelected(m_queueIndex);
+    }
+    const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
+    const int sid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
+    const QStringList hdrs = (m_queueIndex < m_queueHeaders.size()) ? m_queueHeaders[m_queueIndex] : QStringList{};
+    const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
+    const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
+    const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
+    m_queueLoadPending = true;
+    emit queueChanged();
+    if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
+        // Remote episode needs live auth header resolution via HubClient before loadMedia!
+        emit queueRemoteItemRequested(path, title, sid);
+        const QString prefix = osdPrefix.isEmpty() ? QStringLiteral("切换：%1") : osdPrefix;
+        showOsd(prefix.arg(title.isEmpty() ? QFileInfo(path).completeBaseName() : title));
         return true;
     }
-    return false;
+    loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream, cs, ce, lpath);
+    const QString prefix = osdPrefix.isEmpty() ? QStringLiteral("播放：%1") : osdPrefix;
+    showOsd(prefix.arg(m_mediaTitle));
+    return true;
+}
+
+void MpvPlayerController::handleEndOfFileQueuePolicy() {
+    if (m_endAction == QStringLiteral("loop") || m_queueLoopMode == QStringLiteral("one")) {
+        replayFromStart();
+        return;
+    }
+    if (m_endAction == QStringLiteral("close")) {
+        emit closePlayerRequested();
+        return;
+    }
+    if (!m_autoPlayNext || m_autoPlaySuppressedForCurrent) {
+        return;
+    }
+    m_queuePolicy.advanceForEof(m_queueIndex, [this](int idx) {
+        return playQueueIndexInternal(idx, true, QStringLiteral("下一项：%1"));
+    });
+}
+
+bool MpvPlayerController::playNextInQueue() {
+    return m_queuePolicy.advanceManualNext(m_queueIndex, [this](int idx) {
+        return playQueueIndexInternal(idx, true, QStringLiteral("下一项：%1"));
+    }) >= 0;
 }
 
 bool MpvPlayerController::playPrevInQueue() {
@@ -1634,28 +1670,7 @@ bool MpvPlayerController::playPrevInQueue() {
 }
 
 bool MpvPlayerController::playQueueIndex(int index) {
-    if (index < 0 || index >= m_queuePaths.size()) {
-        return false;
-    }
-    clearPreQueuedEntries(true);
-    m_queueIndex = index;
-    const QString path = m_queuePaths[m_queueIndex];
-    const QString title = (m_queueIndex < m_queueTitles.size()) ? m_queueTitles[m_queueIndex] : QString();
-    const int sid = (m_queueIndex < m_queueSourceIds.size()) ? m_queueSourceIds[m_queueIndex] : 0;
-    const QStringList hdrs = (m_queueIndex < m_queueHeaders.size()) ? m_queueHeaders[m_queueIndex] : QStringList{};
-    const double cs = (m_queueIndex < m_queueClipStarts.size()) ? m_queueClipStarts[m_queueIndex] : 0.0;
-    const double ce = (m_queueIndex < m_queueClipEnds.size()) ? m_queueClipEnds[m_queueIndex] : 0.0;
-    const QString lpath = (m_queueIndex < m_queueLogicalPaths.size()) ? m_queueLogicalPaths[m_queueIndex] : QString();
-    m_queueLoadPending = true;
-    emit queueChanged();
-    if (sid > 0 && hdrs.isEmpty() && !m_isLiveStream) {
-        emit queueRemoteItemRequested(path, title, sid);
-        showOsd(QStringLiteral("切换：%1").arg(title.isEmpty() ? QFileInfo(path).completeBaseName() : title));
-        return true;
-    }
-    loadMedia(path, 0.0, title, hdrs, sid, m_isLiveStream, cs, ce, lpath);
-    showOsd(QStringLiteral("播放：%1").arg(m_mediaTitle));
-    return true;
+    return playQueueIndexInternal(index, false);
 }
 
 void MpvPlayerController::togglePause() {
@@ -2535,13 +2550,10 @@ void MpvPlayerController::setRemoteCacheMB(int mb) {
 }
 
 void MpvPlayerController::setQueueLoopMode(const QString &mode) {
-    QString norm = mode;
-    if (norm != QStringLiteral("off") && norm != QStringLiteral("one")
-        && norm != QStringLiteral("all") && norm != QStringLiteral("shuffle")) {
-        norm = QStringLiteral("off");
-    }
+    const QString norm = QueueTraversalPolicy::normalizeMode(mode);
     if (m_queueLoopMode == norm) return;
     m_queueLoopMode = norm;
+    m_queuePolicy.setMode(norm, m_queueIndex);
     clearPreQueuedEntries(true);
     if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
                        || m_session.phase() == PlaybackSession::Phase::Paused)) {
@@ -2566,6 +2578,7 @@ void MpvPlayerController::removeQueueIndex(int index) {
     } else if (index == m_queueIndex) {
         m_queueIndex = std::min(m_queueIndex, static_cast<int>(m_queuePaths.size()) - 1);
     }
+    m_queuePolicy.onItemRemoved(index, m_queueIndex);
     clearPreQueuedEntries(true);
     if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
                        || m_session.phase() == PlaybackSession::Phase::Paused)) {
@@ -2591,6 +2604,7 @@ void MpvPlayerController::moveQueueItem(int fromIndex, int toIndex) {
     } else if (fromIndex > m_queueIndex && toIndex <= m_queueIndex) {
         ++m_queueIndex;
     }
+    m_queuePolicy.onItemMoved(fromIndex, toIndex);
     clearPreQueuedEntries(true);
     if (hasMedia() && (m_session.phase() == PlaybackSession::Phase::Playing
                        || m_session.phase() == PlaybackSession::Phase::Paused)) {
@@ -3906,8 +3920,8 @@ void MpvPlayerController::setSdrEscapeOverride(bool enabled) {
 }
 
 QString MpvPlayerController::nextQueueTitle() const {
-    if (!hasNextInQueue()) return {};
-    const int idx = m_queueIndex + 1;
+    const int idx = m_queuePolicy.peekNext(m_queueIndex);
+    if (idx < 0 || idx >= m_queuePaths.size()) return {};
     if (idx < m_queueTitles.size() && !m_queueTitles[idx].trimmed().isEmpty()) {
         return m_queueTitles[idx].trimmed();
     }
@@ -4515,6 +4529,7 @@ void MpvPlayerController::commitPreQueuedTransition() {
     emit resumeHintChanged();
     loadSyncedLyrics(req.target);
     m_queueIndex = nextIdx;
+    m_queuePolicy.onCurrentIndexSelected(m_queueIndex);
     m_currentPath = req.safePath;
     m_currentSourceId = req.sourceId;
     m_mediaTitle = req.title;
@@ -4667,6 +4682,9 @@ void MpvPlayerController::drainMpvEvents() {
             if (!ef) break;
             if (ef->reason == MPV_END_FILE_REASON_ERROR) {
                 clearPreQueuedEntries(false);
+                if (m_queueIndex >= 0 && m_queueIndex < m_queuePaths.size()) {
+                    m_queuePolicy.onPlaybackFailed(m_queueIndex);
+                }
                 if (m_hasVideoFrame) {
                     m_hasVideoFrame = false;
                     emit videoFrameChanged();
@@ -4694,21 +4712,7 @@ void MpvPlayerController::drainMpvEvents() {
                     // Pass m_duration (NOT 0.0!) so HubClient & Rust DB reliably mark is_watched = true
                     emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
                 }
-                if (m_endAction == QStringLiteral("loop") || m_queueLoopMode == QStringLiteral("one")) {
-                    replayFromStart();
-                } else if (m_endAction == QStringLiteral("close")) {
-                    emit closePlayerRequested();
-                } else if (m_autoPlayNext && !m_autoPlaySuppressedForCurrent) {
-                    if (!playNextInQueue()) {
-                        if (m_queueLoopMode == QStringLiteral("all") && !m_queuePaths.isEmpty()) {
-                            playQueueIndex(0);
-                        } else if (m_queueLoopMode == QStringLiteral("shuffle") && m_queuePaths.size() > 1) {
-                            int nextIdx = QRandomGenerator::global()->bounded(static_cast<int>(m_queuePaths.size()));
-                            if (nextIdx == m_queueIndex) nextIdx = (nextIdx + 1) % static_cast<int>(m_queuePaths.size());
-                            playQueueIndex(nextIdx);
-                        }
-                    }
-                }
+                handleEndOfFileQueuePolicy();
             }
             break;
         }
@@ -4864,13 +4868,7 @@ void MpvPlayerController::drainMpvEvents() {
                         m_eofReported = true;
                         emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
                     }
-                    if (m_endAction == QStringLiteral("loop") || m_queueLoopMode == QStringLiteral("one")) {
-                        replayFromStart();
-                    } else if (m_endAction == QStringLiteral("close")) {
-                        emit closePlayerRequested();
-                    } else if (m_autoPlayNext && !m_autoPlaySuppressedForCurrent) {
-                        playNextInQueue();
-                    }
+                    handleEndOfFileQueuePolicy();
                 }
                 break;
             case 16:
