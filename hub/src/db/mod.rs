@@ -366,7 +366,10 @@ fn is_bitdepth_badge(s: &str) -> bool {
     matches!(s.to_ascii_uppercase().as_str(), "10-BIT" | "12-BIT")
 }
 
-const READ_POOL_SIZE: usize = 4;
+const READ_POOL_SIZE: usize = 2;
+const WRITE_CACHE_SIZE_KIB: i64 = -8000; // 8 MiB private page cache for writer
+const READ_CACHE_SIZE_KIB: i64 = -4000; // 4 MiB private page cache per reader/slow_reader
+const MMAP_SIZE_BYTES: i64 = 33_554_432; // 32 MiB shared OS page cache mmap
 const SCHEMA_VERSION: i64 = 10;
 pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
 
@@ -595,6 +598,36 @@ impl LibraryDb {
         conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
+    /// Best-effort non-blocking SQLite memory shrink across the write connection, read pool,
+    /// and isolated `slow_reader`. Active queries holding a mutex are skipped so foreground
+    /// reads and background writes are never stalled.
+    pub fn shrink_memory(&self) -> usize {
+        let try_shrink = |mutex: &Mutex<Connection>, role: &str| -> bool {
+            let guard = match mutex.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => recover_poisoned_conn(p, role),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            };
+            guard.execute_batch("PRAGMA shrink_memory;").is_ok()
+        };
+
+        let mut shrunk = 0usize;
+        if try_shrink(&self.conn, "writer") {
+            shrunk += 1;
+        }
+        for reader in self.read_pool.iter() {
+            if try_shrink(reader, "reader") {
+                shrunk += 1;
+            }
+        }
+        if let Some(sr) = self.slow_reader.as_ref()
+            && try_shrink(sr, "slow_reader")
+        {
+            shrunk += 1;
+        }
+        shrunk
+    }
+
     #[cfg(test)]
     pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
         self.secret_store = store;
@@ -662,8 +695,8 @@ impl LibraryDb {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -32000)?; // 32MB page cache
-        conn.pragma_update(None, "mmap_size", 134217728i64)?; // 128MB mmap
+        conn.pragma_update(None, "cache_size", WRITE_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES)?;
 
         #[cfg(unix)]
         if db_path != Path::new(":memory:") {
@@ -1191,8 +1224,8 @@ impl LibraryDb {
                 let _ = rconn.pragma_update(None, "query_only", "ON");
                 let _ = rconn.pragma_update(None, "busy_timeout", 5000);
                 let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
-                let _ = rconn.pragma_update(None, "cache_size", -16000);
-                let _ = rconn.pragma_update(None, "mmap_size", 134217728i64);
+                let _ = rconn.pragma_update(None, "cache_size", READ_CACHE_SIZE_KIB);
+                let _ = rconn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES);
             };
             for _ in 0..READ_POOL_SIZE {
                 if let Ok(rconn) = Connection::open_with_flags(db_path, ro_flags) {
@@ -5434,7 +5467,32 @@ mod tests {
             std::env::temp_dir().join(format!("luma-wal-read-pool-{}.db", std::process::id()));
         cleanup_db(&path);
         let db = LibraryDb::open(&path).unwrap();
+        assert_eq!(READ_POOL_SIZE, 2);
         assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
+
+        // Verify bounded per-connection cache_size and mmap_size pragmas
+        {
+            let wconn = db.lock_conn();
+            let w_cache: i64 = wconn
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            let w_mmap: i64 = wconn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(w_cache, WRITE_CACHE_SIZE_KIB);
+            assert_eq!(w_mmap, MMAP_SIZE_BYTES);
+        }
+        {
+            let rconn = db.lock_reader();
+            let r_cache: i64 = rconn
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            let r_mmap: i64 = rconn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(r_cache, READ_CACHE_SIZE_KIB);
+            assert_eq!(r_mmap, MMAP_SIZE_BYTES);
+        }
 
         db.set_setting("themePreference", "dark").unwrap();
         // Hold the writer mutex exclusively; reads via the WAL read pool MUST still succeed immediately!
@@ -5446,6 +5504,26 @@ mod tests {
         );
         assert_eq!(db.item_count(), 0);
         drop(_writer_guard);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn shrink_memory_sweeps_idle_connections_and_skips_contended_locks() {
+        let (db, path) = temp_db("shrink_memory_nonblocking");
+        // File-backed DB has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+        assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE + 1);
+
+        // Hold the writer lock: shrink_memory must NOT block and should still shrink all 3 readers
+        let _writer_guard = db.lock_conn();
+        assert_eq!(db.shrink_memory(), READ_POOL_SIZE + 1);
+        drop(_writer_guard);
+
+        // Hold slow_reader as well: writer + fast readers still shrink without blocking
+        let _slow_guard = db.lock_slow_reader();
+        assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE);
+        drop(_slow_guard);
 
         drop(db);
         cleanup_db(&path);
