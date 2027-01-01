@@ -3135,6 +3135,122 @@ void testTicketAudioPlayerLazyBackendInit() {
            "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
 }
 
+void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-iptv-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock IPTV RPC server listens cleanly");
+
+    QList<QVariantMap> listCalls;
+    int toggleCalls = 0;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&srv, &listCalls, &toggleCalls]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c, &listCalls, &toggleCalls]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    if (method == QStringLiteral("iptv.list")) {
+                        listCalls.append(params.toVariantMap());
+                        QJsonObject result;
+                        result[QStringLiteral("ok")] = true;
+                        if (!params.contains(QStringLiteral("afterId"))) {
+                            QJsonArray chs;
+                            chs.append(QJsonObject{{QStringLiteral("id"), 10}, {QStringLiteral("name"), QStringLiteral("Fav News")}, {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("isFavorite"), true}});
+                            chs.append(QJsonObject{{QStringLiteral("id"), 2}, {QStringLiteral("name"), QStringLiteral("Channel 2")}, {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("isFavorite"), false}});
+                            result[QStringLiteral("channels")] = chs;
+                            result[QStringLiteral("groups")] = QJsonArray{QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")};
+                            result[QStringLiteral("total")] = 4;
+                            result[QStringLiteral("hasMore")] = true;
+                        } else {
+                            QJsonArray chs;
+                            chs.append(QJsonObject{{QStringLiteral("id"), 5}, {QStringLiteral("name"), QStringLiteral("Channel 5")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("isFavorite"), false}});
+                            chs.append(QJsonObject{{QStringLiteral("id"), 8}, {QStringLiteral("name"), QStringLiteral("Channel 8")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("isFavorite"), false}});
+                            result[QStringLiteral("channels")] = chs;
+                            result[QStringLiteral("hasMore")] = false;
+                        }
+                        QJsonObject resp{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id}, {QStringLiteral("result"), result}};
+                        c->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + "\n");
+                        c->flush();
+                    } else if (method == QStringLiteral("iptv.toggle_fav")) {
+                        ++toggleCalls;
+                        QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), true}};
+                        QJsonObject resp{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id}, {QStringLiteral("result"), result}};
+                        c->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + "\n");
+                        c->flush();
+                    }
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    int changedCount = 0;
+    QEventLoop loadLoop;
+    QTimer loadGuard;
+    loadGuard.setSingleShot(true);
+    QObject::connect(&loadGuard, &QTimer::timeout, &loadLoop, &QEventLoop::quit);
+    QObject::connect(&client, &HubClient::iptvChanged, &client, [&]() {
+        ++changedCount;
+        if (client.iptvChannels().size() == 4) loadLoop.quit();
+    });
+    loadGuard.start(3000);
+    client.refreshIptv();
+    loadLoop.exec();
+
+    expect(listCalls.size() == 2, "HubClient::refreshIptv issues 2 paginated iptv.list RPCs for 2-page playlist");
+    expect(listCalls.size() >= 1 && listCalls[0].value(QStringLiteral("includeMeta")).toBool() &&
+               !listCalls[0].contains(QStringLiteral("afterId")),
+           "HubClient::fetchIptvPage requests includeMeta=true without cursor on page 0");
+    expect(listCalls.size() >= 2 && !listCalls[1].value(QStringLiteral("includeMeta")).toBool() &&
+               !listCalls[1].value(QStringLiteral("afterFav")).toBool() &&
+               listCalls[1].value(QStringLiteral("afterId")).toLongLong() == 2,
+           "HubClient::fetchIptvPage passes last channel (isFavorite, id) cursor and includeMeta=false after page 0");
+    expect(client.iptvChannels().size() == 4 && client.iptvTotal() == 4 &&
+               client.iptvGroups() == QStringList({QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")}),
+           "HubClient preserves iptvGroups and iptvTotal from page 0 across keyset pages");
+
+    // Toggle favorite on channel id=5 (currently non-favorite): must patch in place without calling iptv.list!
+    const int listCountBeforeToggle = listCalls.size();
+    const int changedBeforeToggle = changedCount;
+    QEventLoop favLoop;
+    QTimer favGuard;
+    favGuard.setSingleShot(true);
+    QObject::connect(&favGuard, &QTimer::timeout, &favLoop, &QEventLoop::quit);
+    QObject::connect(&client, &HubClient::iptvChanged, &favLoop, &QEventLoop::quit);
+    favGuard.start(2000);
+    client.toggleIptvFavorite(5);
+    favLoop.exec();
+
+    expect(toggleCalls == 1 && listCalls.size() == listCountBeforeToggle,
+           "HubClient::toggleIptvFavorite issues 1 iptv.toggle_fav RPC and 0 iptv.list RPCs");
+    expect(changedCount > changedBeforeToggle,
+           "HubClient::toggleIptvFavorite emits iptvChanged() after in-place patch");
+    const QVariantList chs = client.iptvChannels();
+    expect(chs.size() == 4 &&
+               chs[0].toMap().value(QStringLiteral("id")).toInt() == 5 &&
+               chs[0].toMap().value(QStringLiteral("isFavorite")).toBool() &&
+               chs[1].toMap().value(QStringLiteral("id")).toInt() == 10 &&
+               chs[1].toMap().value(QStringLiteral("isFavorite")).toBool() &&
+               chs[2].toMap().value(QStringLiteral("id")).toInt() == 2 &&
+               !chs[2].toMap().value(QStringLiteral("isFavorite")).toBool() &&
+               chs[3].toMap().value(QStringLiteral("id")).toInt() == 8 &&
+               !chs[3].toMap().value(QStringLiteral("isFavorite")).toBool(),
+           "HubClient::toggleIptvFavorite patches isFavorite and re-sorts m_iptvChannels by (isFavorite DESC, id ASC)");
+
+    srv.close();
+    QFile::remove(sockPath);
+}
+
 void testDirectHdrLowVramDegradation() {
     // 1. Pure VRAM budget evaluator tests
     {
@@ -3771,6 +3887,7 @@ int main(int argc, char *argv[]) {
     testHubClientBatch2SearchAndOversizedFrame();
     testHubClientBatch3ReconnectHistoryAndProgressRetry();
     testHubClientForgeAndAudioRpcs();
+    testHubClientIptvKeysetPaginationAndInPlaceFavorite();
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();

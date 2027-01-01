@@ -2078,35 +2078,51 @@ void HubClient::refreshIptvEpg() {
                  });
 }
 
-void HubClient::fetchIptvPage(uint64_t seq, int offset, QVariantList accum) {
+void HubClient::fetchIptvPage(uint64_t seq,
+                              bool hasCursor,
+                              bool afterFav,
+                              qint64 afterId,
+                              QVariantList accum) {
     QVariantMap params;
     if (!m_lastIptvGroup.isEmpty()) params[QStringLiteral("group")] = m_lastIptvGroup;
     if (!m_lastIptvQuery.isEmpty()) params[QStringLiteral("query")] = m_lastIptvQuery;
     params[QStringLiteral("limit")] = 2000;
-    params[QStringLiteral("offset")] = offset;
+    if (hasCursor) {
+        params[QStringLiteral("afterFav")] = afterFav;
+        params[QStringLiteral("afterId")] = afterId;
+        params[QStringLiteral("includeMeta")] = false;
+    } else {
+        params[QStringLiteral("offset")] = 0;
+        params[QStringLiteral("includeMeta")] = true;
+    }
 
     callRpcAsync(QStringLiteral("iptv.list"), params, 10000,
-                 [this, seq, offset, accum = std::move(accum)](bool ok, const QVariantMap &res) mutable {
+                 [this, seq, hasCursor, accum = std::move(accum)](bool ok, const QVariantMap &res) mutable {
                      if (!ok || !m_iptvRequest.isCurrent(seq)) return;
                      const QVariantList page = res.value(QStringLiteral("channels")).toList();
                      accum.append(page);
-                     if (offset == 0) {
+                     if (!hasCursor) {
                          m_iptvGroups.clear();
                          for (const QVariant &v : res.value(QStringLiteral("groups")).toList()) {
                              m_iptvGroups.append(v.toString());
                          }
                          if (m_iptvGroups.isEmpty()) m_iptvGroups.append(QStringLiteral("全部"));
+                         m_iptvTotal = res.value(QStringLiteral("total"), static_cast<int>(accum.size())).toInt();
+                     } else if (res.contains(QStringLiteral("total"))) {
+                         m_iptvTotal = res.value(QStringLiteral("total")).toInt();
+                     } else if (accum.size() > m_iptvTotal) {
+                         m_iptvTotal = static_cast<int>(accum.size());
                      }
-                     const int total = res.value(QStringLiteral("total"), static_cast<int>(accum.size())).toInt();
-                     m_iptvTotal = total;
-                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool()
-                                          || (!page.isEmpty() && accum.size() < total);
+                     const bool hasMore = res.value(QStringLiteral("hasMore"), false).toBool();
                      if (hasMore && !page.isEmpty() && accum.size() < 20000) {
-                         if (offset == 0) {
+                         if (!hasCursor) {
                              m_iptvChannels = accum;
                              emit iptvChanged();
                          }
-                         fetchIptvPage(seq, offset + static_cast<int>(page.size()), std::move(accum));
+                         const QVariantMap last = page.constLast().toMap();
+                         const bool nextAfterFav = last.value(QStringLiteral("isFavorite")).toBool();
+                         const qint64 nextAfterId = last.value(QStringLiteral("id")).toLongLong();
+                         fetchIptvPage(seq, true, nextAfterFav, nextAfterId, std::move(accum));
                          return;
                      }
                      m_iptvChannels = std::move(accum);
@@ -2118,13 +2134,41 @@ void HubClient::refreshIptv(const QString &group, const QString &query) {
     const uint64_t seq = m_iptvRequest.begin();
     m_lastIptvGroup = group.trimmed();
     m_lastIptvQuery = query.trimmed();
-    fetchIptvPage(seq, 0, QVariantList{});
+    fetchIptvPage(seq, false, false, 0, QVariantList{});
 }
 
 void HubClient::toggleIptvFavorite(int id) {
-    callRpcAsync(QStringLiteral("iptv.toggle_fav"), {{QStringLiteral("id"), id}}, 5000, [this](bool ok, const QVariantMap &) {
-        if (ok) refreshIptv(m_lastIptvGroup, m_lastIptvQuery);
-    });
+    callRpcAsync(QStringLiteral("iptv.toggle_fav"), {{QStringLiteral("id"), id}}, 5000,
+                 [this, id](bool ok, const QVariantMap &res) {
+                     if (!ok) return;
+                     const bool hasServerFav = res.contains(QStringLiteral("isFavorite"));
+                     const bool serverFav = res.value(QStringLiteral("isFavorite")).toBool();
+                     bool mutated = false;
+                     for (int i = 0; i < m_iptvChannels.size(); ++i) {
+                         QVariantMap ch = m_iptvChannels[i].toMap();
+                         if (ch.value(QStringLiteral("id")).toLongLong() == id) {
+                             ch[QStringLiteral("isFavorite")] = hasServerFav
+                                                                    ? serverFav
+                                                                    : !ch.value(QStringLiteral("isFavorite")).toBool();
+                             m_iptvChannels[i] = ch;
+                             mutated = true;
+                             break;
+                         }
+                     }
+                     if (mutated) {
+                         std::stable_sort(m_iptvChannels.begin(), m_iptvChannels.end(),
+                                          [](const QVariant &a, const QVariant &b) {
+                                              const QVariantMap ma = a.toMap();
+                                              const QVariantMap mb = b.toMap();
+                                              const bool fa = ma.value(QStringLiteral("isFavorite")).toBool();
+                                              const bool fb = mb.value(QStringLiteral("isFavorite")).toBool();
+                                              if (fa != fb) return fa > fb;
+                                              return ma.value(QStringLiteral("id")).toLongLong() <
+                                                     mb.value(QStringLiteral("id")).toLongLong();
+                                          });
+                         emit iptvChanged();
+                     }
+                 });
 }
 
 void HubClient::clearIptv() {
