@@ -242,7 +242,10 @@ qt_standard_project_setup(REQUIRES 6.7)
 # zero duplicate compilation and zero duplicate QML-singleton MOC symbols!)
 add_library(luma-core STATIC
     src/platform/CapabilityProbe.hpp
+    src/platform/CapabilityProbePrivate.hpp
     src/platform/CapabilityProbe.cpp
+    src/platform/CapabilityProbeCodec.cpp
+    src/platform/CapabilityProbeJson.cpp
     src/platform/PortalAdapter.hpp
     src/platform/PortalAdapter.cpp
     src/platform/IdleInhibitCoordinator.hpp
@@ -282,6 +285,8 @@ add_library(luma-core STATIC
     src/audio/dsp/AudioDspPipeline.cpp
     src/audio/dsp/CamillaDspManager.hpp
     src/audio/dsp/CamillaDspManager.cpp
+    src/audio/dsp/CamillaDspConfig.cpp
+    src/audio/dsp/CamillaDspWebSocket.cpp
     src/audio/dsp/CamillaPipeWireRoute.hpp
     src/audio/dsp/CamillaPipeWireRoute.cpp
     src/sync/AvSyncArbiter.hpp
@@ -352,9 +357,27 @@ set(LUMA_VIDEO_VIEWPORT_SRCS
     src/display/VideoPostMaterial.hpp
     src/display/VideoPostMaterial.cpp
     src/display/VideoStageNode.hpp
+    src/display/VideoStageNodePrivate.hpp
     src/display/VideoStageNode.cpp
+    src/display/VideoStageNativePath.cpp
     src/display/VideoViewportItem.hpp
     src/display/VideoViewportItem.cpp
+)
+
+set(LUMA_HUB_CLIENT_SRCS
+    src/ipc/HubClient.hpp
+    src/ipc/HubClient.cpp
+    src/ipc/HubClientLibrary.cpp
+    src/ipc/HubClientTickets.cpp
+    src/ipc/HubClientRemote.cpp
+    src/ipc/HubClientMediaTools.cpp
+)
+
+set(LUMA_VULKAN_RING_SRCS
+    src/gpu/VulkanRingInterop.hpp
+    src/gpu/VulkanRingInteropPrivate.hpp
+    src/gpu/VulkanRingInterop.cpp
+    src/gpu/VulkanRingEgl.cpp
 )
 
 set(LUMA_MPV_CONTROLLER_SRCS
@@ -381,19 +404,18 @@ qt_add_executable(luma-cinema
     src/core/RoundedImageProvider.hpp
     src/core/WaylandNativeBridge.hpp
     src/core/WaylandNativeBridge.cpp
-    src/ipc/HubClient.hpp
-    src/ipc/HubClient.cpp
-    src/ipc/HubClientLibrary.cpp
+    ${LUMA_HUB_CLIENT_SRCS}
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
-    src/gpu/VulkanRingInterop.hpp
-    src/gpu/VulkanRingInterop.cpp
+    ${LUMA_VULKAN_RING_SRCS}
     ${LUMA_VIDEO_VIEWPORT_SRCS}
     src/backend/DirectHdrLauncher.hpp
     src/backend/DirectHdrLauncher.cpp
     ${LUMA_MPV_CONTROLLER_SRCS}
     src/ui/RhineArchiveItem.hpp
+    src/ui/RhineArchivePrivate.hpp
     src/ui/RhineArchiveItem.cpp
+    src/ui/RhineArchiveGeometry.cpp
     src/audio/PipeWireController.hpp
     src/audio/PipeWireController.cpp
     src/audio/TicketAudioPlayer.hpp
@@ -659,8 +681,7 @@ if(BUILD_TESTING)
         add_executable(luma_native_surface_integration
             tests/native_surface_integration.cpp
             ${LUMA_VIDEO_VIEWPORT_SRCS}
-            src/gpu/VulkanRingInterop.hpp
-            src/gpu/VulkanRingInterop.cpp)
+            ${LUMA_VULKAN_RING_SRCS})
         target_link_libraries(luma_native_surface_integration PRIVATE
             luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
         target_compile_options(luma_native_surface_integration PRIVATE
@@ -697,8 +718,7 @@ if(BUILD_TESTING)
     add_executable(luma_video_surface_integration
         tests/video_surface_integration.cpp
         ${LUMA_VIDEO_VIEWPORT_SRCS}
-        src/gpu/VulkanRingInterop.hpp
-        src/gpu/VulkanRingInterop.cpp
+        ${LUMA_VULKAN_RING_SRCS}
     )
     target_link_libraries(luma_video_surface_integration PRIVATE
         luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
@@ -722,9 +742,7 @@ if(BUILD_TESTING)
         src/core/DisplayColorProbe.cpp
         src/backend/DirectHdrLauncher.hpp
         src/backend/DirectHdrLauncher.cpp
-        src/ipc/HubClient.hpp
-        src/ipc/HubClient.cpp
-        src/ipc/HubClientLibrary.cpp
+        ${LUMA_HUB_CLIENT_SRCS}
         src/gpu/VulkanTelemetry.hpp
         src/gpu/VulkanTelemetry.cpp
         src/audio/PipeWireController.hpp
@@ -745,13 +763,10 @@ if(BUILD_TESTING)
         src/core/DisplayColorProbe.cpp
         src/core/WaylandNativeBridge.hpp
         src/core/WaylandNativeBridge.cpp
-        src/ipc/HubClient.hpp
-        src/ipc/HubClient.cpp
-        src/ipc/HubClientLibrary.cpp
+        ${LUMA_HUB_CLIENT_SRCS}
         src/gpu/VulkanTelemetry.hpp
         src/gpu/VulkanTelemetry.cpp
-        src/gpu/VulkanRingInterop.hpp
-        src/gpu/VulkanRingInterop.cpp
+        ${LUMA_VULKAN_RING_SRCS}
         ${LUMA_VIDEO_VIEWPORT_SRCS}
         src/backend/DirectHdrLauncher.hpp
         src/backend/DirectHdrLauncher.cpp
@@ -802,8 +817,7 @@ if(BUILD_TESTING)
     add_executable(luma_vulkan_ring_tests
         tests/vulkan_ring_tests.cpp
         ${LUMA_VIDEO_VIEWPORT_SRCS}
-        src/gpu/VulkanRingInterop.hpp
-        src/gpu/VulkanRingInterop.cpp
+        ${LUMA_VULKAN_RING_SRCS}
     )
     target_link_libraries(luma_vulkan_ring_tests PRIVATE
         luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
