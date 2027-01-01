@@ -1,0 +1,637 @@
+use super::*;
+
+impl LibraryDb {
+    // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, EPG tvg-id/x-tvg-url/catchup, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
+    pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        let mut imported = 0usize;
+        let mut playlist_epg_url = String::new();
+        let mut pending_name = String::new();
+        let mut pending_group = String::from("默认分组");
+        let mut pending_logo = String::new();
+        let mut pending_ua = String::new();
+        let mut pending_ref = String::new();
+        let mut pending_tvg_id = String::new();
+        let mut pending_epg_url = String::new();
+        let mut pending_catchup = String::new();
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer, tvg_id, epg_url, catchup) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                 ON CONFLICT(url) DO UPDATE SET \
+                 name = excluded.name, group_name = excluded.group_name, \
+                 logo_url = CASE WHEN excluded.logo_url != '' THEN excluded.logo_url ELSE iptv_channels.logo_url END, \
+                 user_agent = excluded.user_agent, referrer = excluded.referrer, \
+                 tvg_id = CASE WHEN excluded.tvg_id != '' THEN excluded.tvg_id ELSE iptv_channels.tvg_id END, \
+                 epg_url = CASE WHEN excluded.epg_url != '' THEN excluded.epg_url ELSE iptv_channels.epg_url END, \
+                 catchup = CASE WHEN excluded.catchup != '' THEN excluded.catchup ELSE iptv_channels.catchup END"
+            )?;
+
+            for raw_line in content.lines() {
+                let line = raw_line.trim().trim_start_matches('\u{feff}');
+                if line.is_empty() {
+                    continue;
+                }
+                if line.starts_with("#EXTM3U") {
+                    if let Some(epg) =
+                        extract_attr(line, "x-tvg-url").or_else(|| extract_attr(line, "url-tvg"))
+                        && (epg.starts_with("http://") || epg.starts_with("https://"))
+                    {
+                        playlist_epg_url = epg;
+                    }
+                    continue;
+                }
+                if line.starts_with("#EXTINF:") {
+                    pending_group =
+                        extract_attr(line, "group-title").unwrap_or_else(|| "默认分组".into());
+                    let raw_logo = extract_attr(line, "tvg-logo").unwrap_or_default();
+                    // Block file:// or non-HTTP schemes in M3U logos (prevents local file probing from untrusted playlists)
+                    pending_logo =
+                        if raw_logo.starts_with("http://") || raw_logo.starts_with("https://") {
+                            raw_logo
+                        } else {
+                            String::new()
+                        };
+                    pending_tvg_id = extract_attr(line, "tvg-id").unwrap_or_default();
+                    let raw_epg = extract_attr(line, "x-tvg-url")
+                        .or_else(|| extract_attr(line, "url-tvg"))
+                        .unwrap_or_default();
+                    pending_epg_url =
+                        if raw_epg.starts_with("http://") || raw_epg.starts_with("https://") {
+                            raw_epg
+                        } else {
+                            playlist_epg_url.clone()
+                        };
+                    pending_catchup = extract_attr(line, "catchup").unwrap_or_default();
+                    pending_ua.clear();
+                    pending_ref.clear();
+                    if let Some(ch) = extract_extinf_title(line) {
+                        pending_name = ch;
+                    } else {
+                        pending_name =
+                            extract_attr(line, "tvg-name").unwrap_or_else(|| "未命名频道".into());
+                    }
+                } else if let Some(grp) = line.strip_prefix("#EXTGRP:") {
+                    let g = grp.trim();
+                    if !g.is_empty() {
+                        pending_group = g.to_string();
+                    }
+                } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
+                    let opt = opt.trim();
+                    if let Some(ua) = opt.strip_prefix("http-user-agent=") {
+                        pending_ua = ua.trim().to_string();
+                    } else if let Some(rf) = opt.strip_prefix("http-referrer=") {
+                        pending_ref = rf.trim().to_string();
+                    } else if let Some(orig) = opt.strip_prefix("http-origin=")
+                        && pending_ref.is_empty()
+                    {
+                        pending_ref = orig.trim().to_string();
+                    }
+                } else if let Some(kodi) = line.strip_prefix("#KODIPROP:") {
+                    let kodi = kodi.trim();
+                    if let Some(hdrs) = kodi.strip_prefix("inputstream.adaptive.stream_headers=") {
+                        for kv in hdrs.split('&') {
+                            if let Some((k, v)) = kv.split_once('=') {
+                                let kl = k.trim().to_ascii_lowercase();
+                                let dec = urlencoding::decode(v.trim())
+                                    .map(|c| c.into_owned())
+                                    .unwrap_or_else(|_| v.trim().to_string());
+                                if kl == "user-agent" && pending_ua.is_empty() {
+                                    pending_ua = dec;
+                                } else if kl == "referer" && pending_ref.is_empty() {
+                                    pending_ref = dec;
+                                }
+                            }
+                        }
+                    }
+                } else if !line.starts_with('#')
+                    && (line.starts_with("http://")
+                        || line.starts_with("https://")
+                        || line.starts_with("rtmp://")
+                        || line.starts_with("rtmps://")
+                        || line.starts_with("rtsp://")
+                        || line.starts_with("rtp://")
+                        || line.starts_with("udp://"))
+                {
+                    let ch_name = if pending_name.is_empty() {
+                        format!("频道 {}", imported + 1)
+                    } else {
+                        pending_name.clone()
+                    };
+                    let eff_epg = if pending_epg_url.is_empty() {
+                        &playlist_epg_url
+                    } else {
+                        &pending_epg_url
+                    };
+                    stmt.execute(params![
+                        ch_name,
+                        pending_group,
+                        line,
+                        pending_logo,
+                        pending_ua,
+                        pending_ref,
+                        pending_tvg_id,
+                        eff_epg,
+                        pending_catchup
+                    ])?;
+                    imported += 1;
+                    // Reset ALL pending channel metadata (including pending_group!) so next bare URL cannot inherit prior group
+                    pending_name.clear();
+                    pending_group = "默认分组".into();
+                    pending_logo.clear();
+                    pending_ua.clear();
+                    pending_ref.clear();
+                    pending_tvg_id.clear();
+                    pending_epg_url.clear();
+                    pending_catchup.clear();
+                }
+            }
+        }
+
+        tx.commit()?;
+        Ok(imported)
+    }
+
+    fn run_iptv_query(
+        &self,
+        conn: &Connection,
+        req: IptvListRequest<'_>,
+        use_fts: bool,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Option<i64>, bool)> {
+        let mut from_join = String::from("FROM iptv_channels c");
+        let mut wheres: Vec<String> = Vec::new();
+        let mut binds: Vec<rusqlite::types::Value> = Vec::new();
+
+        if let Some(g) = req
+            .group
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "全部")
+        {
+            wheres.push("c.group_name = ?".into());
+            binds.push(rusqlite::types::Value::Text(g.to_string()));
+        }
+        if let Some(q) = req.query.map(str::trim).filter(|s| !s.is_empty()) {
+            if use_fts {
+                from_join.push_str(" INNER JOIN iptv_channels_fts f ON f.rowid = c.id");
+                wheres.push("iptv_channels_fts MATCH ?".into());
+                if self.has_trigram_fts {
+                    let escaped = q.replace('"', "\"\"");
+                    binds.push(rusqlite::types::Value::Text(format!("\"{escaped}\"")));
+                } else {
+                    let toks: Vec<String> = q
+                        .split(|ch: char| !ch.is_alphanumeric())
+                        .filter(|w| !w.is_empty())
+                        .map(|w| format!("\"{w}\"*"))
+                        .collect();
+                    binds.push(rusqlite::types::Value::Text(toks.join(" AND ")));
+                }
+            } else {
+                wheres.push(
+                    "(c.name LIKE ? ESCAPE '\\' OR c.group_name LIKE ? ESCAPE '\\' OR c.tvg_id LIKE ? ESCAPE '\\')".into(),
+                );
+                let like = format!("%{}%", escape_like(q));
+                binds.push(rusqlite::types::Value::Text(like.clone()));
+                binds.push(rusqlite::types::Value::Text(like.clone()));
+                binds.push(rusqlite::types::Value::Text(like));
+            }
+        }
+
+        if let Some(cursor) = req.cursor {
+            if cursor.after_fav {
+                wheres.push("(c.is_favorite < 1 OR (c.is_favorite = 1 AND c.id > ?))".into());
+            } else {
+                wheres.push("c.is_favorite = 0 AND c.id > ?".into());
+            }
+            binds.push(rusqlite::types::Value::Integer(cursor.after_id));
+        }
+
+        let where_sql = if wheres.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", wheres.join(" AND "))
+        };
+        let params_refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let offset_clause = if req.cursor.is_none() && req.offset > 0 {
+            format!(" OFFSET {}", req.offset)
+        } else {
+            String::new()
+        };
+
+        if req.limit == 0 {
+            if req.include_meta {
+                let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+                let total: i64 =
+                    conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?;
+                let has_more = (req.offset as i64) < total;
+                return Ok((Vec::new(), Some(total), has_more));
+            }
+            let probe_sql = format!(
+                "SELECT 1 {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT 1{offset_clause}"
+            );
+            let has_more = match conn.query_row(&probe_sql, params_refs.as_slice(), |_| Ok(())) {
+                Ok(()) => true,
+                Err(rusqlite::Error::QueryReturnedNoRows) => false,
+                Err(e) => return Err(e),
+            };
+            return Ok((Vec::new(), None, has_more));
+        }
+
+        let eff_limit = req.limit.min(10_000);
+        let probe_limit = eff_limit + 1;
+        let total = if req.include_meta {
+            let count_sql = format!("SELECT COUNT(*) {from_join}{where_sql}");
+            Some(conn.query_row(&count_sql, params_refs.as_slice(), |r| r.get(0))?)
+        } else {
+            None
+        };
+        let select_sql = format!(
+            "SELECT c.id, c.name, c.group_name, c.url, c.is_favorite, c.logo_url, c.user_agent, c.referrer, c.tvg_id, c.epg_url, c.catchup \
+             {from_join}{where_sql} ORDER BY c.is_favorite DESC, c.id ASC LIMIT {probe_limit}{offset_clause}"
+        );
+        let mut stmt = conn.prepare(&select_sql)?;
+        let rows = stmt.query_map(params_refs.as_slice(), |row| {
+            Ok(IptvChannel {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                group_name: row.get(2)?,
+                url: row.get(3)?,
+                is_favorite: row.get::<_, i64>(4)? != 0,
+                logo_url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                user_agent: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                referrer: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                tvg_id: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
+                epg_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
+                catchup: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                now_title: String::new(),
+                now_start: String::new(),
+                now_end: String::new(),
+                next_title: String::new(),
+                next_start: String::new(),
+            })
+        })?;
+        let mut channels = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = channels.len() > eff_limit;
+        if has_more {
+            channels.truncate(eff_limit);
+        }
+        Ok((channels, total, has_more))
+    }
+
+    fn format_utc_rfc3339(ts: i64) -> String {
+        DateTime::<Utc>::from_timestamp(ts, 0)
+            .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Secs, true))
+            .unwrap_or_default()
+    }
+
+    fn enrich_iptv_now_next(
+        conn: &Connection,
+        channels: &mut [IptvChannel],
+        now_utc: i64,
+    ) -> rusqlite::Result<()> {
+        let mut distinct_ids: Vec<String> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for ch in channels.iter() {
+            let id = ch.tvg_id.trim();
+            if !id.is_empty() && seen.insert(id.to_string()) {
+                distinct_ids.push(id.to_string());
+            }
+        }
+        if distinct_ids.is_empty() {
+            return Ok(());
+        }
+
+        let mut now_stmt = conn.prepare_cached(
+            "SELECT title, start_utc, end_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc <= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc DESC LIMIT 1",
+        )?;
+        let mut next_stmt = conn.prepare_cached(
+            "SELECT title, start_utc FROM iptv_epg_programs \
+             WHERE tvg_id = ?1 AND start_utc >= ?2 AND end_utc > ?2 \
+             ORDER BY start_utc ASC LIMIT 1",
+        )?;
+
+        type NowNextMeta = (String, String, String, String, String);
+        let mut lookup: HashMap<String, NowNextMeta> = HashMap::with_capacity(distinct_ids.len());
+        for tvg_id in distinct_ids {
+            let now_row: Option<(String, i64, i64)> = match now_stmt
+                .query_row(params![&tvg_id, now_utc], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                }) {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let next_floor = now_row
+                .as_ref()
+                .map(|(_, _, end)| *end)
+                .unwrap_or_else(|| now_utc.saturating_add(1));
+            let next_row: Option<(String, i64)> = match next_stmt
+                .query_row(params![&tvg_id, next_floor], |r| Ok((r.get(0)?, r.get(1)?)))
+            {
+                Ok(v) => Some(v),
+                Err(rusqlite::Error::QueryReturnedNoRows) => None,
+                Err(e) => return Err(e),
+            };
+            let (now_title, now_start, now_end) = match now_row {
+                Some((t, s, e)) => (t, Self::format_utc_rfc3339(s), Self::format_utc_rfc3339(e)),
+                None => (String::new(), String::new(), String::new()),
+            };
+            let (next_title, next_start) = match next_row {
+                Some((t, s)) => (t, Self::format_utc_rfc3339(s)),
+                None => (String::new(), String::new()),
+            };
+            lookup.insert(
+                tvg_id,
+                (now_title, now_start, now_end, next_title, next_start),
+            );
+        }
+
+        for ch in channels.iter_mut() {
+            if let Some((nt, ns, ne, xt, xs)) = lookup.get(ch.tvg_id.trim()) {
+                ch.now_title = nt.clone();
+                ch.now_start = ns.clone();
+                ch.now_end = ne.clone();
+                ch.next_title = xt.clone();
+                ch.next_start = xs.clone();
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn list_iptv(
+        &self,
+        group: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
+        self.list_iptv_at(group, query, limit, offset, Utc::now().timestamp())
+    }
+
+    #[cfg(test)]
+    pub fn list_iptv_at(
+        &self,
+        group: Option<&str>,
+        query: Option<&str>,
+        limit: usize,
+        offset: usize,
+        now_utc: i64,
+    ) -> rusqlite::Result<(Vec<IptvChannel>, Vec<String>, i64)> {
+        let page = self.list_iptv_page_at(
+            IptvListRequest {
+                group,
+                query,
+                limit,
+                offset,
+                cursor: None,
+                include_meta: true,
+            },
+            now_utc,
+        )?;
+        Ok((
+            page.channels,
+            page.groups.unwrap_or_else(|| vec!["全部".to_string()]),
+            page.total.unwrap_or(0),
+        ))
+    }
+
+    pub fn list_iptv_page(&self, req: IptvListRequest<'_>) -> rusqlite::Result<IptvListPage> {
+        self.list_iptv_page_at(req, Utc::now().timestamp())
+    }
+
+    pub fn list_iptv_page_at(
+        &self,
+        req: IptvListRequest<'_>,
+        now_utc: i64,
+    ) -> rusqlite::Result<IptvListPage> {
+        let conn = self.lock_reader();
+        let eff_include_meta = req.include_meta && req.cursor.is_none() && req.offset == 0;
+        let groups = if eff_include_meta {
+            let mut groups = vec!["全部".to_string()];
+            let mut gstmt = conn
+                .prepare("SELECT DISTINCT group_name FROM iptv_channels ORDER BY group_name ASC")?;
+            let grows = gstmt.query_map([], |r| r.get::<_, String>(0))?;
+            for g in grows {
+                let g = g?;
+                if !g.is_empty() && g != "全部" {
+                    groups.push(g);
+                }
+            }
+            Some(groups)
+        } else {
+            None
+        };
+
+        let trimmed_q = req.query.map(str::trim).filter(|s| !s.is_empty());
+        let eff_req = IptvListRequest {
+            query: trimmed_q,
+            include_meta: eff_include_meta,
+            ..req
+        };
+        let can_use_fts = trimmed_q.is_some_and(|q| {
+            if self.has_trigram_fts {
+                q.chars().count() >= 3
+            } else {
+                q.chars().any(char::is_alphanumeric)
+            }
+        });
+
+        if can_use_fts
+            && let Ok((mut channels, total, has_more)) = self.run_iptv_query(&conn, eff_req, true)
+            && (total.unwrap_or(0) > 0
+                || !channels.is_empty()
+                || trimmed_q.is_some_and(|q| q.chars().all(char::is_alphanumeric)))
+        {
+            Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
+            return Ok(IptvListPage {
+                channels,
+                groups,
+                total,
+                has_more,
+            });
+        }
+
+        let (mut channels, total, has_more) = self.run_iptv_query(&conn, eff_req, false)?;
+        Self::enrich_iptv_now_next(&conn, &mut channels, now_utc)?;
+        Ok(IptvListPage {
+            channels,
+            groups,
+            total,
+            has_more,
+        })
+    }
+
+    pub fn list_distinct_iptv_epg_urls(&self) -> rusqlite::Result<Vec<String>> {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT epg_url FROM iptv_channels WHERE epg_url != '' ORDER BY epg_url ASC",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut urls = Vec::new();
+        let mut seen = HashSet::new();
+        for row in rows {
+            let raw = row?;
+            for part in raw.split(',') {
+                let u = part.trim();
+                if (u.starts_with("http://") || u.starts_with("https://"))
+                    && seen.insert(u.to_string())
+                {
+                    urls.push(u.to_string());
+                }
+            }
+        }
+        Ok(urls)
+    }
+
+    pub fn replace_iptv_epg_programs(
+        &self,
+        source_url: &str,
+        programs: &[EpgProgram],
+        now_utc: i64,
+    ) -> rusqlite::Result<usize> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )?;
+        tx.execute(
+            "DELETE FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_url],
+        )?;
+        let mut inserted = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR REPLACE INTO iptv_epg_programs \
+                 (tvg_id, start_utc, end_utc, title, description, source_url) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            )?;
+            for prog in programs {
+                if prog.end_utc <= now_utc || prog.end_utc <= prog.start_utc {
+                    continue;
+                }
+                stmt.execute(params![
+                    prog.tvg_id,
+                    prog.start_utc,
+                    prog.end_utc,
+                    prog.title,
+                    prog.description,
+                    source_url
+                ])?;
+                inserted += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(inserted)
+    }
+
+    pub fn prune_expired_iptv_epg(&self, now_utc: i64) -> rusqlite::Result<usize> {
+        let conn = self.lock_conn();
+        conn.execute(
+            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+            params![now_utc],
+        )
+    }
+
+    #[cfg(test)]
+    pub fn explain_iptv_search_plan(&self, query: &str) -> rusqlite::Result<Vec<String>> {
+        let conn = self.lock_reader();
+        let escaped = query.replace('"', "\"\"");
+        let fts_expr = if self.has_trigram_fts {
+            format!("\"{escaped}\"")
+        } else {
+            format!("\"{escaped}\"*")
+        };
+        let mut stmt = conn.prepare(
+            "EXPLAIN QUERY PLAN SELECT c.id FROM iptv_channels c INNER JOIN iptv_channels_fts f ON f.rowid = c.id WHERE iptv_channels_fts MATCH ?1",
+        )?;
+        let rows = stmt.query_map(params![fts_expr], |r| r.get::<_, String>(3))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    pub fn toggle_iptv_fav(&self, id: i64) -> rusqlite::Result<bool> {
+        let conn = self.lock_conn();
+        let updated: i64 = conn.query_row(
+            "UPDATE iptv_channels SET is_favorite = 1 - is_favorite WHERE id = ?1 RETURNING is_favorite",
+            params![id],
+            |r| r.get(0),
+        )?;
+        Ok(updated != 0)
+    }
+
+    pub fn clear_iptv(&self) -> rusqlite::Result<()> {
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM iptv_channels", [])?;
+        tx.execute("DELETE FROM iptv_epg_programs", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+fn extract_attr(line: &str, attr: &str) -> Option<String> {
+    // Only scan the attribute header before the first unquoted comma (never bleed into channel title!)
+    let mut in_q: Option<char> = None;
+    let mut header_end = line.len();
+    for (idx, ch) in line.char_indices() {
+        match in_q {
+            Some(q) if ch == q => in_q = None,
+            None if ch == '"' || ch == '\'' => in_q = Some(ch),
+            None if ch == ',' => {
+                header_end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let header = &line[..header_end];
+    let lower_hdr = header.to_ascii_lowercase();
+    let lower_attr = attr.to_ascii_lowercase();
+    let bytes = lower_hdr.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = lower_hdr[offset..].find(&lower_attr) {
+        let abs = offset + pos;
+        let boundary_ok = abs == 0 || matches!(bytes[abs - 1], b' ' | b'\t' | b':' | b';');
+        let after_key = abs + lower_attr.len();
+        if boundary_ok && after_key < header.len() && bytes[after_key] == b'=' {
+            let val_slice = &header[after_key + 1..];
+            if let Some(first_ch) = val_slice.chars().next()
+                && (first_ch == '"' || first_ch == '\'')
+            {
+                let inner = &val_slice[1..];
+                if let Some(end) = inner.find(first_ch) {
+                    let v = inner[..end].trim();
+                    if !v.is_empty() {
+                        return Some(v.to_string());
+                    }
+                    return None;
+                }
+            }
+        }
+        offset = after_key;
+    }
+    None
+}
+
+fn extract_extinf_title(line: &str) -> Option<String> {
+    let mut in_q: Option<char> = None;
+    for (idx, ch) in line.char_indices() {
+        match in_q {
+            Some(q) if ch == q => in_q = None,
+            None if ch == '"' || ch == '\'' => in_q = Some(ch),
+            None if ch == ',' => {
+                let title = line[idx + 1..].trim();
+                if !title.is_empty() {
+                    return Some(title.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
