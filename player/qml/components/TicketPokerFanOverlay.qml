@@ -499,8 +499,7 @@ Item {
             function cardArcY(idx) {
                 var norm = idx - 1.5
                 var arc = (norm * norm) * 7.0 * fanOverlay.fanProgress
-                var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
-                return arc + (1.0 - fanOverlay.fanProgress) * 40 - (lifted ? 18 : 0)
+                return arc + (1.0 - fanOverlay.fanProgress) * 40
             }
             function cardAngle(idx) {
                 var lifted = (fanOverlay.activeCardIdx === idx || fanOverlay.hoveredCardIdx === idx)
@@ -529,9 +528,12 @@ Item {
                 scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.55)
 
-                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                transform: Translate {
+                    y: card0.isLifted ? -18 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durBase; easing.type: Theme.easeOutEmphasized } }
 
                 // Soft layered paper cast shadow
                 Rectangle {
@@ -733,9 +735,12 @@ Item {
                 scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.48)
 
-                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                transform: Translate {
+                    y: card1.isLifted ? -18 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durBase; easing.type: Theme.easeOutEmphasized } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
@@ -963,9 +968,12 @@ Item {
                 scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.42)
 
-                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                transform: Translate {
+                    y: card2.isLifted ? -18 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durBase; easing.type: Theme.easeOutEmphasized } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10
@@ -1212,9 +1220,12 @@ Item {
                 scale: isLifted ? 1.03 : (0.94 + 0.06 * fanOverlay.fanProgress)
                 opacity: Math.min(1.0, fanOverlay.fanProgress * 1.36)
 
-                Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 220; easing.type: Easing.OutExpo } }
-                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: 190; easing.type: Easing.OutExpo } }
+                transform: Translate {
+                    y: card3.isLifted ? -18 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                Behavior on scale { enabled: !Theme.reducedMotion && !fanOpenAnim.running; NumberAnimation { duration: Theme.durBase; easing.type: Theme.easeOutEmphasized } }
 
                 Rectangle {
                     anchors.fill: parent; anchors.topMargin: 10; anchors.leftMargin: 5; anchors.rightMargin: -5; anchors.bottomMargin: -10

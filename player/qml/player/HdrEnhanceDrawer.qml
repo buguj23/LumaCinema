@@ -122,10 +122,19 @@ GlassIsland {
             // =================================================================
             // TAB 1: PICTURE, HDR TONE CURVE, ENHANCEMENT & ANALYSIS SCOPE
             // =================================================================
-            Column {
+            BentoMotion {
                 visible: drawer.activeTab === "picture"
+                active: drawer.visible && drawer.activeTab === "picture"
                 width: parent.width
-                spacing: 8
+                height: pictureTabCol.implicitHeight
+                enterOffsetY: 6
+                enterDuration: Theme.durFeedbackSlow
+                exitDuration: Theme.durFeedbackFast
+
+                Column {
+                    id: pictureTabCol
+                    width: parent.width
+                    spacing: 8
 
                 // Concise 1-line honest SDR note (replaces giant 3-line warning block)
                 Rectangle {
@@ -481,15 +490,25 @@ GlassIsland {
                         color: "#8e96a6"; font.pixelSize: 10
                     }
                 }
+                }
             }
 
             // =================================================================
             // TAB 2: SCALERS, CUSTOM GLSL CHAIN, PIPEWIRE AUDIO & GPU TELEMETRY
             // =================================================================
-            Column {
+            BentoMotion {
                 visible: drawer.activeTab === "shaders"
+                active: drawer.visible && drawer.activeTab === "shaders"
                 width: parent.width
-                spacing: 12
+                height: shadersTabCol.implicitHeight
+                enterOffsetY: 6
+                enterDuration: Theme.durFeedbackSlow
+                exitDuration: Theme.durFeedbackFast
+
+                Column {
+                    id: shadersTabCol
+                    width: parent.width
+                    spacing: 12
 
                 // Neural GLSL Upscaler + CfL_Prediction + SSimDownscaler Presets
                 Column {
@@ -796,6 +815,7 @@ GlassIsland {
                         }
                     }
                 }
+            }
             }
         }
     }

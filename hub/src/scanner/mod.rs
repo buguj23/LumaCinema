@@ -3,7 +3,7 @@ pub mod imgdecode;
 pub mod nfo;
 pub mod subtitles;
 
-use crate::db::{LibraryDb, MediaItem};
+use crate::db::{LibraryDb, MediaItem, SubtitleBatchUpdate};
 use chrono::Datelike;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
@@ -261,6 +261,79 @@ impl std::fmt::Display for ScanError {
 
 impl std::error::Error for ScanError {}
 
+#[derive(Debug, Default, Clone, Copy)]
+struct SubtitleIndexStats {
+    parsed_files: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    updated_items: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    deleted_items: usize,
+}
+
+fn index_batch_sidecar_subtitles(
+    db: &LibraryDb,
+    batch: &[MediaItem],
+    dir_cache: &HashMap<PathBuf, HashSet<String>>,
+) -> SubtitleIndexStats {
+    let mut stats = SubtitleIndexStats::default();
+    let candidate_paths: Vec<String> = batch
+        .iter()
+        .filter(|item| item.backing_path.is_empty())
+        .map(|item| item.path.clone())
+        .collect();
+    if candidate_paths.is_empty() {
+        return stats;
+    }
+
+    let subtitle_index = subtitles::build_subtitle_index(dir_cache);
+    let existing_fps = db
+        .get_subtitle_fingerprints(&candidate_paths)
+        .unwrap_or_default();
+    let mut updates: Vec<SubtitleBatchUpdate> = Vec::new();
+
+    for item in batch {
+        if !item.backing_path.is_empty() {
+            continue;
+        }
+        let sidecars = subtitles::discover_sidecar_subtitles_from_index(
+            Path::new(&item.path),
+            &subtitle_index,
+        );
+        if let Some((fp, selected)) = subtitles::compute_sidecar_fingerprint(&sidecars) {
+            if existing_fps.get(&item.path).is_some_and(|prev| prev == &fp) {
+                continue;
+            }
+            let mut merged = Vec::new();
+            for sub in selected {
+                stats.parsed_files += 1;
+                merged.extend(subtitles::parse_subtitle_file(&sub));
+                if merged.len() >= subtitles::MAX_CUES_PER_MEDIA {
+                    merged.truncate(subtitles::MAX_CUES_PER_MEDIA);
+                    break;
+                }
+            }
+            stats.updated_items += 1;
+            updates.push(SubtitleBatchUpdate {
+                media_path: item.path.clone(),
+                fingerprint: Some(fp),
+                cues: merged,
+            });
+        } else if existing_fps.contains_key(&item.path) {
+            stats.deleted_items += 1;
+            updates.push(SubtitleBatchUpdate {
+                media_path: item.path.clone(),
+                fingerprint: None,
+                cues: Vec::new(),
+            });
+        }
+    }
+
+    if !updates.is_empty() {
+        let _ = db.replace_subtitle_cues_batch(&updates);
+    }
+    stats
+}
+
 /// Instant pure-metadata batch scan (NO synchronous ffmpeg fork inside the scan loop!).
 /// Returns `(indexed, pruned, pending_enrichment_jobs)` so both ffprobe stream probing (even for
 /// files with local `poster.jpg` or audio-only tracks) and thumbnail generation run asynchronously
@@ -270,6 +343,14 @@ pub fn scan_directory(
     root: &Path,
     thumb_cache_dir: &Path,
 ) -> Result<ScanReport, ScanError> {
+    scan_directory_with_subtitle_stats(db, root, thumb_cache_dir).map(|(report, _)| report)
+}
+
+fn scan_directory_with_subtitle_stats(
+    db: &LibraryDb,
+    root: &Path,
+    thumb_cache_dir: &Path,
+) -> Result<(ScanReport, SubtitleIndexStats), ScanError> {
     if !root.exists() {
         return Err(ScanError::NotFound(root.to_path_buf()));
     }
@@ -619,26 +700,9 @@ pub fn scan_directory(
     }
     let _ = db.prune_orphan_thumbnails(thumb_cache_dir);
 
-    // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search
-    for item in &batch {
-        if !item.backing_path.is_empty() {
-            continue;
-        }
-        let sidecars = subtitles::discover_sidecar_subtitles(Path::new(&item.path));
-        if !sidecars.is_empty() {
-            let mut merged = Vec::new();
-            for sub in sidecars.into_iter().take(2) {
-                merged.extend(subtitles::parse_subtitle_file(&sub));
-                if merged.len() >= 5000 {
-                    merged.truncate(5000);
-                    break;
-                }
-            }
-            if !merged.is_empty() {
-                let _ = db.replace_subtitle_cues(&item.path, &merged);
-            }
-        }
-    }
+    // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search,
+    // reusing `dir_cache`, skipping unchanged files by fingerprint, and batching FTS5 writes.
+    let subtitle_stats = index_batch_sidecar_subtitles(db, &batch, &dir_cache);
 
     // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
     // duration_sec or accent_color (including videos with local poster.jpg and audio-only FLAC/MP3 tracks!).
@@ -669,13 +733,16 @@ pub fn scan_directory(
             });
         }
     }
-    Ok(ScanReport {
-        indexed,
-        pruned,
-        pending_jobs,
-        traversal_complete,
-        errors: traversal_errors,
-    })
+    Ok((
+        ScanReport {
+            indexed,
+            pruned,
+            pending_jobs,
+            traversal_complete,
+            errors: traversal_errors,
+        },
+        subtitle_stats,
+    ))
 }
 
 async fn drain_bounded_thumb_jobs_tracked<F, Fut>(
@@ -1193,7 +1260,7 @@ async fn image_mean_luma_async(img_path: &Path) -> Option<f64> {
     }
     let mut sum = 0.0f64;
     let mut n = 0.0f64;
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         n += 1.0;
     }
@@ -1521,8 +1588,10 @@ fn compute_waveform_bins_from_s16le(pcm_bytes: &[u8], bins: usize) -> Vec<f32> {
         return vec![0.25; n_bins];
     }
     let samples: Vec<f32> = pcm_bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
         .collect();
     if samples.is_empty() {
         return vec![0.25; n_bins];
@@ -2191,7 +2260,7 @@ fn dominant_oklch_hex(rgb: &[u8], ambient_guardrails: bool) -> Option<String> {
     let mut total_b = 0.0f64;
     let mut count = 0.0f64;
 
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let lr = srgb_u8_to_linear(px[0]);
         let lg = srgb_u8_to_linear(px[1]);
         let lb = srgb_u8_to_linear(px[2]);
@@ -3210,15 +3279,14 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
     let mut tech_cut = tokens.len();
 
     for (idx, u) in upper_tokens.iter().enumerate() {
-        if season_episode.is_none() {
-            if let Some(ep) = parse_season_episode(u)
+        if season_episode.is_none()
+            && let Some(ep) = parse_season_episode(u)
                 .or_else(|| parse_ep_or_ova_token(u))
                 .or_else(|| parse_cjk_episode_token(tokens[idx]))
-            {
-                season_episode = Some(ep);
-                tech_cut = tech_cut.min(idx);
-                continue;
-            }
+        {
+            season_episode = Some(ep);
+            tech_cut = tech_cut.min(idx);
+            continue;
         }
         if is_tech_tag(u) {
             tech_cut = tech_cut.min(idx);
@@ -4201,6 +4269,220 @@ FILE "Album.flac" WAVE
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, standalone.to_string_lossy());
         assert!(items[0].backing_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_directory_skips_unchanged_reindexes_modified_and_clears_deleted_sidecars() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_sub_fp_integration_{}_{nanos}",
+            std::process::id()
+        ));
+        let media_dir = base.join("Movies");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let movie_a = media_dir.join("Alpha.mkv");
+        let sub_a = media_dir.join("Alpha.zh.srt");
+        let movie_b = media_dir.join("Beta.mkv");
+        let sub_b = media_dir.join("Beta.srt");
+        let movie_c = media_dir.join("Gamma.mkv");
+        let sub_c = media_dir.join("Gamma.srt");
+
+        std::fs::write(&movie_a, b"mkv-alpha-0001").unwrap();
+        std::fs::write(
+            &sub_a,
+            "1\n00:00:01,000 --> 00:00:03,000\nAlpha original moonlight dialogue\n",
+        )
+        .unwrap();
+        std::fs::write(&movie_b, b"mkv-beta-0002").unwrap();
+        std::fs::write(
+            &sub_b,
+            "1\n00:00:05,000 --> 00:00:08,000\nBeta starlight quote\n",
+        )
+        .unwrap();
+        std::fs::write(&movie_c, b"mkv-gamma-0003").unwrap();
+        std::fs::write(
+            &sub_c,
+            "1\n00:00:09,000 --> 00:00:12,000\nGamma ephemeral line\n",
+        )
+        .unwrap();
+
+        let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+        // 1. Initial scan indexes all 3 sidecars in a single batched write transaction.
+        let (rep1, stats1) =
+            scan_directory_with_subtitle_stats(&db, &media_dir, &thumb_dir).unwrap();
+        assert_eq!(rep1.indexed, 3);
+        assert_eq!(stats1.parsed_files, 3);
+        assert_eq!(stats1.updated_items, 3);
+        assert_eq!(db.subtitle_write_tx_count(), 1);
+        assert_eq!(db.search_dialogue("moonlight", 10).unwrap().len(), 1);
+        assert_eq!(db.search_dialogue("starlight", 10).unwrap().len(), 1);
+        assert_eq!(db.search_dialogue("ephemeral", 10).unwrap().len(), 1);
+
+        // 2. Unchanged rescan parses 0 files and opens 0 subtitle write transactions.
+        db.reset_subtitle_write_tx_count();
+        let (rep2, stats2) =
+            scan_directory_with_subtitle_stats(&db, &media_dir, &thumb_dir).unwrap();
+        assert_eq!(rep2.indexed, 3);
+        assert_eq!(stats2.parsed_files, 0);
+        assert_eq!(stats2.updated_items, 0);
+        assert_eq!(stats2.deleted_items, 0);
+        assert_eq!(db.subtitle_write_tx_count(), 0);
+        assert_eq!(db.search_dialogue("moonlight", 10).unwrap().len(), 1);
+
+        // 3. Modify Alpha.zh.srt and delete Beta.srt, then rescan.
+        std::fs::write(
+            &sub_a,
+            "1\n00:00:01,000 --> 00:00:04,000\nAlpha updated sunrise translation line\n",
+        )
+        .unwrap();
+        std::fs::remove_file(&sub_b).unwrap();
+
+        db.reset_subtitle_write_tx_count();
+        let (_rep3, stats3) =
+            scan_directory_with_subtitle_stats(&db, &media_dir, &thumb_dir).unwrap();
+        assert_eq!(
+            stats3.parsed_files, 1,
+            "only modified Alpha.zh.srt should be parsed"
+        );
+        assert_eq!(stats3.updated_items, 1);
+        assert_eq!(stats3.deleted_items, 1);
+        assert_eq!(db.subtitle_write_tx_count(), 1);
+        assert!(db.search_dialogue("moonlight", 10).unwrap().is_empty());
+        assert_eq!(db.search_dialogue("sunrise", 10).unwrap().len(), 1);
+        assert!(db.search_dialogue("starlight", 10).unwrap().is_empty());
+        let fps_after_del = db
+            .get_subtitle_fingerprints(&[
+                movie_a.to_string_lossy().to_string(),
+                movie_b.to_string_lossy().to_string(),
+                movie_c.to_string_lossy().to_string(),
+            ])
+            .unwrap();
+        assert!(fps_after_del.contains_key(&movie_a.to_string_lossy().to_string()));
+        assert!(!fps_after_del.contains_key(&movie_b.to_string_lossy().to_string()));
+        assert!(fps_after_del.contains_key(&movie_c.to_string_lossy().to_string()));
+
+        // 4. Delete Gamma.mkv (and Gamma.srt) -> ghost pruning removes orphaned cues + fingerprint.
+        std::fs::remove_file(&movie_c).unwrap();
+        std::fs::remove_file(&sub_c).unwrap();
+        db.reset_subtitle_write_tx_count();
+        let (rep4, stats4) =
+            scan_directory_with_subtitle_stats(&db, &media_dir, &thumb_dir).unwrap();
+        assert_eq!(rep4.pruned, 1);
+        assert_eq!(stats4.parsed_files, 0);
+        assert_eq!(db.subtitle_write_tx_count(), 0);
+        assert!(db.search_dialogue("ephemeral", 10).unwrap().is_empty());
+        let gamma_fps = db
+            .get_subtitle_fingerprints(&[movie_c.to_string_lossy().to_string()])
+            .unwrap();
+        assert!(gamma_fps.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn benchmark_rescan_500_media_and_500_srt_baseline_vs_fingerprinted_batch() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("luma_sub_bench_500_{}_{nanos}", std::process::id()));
+        let media_dir = base.join("FlatLibrary");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&media_dir).unwrap();
+
+        let mut media_paths = Vec::with_capacity(500);
+        for i in 0..500 {
+            let mp = media_dir.join(format!("Film_{i:04}.mkv"));
+            let sp = media_dir.join(format!("Film_{i:04}.zh.srt"));
+            std::fs::write(&mp, b"dummy-mkv-payload").unwrap();
+            std::fs::write(
+                &sp,
+                format!(
+                    "1\n00:00:01,000 --> 00:00:03,000\nOpening quote for film {i:04}\n\n\
+                     2\n00:00:04,000 --> 00:00:06,000\nSecond dialogue line for film {i:04}\n"
+                ),
+            )
+            .unwrap();
+            media_paths.push(mp);
+        }
+
+        // Baseline: simulate pre-fix unconditional discover_sidecar_subtitles + parse + per-file replace_subtitle_cues.
+        let baseline_db = LibraryDb::open(&base.join("baseline.db")).unwrap();
+        let _ = scan_directory(&baseline_db, &media_dir, &thumb_dir).unwrap();
+        baseline_db.reset_subtitle_write_tx_count();
+        let baseline_start = std::time::Instant::now();
+        let mut baseline_parsed = 0usize;
+        for mp in &media_paths {
+            let sidecars = subtitles::discover_sidecar_subtitles(mp);
+            if !sidecars.is_empty() {
+                let mut merged = Vec::new();
+                for sub in sidecars.into_iter().take(2) {
+                    baseline_parsed += 1;
+                    merged.extend(subtitles::parse_subtitle_file(&sub));
+                    if merged.len() >= subtitles::MAX_CUES_PER_MEDIA {
+                        merged.truncate(subtitles::MAX_CUES_PER_MEDIA);
+                        break;
+                    }
+                }
+                if !merged.is_empty() {
+                    let _ = baseline_db.replace_subtitle_cues(&mp.to_string_lossy(), &merged);
+                }
+            }
+        }
+        let baseline_elapsed = baseline_start.elapsed();
+        let baseline_txs = baseline_db.subtitle_write_tx_count();
+
+        // Post-fix: initial scan (batched) followed by unchanged rescan.
+        let postfix_db = LibraryDb::open(&base.join("postfix.db")).unwrap();
+        let (init_rep, init_stats) =
+            scan_directory_with_subtitle_stats(&postfix_db, &media_dir, &thumb_dir).unwrap();
+        assert_eq!(init_rep.indexed, 500);
+        assert_eq!(init_stats.parsed_files, 500);
+        let initial_txs = postfix_db.subtitle_write_tx_count();
+        assert_eq!(
+            initial_txs,
+            500usize.div_ceil(crate::db::SUBTITLE_BATCH_TX_SIZE)
+        );
+
+        postfix_db.reset_subtitle_write_tx_count();
+        let postfix_start = std::time::Instant::now();
+        let (rescan_rep, rescan_stats) =
+            scan_directory_with_subtitle_stats(&postfix_db, &media_dir, &thumb_dir).unwrap();
+        let postfix_elapsed = postfix_start.elapsed();
+        let postfix_txs = postfix_db.subtitle_write_tx_count();
+
+        eprintln!(
+            "[bench-500] baseline_rescan={:.2}ms parsed={} write_txs={} | postfix_rescan={:.2}ms parsed={} write_txs={} (initial_batch_txs={})",
+            baseline_elapsed.as_secs_f64() * 1000.0,
+            baseline_parsed,
+            baseline_txs,
+            postfix_elapsed.as_secs_f64() * 1000.0,
+            rescan_stats.parsed_files,
+            postfix_txs,
+            initial_txs
+        );
+
+        assert_eq!(baseline_parsed, 500);
+        assert_eq!(baseline_txs, 500);
+        assert_eq!(rescan_rep.indexed, 500);
+        assert_eq!(rescan_stats.parsed_files, 0);
+        assert_eq!(postfix_txs, 0);
+        assert_eq!(
+            postfix_db
+                .search_dialogue("Opening quote for film 0499", 5)
+                .unwrap()
+                .len(),
+            1
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

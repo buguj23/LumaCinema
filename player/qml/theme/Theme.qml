@@ -368,11 +368,44 @@ QtObject {
     readonly property int radiusSheet:     24
     readonly property int radiusPill:      999
 
+    // Legacy motion duration tokens (100% backward compatible, resolve to 0 under reducedMotion)
     readonly property int durPress:   reducedMotion ? 0 : 115
     readonly property int durRelease: reducedMotion ? 0 : 75
     readonly property int durFast:    reducedMotion ? 0 : 120
     readonly property int durBase:    reducedMotion ? 0 : 190
     readonly property int durSlow:    reducedMotion ? 0 : 280
+
+    // Standardized motion tokens: UI feedback (120-240ms), drawers/routes (240-380ms), Bento stagger (30-60ms)
+    readonly property int durFeedbackFast: reducedMotion ? 0 : 140
+    readonly property int durFeedback:     reducedMotion ? 0 : 180
+    readonly property int durFeedbackSlow: reducedMotion ? 0 : 220
+    readonly property int durDrawerExit:   reducedMotion ? 0 : 240
+    readonly property int durDrawerEnter:  reducedMotion ? 0 : 280
+    readonly property int durRoute:        reducedMotion ? 0 : 320
+    readonly property int durSheet:        reducedMotion ? 0 : 360
+    readonly property int durStaggerStep:  reducedMotion ? 0 : 40
+    readonly property int durStaggerCap:   reducedMotion ? 0 : 240
+
+    // Standardized easing curves
+    readonly property int easeOut:           Easing.OutCubic
+    readonly property int easeOutEmphasized: Easing.OutQuint
+    readonly property int easeInOut:         Easing.InOutCubic
+
+    // Restrained spring parameters (<= 1.08 bounce) reserved for expressive pills & toggles
+    readonly property real springStiffness: 4.8
+    readonly property real springDamping:   0.52
+    readonly property real springEpsilon:   0.25
+    readonly property real springBounceMax: 1.06
+
+    // Standardized GPU-composited Bento scale tokens (never animate scale(0))
+    readonly property real bentoEnterScale: 0.96
+    readonly property real bentoHoverScale: 1.02
+    readonly property real bentoPressScale: 0.97
+
+    function staggerDelay(index) {
+        if (reducedMotion || index <= 0) return 0
+        return Math.min(durStaggerCap, index * durStaggerStep)
+    }
 
     // Dynamically resolved sans-serif & monospace fonts
     readonly property string fontSans: (typeof AppFonts !== "undefined" && AppFonts && AppFonts.sans) ? AppFonts.sans : "Noto Sans CJK SC"

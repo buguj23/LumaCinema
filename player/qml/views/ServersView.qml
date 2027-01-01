@@ -81,14 +81,19 @@ Item {
             topPadding: 16
             spacing: 16
 
-            // Section 1: Collapsible Spring-Animated Add Remote Source Drawer
+            // Section 1: Collapsible Add Remote Source Drawer (GPU-composited via BentoMotion)
             Item {
                 width: parent.width
                 height: serversView.addDrawerOpen ? (addCol.implicitHeight + 32) : 0
+                visible: serversView.addDrawerOpen
                 clip: true
-                opacity: serversView.addDrawerOpen ? 1.0 : 0.0
-                Behavior on height { enabled: !Theme.reducedMotion; NumberAnimation { duration: 320; easing.type: Easing.OutExpo } }
-                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+
+                BentoMotion {
+                    anchors.fill: parent
+                    active: serversView.addDrawerOpen
+                    enterOffsetY: -10
+                    enterDuration: Theme.durDrawerEnter
+                    exitDuration: Theme.durDrawerExit
 
             Rectangle {
                 anchors.fill: parent; radius: 14
@@ -245,6 +250,7 @@ Item {
                     }
                 }
             }
+                }
             } // end addDrawer Item
 
             // Section 2: Saved Remote Sources

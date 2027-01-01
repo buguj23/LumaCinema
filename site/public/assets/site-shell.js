@@ -182,10 +182,43 @@
     });
   }
 
+  function initComplianceFilter() {
+    const filterButtons = document.querySelectorAll(".filter-btn");
+    const inventoryRows = document.querySelectorAll("#inventory-body tr");
+    if (!filterButtons.length || !inventoryRows.length) return;
+
+    filterButtons.forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        const filter = btn.getAttribute("data-filter");
+        filterButtons.forEach(function (b) {
+          b.setAttribute("aria-pressed", "false");
+          b.classList.remove("bg-primary-container", "text-on-primary-fixed", "border-primary-container");
+          b.classList.add("bg-sunken-chrome", "text-ink-secondary", "border-outline-variant");
+        });
+        btn.setAttribute("aria-pressed", "true");
+        btn.classList.remove("bg-sunken-chrome", "text-ink-secondary", "border-outline-variant");
+        btn.classList.add("bg-primary-container", "text-on-primary-fixed", "border-primary-container");
+
+        let visibleCount = 0;
+        inventoryRows.forEach(function (row) {
+          const categories = row.getAttribute("data-category") || "";
+          const show = filter === "all" || categories.includes(filter);
+          row.classList.toggle("hidden", !show);
+          if (show) visibleCount += 1;
+        });
+
+        announce(
+          "Showing " + visibleCount + " of " + inventoryRows.length + " components for filter " + btn.textContent.trim() + "."
+        );
+      });
+    });
+  }
+
   function init() {
     ensureAnnouncer();
     initMobileNav();
     initCopyButtons();
+    initComplianceFilter();
   }
 
   window.LumaSiteShell = {
