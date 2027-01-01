@@ -2,6 +2,8 @@
 #include "backend/MpvIpcProtocol.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/UrlSanitizer.hpp"
+#include "display/WaylandDisplayAdapter.hpp"
+#include "display/WaylandSubsurfaceMpvHost.hpp"
 
 #include <QCoreApplication>
 #include <QDebug>
@@ -145,6 +147,13 @@ DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
 DirectHdrLauncher::~DirectHdrLauncher() {
     m_emitter->invalidate();
     stop(true);
+}
+
+void DirectHdrLauncher::setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter) {
+    m_waylandAdapter = adapter;
+    if (m_subsurfaceHost) {
+        m_subsurfaceHost->setDisplayAdapter(adapter);
+    }
 }
 
 void DirectHdrLauncher::clearMpvProbeCache() {
@@ -334,8 +343,44 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         }
     }
 
-    const QStringList args = buildLaunchArgs(p, mpvVer, isWayland, effectiveHwdec, m_ipcPath, headerCfgPath);
+    int waylandClientFd = -1;
+    bool useWaylandSubsurface = false;
+#ifdef Q_OS_UNIX
+    if (isWayland && m_waylandAdapter && m_waylandAdapter->isConnected()
+        && m_waylandAdapter->nativeDisplay() && m_waylandAdapter->subcompositor()
+        && m_waylandAdapter->parentSurface()) {
+        if (!m_subsurfaceHost) {
+            m_subsurfaceHost = std::make_unique<WaylandSubsurfaceMpvHost>(m_waylandAdapter.data(), this);
+            connect(m_subsurfaceHost.get(), &WaylandSubsurfaceMpvHost::surfaceLost, this,
+                    [this](const QString &reason) {
+                        if (m_active && m_embeddedWaylandSubsurface) {
+                            qWarning().noquote() << "[LumaCinema DirectHDR] Wayland subsurface lost:" << reason;
+                        }
+                    });
+        } else {
+            m_subsurfaceHost->setDisplayAdapter(m_waylandAdapter.data());
+        }
+        if (m_subsurfaceHost->start()) {
+            waylandClientFd = m_subsurfaceHost->takeClientSocketFd();
+            useWaylandSubsurface = (waylandClientFd >= 0);
+        }
+    }
+#endif
+    m_embeddedWaylandSubsurface = useWaylandSubsurface;
+
+    const QStringList args = buildLaunchArgs(
+        p, mpvVer, isWayland, effectiveHwdec, m_ipcPath, headerCfgPath, useWaylandSubsurface);
     if (args.isEmpty()) {
+#ifdef Q_OS_UNIX
+        if (waylandClientFd >= 0) {
+            ::close(waylandClientFd);
+            waylandClientFd = -1;
+        }
+#endif
+        if (m_subsurfaceHost) {
+            m_subsurfaceHost->teardown();
+        }
+        m_embeddedWaylandSubsurface = false;
         cleanupTempFiles();
         return false;
     }
@@ -349,6 +394,10 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
         m_ipcConnectTimer->stop();
         resetIpcSocket();
+        if (m_subsurfaceHost) {
+            m_subsurfaceHost->teardown();
+        }
+        m_embeddedWaylandSubsurface = false;
         QString stderrText;
         QString stdoutText;
         if (m_proc) {
@@ -398,6 +447,10 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
             clearMpvProbeCache();
             m_ipcConnectTimer->stop();
             resetIpcSocket();
+            if (m_subsurfaceHost) {
+                m_subsurfaceHost->teardown();
+            }
+            m_embeddedWaylandSubsurface = false;
             cleanupTempFiles();
             if (m_proc) {
                 m_proc->deleteLater();
@@ -419,15 +472,42 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     });
 
     // Fully asynchronous QProcess::start + ordered persistent IPC socket (LNX-03 & LNX-11):
-    // Pass authoritative LUMA_NVOF_PLUGIN path so .vpy always loads the exact matched .so!
+    // Pass authoritative LUMA_NVOF_PLUGIN path and WAYLAND_SOCKET=<fd> (with FD_CLOEXEC cleared
+    // strictly on the inherited child FD in pre-exec setup).
+    QProcessEnvironment procEnv = QProcessEnvironment::systemEnvironment();
+    bool hasCustomEnv = false;
     if (!p.nvofPluginPath.isEmpty()) {
-        QProcessEnvironment procEnv = QProcessEnvironment::systemEnvironment();
         procEnv.insert(QStringLiteral("LUMA_NVOF_PLUGIN"), p.nvofPluginPath);
+        hasCustomEnv = true;
+    }
+#ifdef Q_OS_UNIX
+    if (waylandClientFd >= 0) {
+        procEnv.remove(QStringLiteral("WAYLAND_DISPLAY"));
+        procEnv.insert(QStringLiteral("WAYLAND_SOCKET"), QString::number(waylandClientFd));
+        hasCustomEnv = true;
+        m_proc->setChildProcessModifier([waylandClientFd]() {
+            const int flags = ::fcntl(waylandClientFd, F_GETFD);
+            if (flags >= 0) {
+                ::fcntl(waylandClientFd, F_SETFD, flags & ~FD_CLOEXEC);
+            }
+        });
+    }
+#endif
+    if (hasCustomEnv) {
         m_proc->setProcessEnvironment(procEnv);
     }
     qInfo().noquote() << "[LumaCinema DirectHDR] launching bin=" << mpvBin
-                      << "ver=" << mpvVer.major << "." << mpvVer.minor << "ipc=" << m_ipcPath;
+                      << "ver=" << mpvVer.major << "." << mpvVer.minor
+                      << "ipc=" << m_ipcPath
+                      << "waylandSubsurface=" << useWaylandSubsurface;
     m_proc->start(mpvBin, args);
+#ifdef Q_OS_UNIX
+    // Immediately close parent's copy of the client FD so EOF propagates immediately on mpv exit/crash.
+    if (waylandClientFd >= 0) {
+        ::close(waylandClientFd);
+        waylandClientFd = -1;
+    }
+#endif
     m_active = true;
     m_ipcConnectTimer->start();
     return true;
@@ -623,6 +703,10 @@ void DirectHdrLauncher::onIpcReadyRead() {
 void DirectHdrLauncher::stop(bool waitSynchronously) {
     ++m_launchGen;
     m_ipcConnectTimer->stop();
+    if (m_subsurfaceHost) {
+        m_subsurfaceHost->teardown();
+    }
+    m_embeddedWaylandSubsurface = false;
     if (m_proc) {
         if (waitSynchronously) {
             QElapsedTimer deadline;

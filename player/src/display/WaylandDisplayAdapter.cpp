@@ -96,6 +96,8 @@ struct WaylandDisplayAdapter::Impl {
     wl_registry *registry = nullptr;
     wl_compositor *compositor = nullptr;
     uint32_t compositorName = 0;
+    wl_subcompositor *subcompositor = nullptr;
+    uint32_t subcompositorName = 0;
     wl_surface *boundSurface = nullptr;
 
     struct TrackedOutput {
@@ -671,6 +673,10 @@ struct WaylandDisplayAdapter::Impl {
             impl->compositor = static_cast<wl_compositor *>(
                 wl_registry_bind(reg, name, &wl_compositor_interface, std::min<uint32_t>(version, 4)));
             impl->compositorName = name;
+        } else if (std::strcmp(interface, wl_subcompositor_interface.name) == 0 && !impl->subcompositor) {
+            impl->subcompositor = static_cast<wl_subcompositor *>(
+                wl_registry_bind(reg, name, &wl_subcompositor_interface, 1));
+            impl->subcompositorName = name;
         } else if (std::strcmp(interface, wl_output_interface.name) == 0) {
             auto tracked = std::make_unique<TrackedOutput>();
             tracked->parent = impl;
@@ -834,6 +840,12 @@ struct WaylandDisplayAdapter::Impl {
             impl->compositor = nullptr;
             impl->compositorName = 0;
         }
+        if (impl->subcompositor && impl->subcompositorName == name) {
+            wl_subcompositor_destroy(impl->subcompositor);
+            impl->subcompositor = nullptr;
+            impl->subcompositorName = 0;
+            impl->owner->m_caps.hasSubcompositor = false;
+        }
 #ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
         if (impl->colorMgr && impl->colorMgrName == name) {
             for (auto &o : impl->outputs) {
@@ -976,6 +988,7 @@ struct WaylandDisplayAdapter::Impl {
 #ifdef LUMA_HAS_WL_VIEWPORTER
         if (viewporter) wp_viewporter_destroy(viewporter);
 #endif
+        if (subcompositor) wl_subcompositor_destroy(subcompositor);
         if (compositor) wl_compositor_destroy(compositor);
         if (registry) wl_registry_destroy(registry);
     }
@@ -1041,6 +1054,42 @@ wp_viewporter *WaylandDisplayAdapter::viewporter() const {
 #endif
 }
 
+wl_display *WaylandDisplayAdapter::nativeDisplay() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl ? m_impl->display : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+wl_compositor *WaylandDisplayAdapter::compositor() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl ? m_impl->compositor : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+wl_subcompositor *WaylandDisplayAdapter::subcompositor() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl ? m_impl->subcompositor : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+wl_surface *WaylandDisplayAdapter::parentSurface() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl ? m_impl->currentSurface() : nullptr;
+#else
+    return nullptr;
+#endif
+}
+
+QQuickWindow *WaylandDisplayAdapter::attachedWindow() const {
+    return m_impl ? m_impl->window.data() : nullptr;
+}
+
 void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
     QStringList active;
 #ifdef LUMA_HAS_WAYLAND_NATIVE
@@ -1075,6 +1124,7 @@ void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {
 #ifdef LUMA_HAS_WL_VIEWPORTER
     if (m_impl->viewporter) active << QStringLiteral("wp_viewporter");
 #endif
+    if (m_impl->subcompositor) active << QStringLiteral("wl_subcompositor");
     m_nativeBlurAvailable = (m_impl->compositor != nullptr) && hasBlurProto;
     if (!m_nativeBlurAvailable) m_nativeBlurActive = false;
 #endif

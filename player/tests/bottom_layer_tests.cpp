@@ -11,6 +11,7 @@
 #include "core/PipelineDiagnostics.hpp"
 #include "core/WaylandNativeBridge.hpp"
 #include "display/HeadlessDisplayAdapter.hpp"
+#include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "gpu/GpuDeviceIdentity.hpp"
 #include "platform/CapabilityProbe.hpp"
@@ -34,16 +35,32 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
+#include <cstring>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 #include <limits>
 #include <type_traits>
 
+#ifdef Q_OS_UNIX
+#include <fcntl.h>
+#include <unistd.h>
+#endif
+
+#if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
+#include <wayland-client.h>
+#include "wayland-xdg-shell-client-protocol.h"
+#endif
+
 static_assert(std::is_base_of_v<luma::IVideoEngine, luma::MpvPlayerController>);
 static_assert(!std::is_abstract_v<luma::MpvPlayerController>);
 static_assert(std::is_base_of_v<luma::IVideoSurfaceHost, luma::VideoViewportItem>);
+static_assert(std::is_base_of_v<luma::IVideoSurfaceHost, luma::WaylandSubsurfaceMpvHost>);
+static_assert(!std::is_abstract_v<luma::WaylandSubsurfaceMpvHost>);
 
 namespace {
 
@@ -1168,6 +1185,246 @@ void testPipelineDiagnosticsSchemaV1() {
            "Explicit glFinish fallback reports zeroGlFinishStall == false");
 }
 
+void testWaylandSubsurfaceMpvHost() {
+    WaylandSubsurfaceMpvHost host;
+    expect(host.hostKind() == SurfaceHostKind::WaylandSubsurface,
+           "WaylandSubsurfaceMpvHost reports SurfaceHostKind::WaylandSubsurface");
+    expect(surfaceHostKindToString(host.hostKind()) == QLatin1String("wl_subsurface"),
+           "SurfaceHostKind::WaylandSubsurface maps to wl_subsurface string");
+
+    const SurfaceHostStats initStats = host.stats();
+    expect(initStats.hostKind == SurfaceHostKind::WaylandSubsurface
+               && initStats.fboCopiesPerFrame == 0
+               && initStats.zeroGlFinishStall
+               && !initStats.rendererName.isEmpty(),
+           "WaylandSubsurfaceMpvHost reports valid SurfaceHostStats");
+
+    const QStringList globals = WaylandSubsurfaceMpvHost::supportedForwardedGlobals();
+    expect(globals.contains(QStringLiteral("wl_compositor"))
+               && globals.contains(QStringLiteral("wl_shm"))
+               && globals.contains(QStringLiteral("zwp_linux_dmabuf_v1"))
+               && globals.contains(QStringLiteral("wp_linux_drm_syncobj_manager_v1"))
+               && globals.contains(QStringLiteral("wp_color_manager_v1"))
+               && globals.contains(QStringLiteral("wp_color_representation_manager_v1"))
+               && globals.contains(QStringLiteral("wp_viewporter"))
+               && globals.contains(QStringLiteral("wp_presentation"))
+               && globals.contains(QStringLiteral("wp_fractional_scale_manager_v1")),
+           "WaylandSubsurfaceMpvHost advertises all 9 required zero-copy Wayland globals");
+
+    VideoPostParams post;
+    post.enabled = true;
+    host.setPostParams(post);
+    host.setResizeDebounceMs(15);
+    expect(host.resizeDebounceMs() == 15, "WaylandSubsurfaceMpvHost updates resize debounce interval");
+
+#if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
+    auto countOpenFds = []() -> int {
+        return static_cast<int>(QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).size());
+    };
+    const int baselineFds = countOpenFds();
+
+    // 1. Real in-process wayland-server + wayland-client handshake, synchronized resize, and EOF teardown
+    {
+        bool disconnectedSignal = false;
+        bool surfaceLostSignal = false;
+        QObject::connect(&host, &WaylandSubsurfaceMpvHost::clientDisconnected, &host,
+                         [&]() { disconnectedSignal = true; });
+        QObject::connect(&host, &WaylandSubsurfaceMpvHost::surfaceLost, &host,
+                         [&](const QString &) { surfaceLostSignal = true; });
+
+        expect(host.start() && host.isServerRunning(),
+               "WaylandSubsurfaceMpvHost::start() starts private wl_display server and socketpair");
+
+        const int clientFd = host.takeClientSocketFd();
+        expect(clientFd >= 0, "WaylandSubsurfaceMpvHost::takeClientSocketFd() returns valid client FD");
+        const int fdFlags = ::fcntl(clientFd, F_GETFD);
+        expect(fdFlags >= 0 && (fdFlags & FD_CLOEXEC) != 0,
+               "WaylandSubsurfaceMpvHost client socket FD has FD_CLOEXEC set");
+        expect(host.takeClientSocketFd() == -1,
+               "WaylandSubsurfaceMpvHost::takeClientSocketFd() transfers ownership once");
+
+        struct MockClientState {
+            wl_display *dpy = nullptr;
+            wl_compositor *compositor = nullptr;
+            xdg_wm_base *wmBase = nullptr;
+            wl_surface *surface = nullptr;
+            xdg_surface *xdgSurf = nullptr;
+            xdg_toplevel *toplevel = nullptr;
+            std::atomic<int> configureCount{0};
+            std::atomic<int32_t> lastWidth{0};
+            std::atomic<int32_t> lastHeight{0};
+            std::atomic<uint32_t> lastSerial{0};
+            std::atomic<bool> sawXdgWmBase{false};
+            std::atomic<bool> readyToResize{false};
+            std::atomic<bool> shouldAckResize{false};
+            std::atomic<bool> shouldDisconnect{false};
+        };
+        MockClientState clientState;
+
+        std::jthread clientThread([clientFd, &clientState]() {
+            wl_display *dpy = wl_display_connect_to_fd(clientFd);
+            if (!dpy) {
+                ::close(clientFd);
+                return;
+            }
+            clientState.dpy = dpy;
+            wl_registry *reg = wl_display_get_registry(dpy);
+            static const wl_registry_listener kRegListener = {
+                [](void *data, wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+                    auto *st = static_cast<MockClientState *>(data);
+                    if (std::strcmp(iface, wl_compositor_interface.name) == 0 && !st->compositor) {
+                        st->compositor = static_cast<wl_compositor *>(
+                            wl_registry_bind(r, name, &wl_compositor_interface, std::min<uint32_t>(ver, 4)));
+                    } else if (std::strcmp(iface, xdg_wm_base_interface.name) == 0 && !st->wmBase) {
+                        st->sawXdgWmBase.store(true);
+                        st->wmBase = static_cast<xdg_wm_base *>(
+                            wl_registry_bind(r, name, &xdg_wm_base_interface, std::min<uint32_t>(ver, 3)));
+                    }
+                },
+                [](void *, wl_registry *, uint32_t) {},
+            };
+            wl_registry_add_listener(reg, &kRegListener, &clientState);
+            wl_display_roundtrip(dpy);
+
+            if (clientState.compositor && clientState.wmBase) {
+                static const xdg_wm_base_listener kWmListener = {
+                    [](void *, xdg_wm_base *wm, uint32_t serial) { xdg_wm_base_pong(wm, serial); },
+                };
+                xdg_wm_base_add_listener(clientState.wmBase, &kWmListener, &clientState);
+
+                clientState.surface = wl_compositor_create_surface(clientState.compositor);
+                clientState.xdgSurf = xdg_wm_base_get_xdg_surface(clientState.wmBase, clientState.surface);
+                static const xdg_surface_listener kXdgSurfListener = {
+                    [](void *data, xdg_surface *xs, uint32_t serial) {
+                        auto *st = static_cast<MockClientState *>(data);
+                        st->lastSerial.store(serial);
+                        st->configureCount.fetch_add(1);
+                        xdg_surface_ack_configure(xs, serial);
+                        wl_surface_commit(st->surface);
+                        if (st->dpy) wl_display_flush(st->dpy);
+                    },
+                };
+                xdg_surface_add_listener(clientState.xdgSurf, &kXdgSurfListener, &clientState);
+
+                clientState.toplevel = xdg_surface_get_toplevel(clientState.xdgSurf);
+                static const xdg_toplevel_listener kToplevelListener = {
+                    [](void *data, xdg_toplevel *, int32_t w, int32_t h, wl_array *) {
+                        auto *st = static_cast<MockClientState *>(data);
+                        st->lastWidth.store(w);
+                        st->lastHeight.store(h);
+                    },
+                    [](void *, xdg_toplevel *) {},
+#ifdef XDG_TOPLEVEL_CONFIGURE_BOUNDS_SINCE_VERSION
+                    [](void *, xdg_toplevel *, int32_t, int32_t) {},
+#endif
+#ifdef XDG_TOPLEVEL_WM_CAPABILITIES_SINCE_VERSION
+                    [](void *, xdg_toplevel *, wl_array *) {},
+#endif
+                };
+                xdg_toplevel_add_listener(clientState.toplevel, &kToplevelListener, &clientState);
+                wl_display_roundtrip(dpy);
+                clientState.readyToResize.store(true);
+
+                // Dispatch incoming resize configure until main thread asks us to disconnect
+                while (!clientState.shouldDisconnect.load()) {
+                    wl_display_flush(dpy);
+                    wl_display_dispatch_pending(dpy);
+                    if (wl_display_prepare_read(dpy) == 0) {
+                        struct timeval tv{0, 5000};
+                        fd_set rfds;
+                        FD_ZERO(&rfds);
+                        const int dpyFd = wl_display_get_fd(dpy);
+                        FD_SET(dpyFd, &rfds);
+                        if (::select(dpyFd + 1, &rfds, nullptr, nullptr, &tv) > 0) {
+                            wl_display_read_events(dpy);
+                            wl_display_dispatch_pending(dpy);
+                        } else {
+                            wl_display_cancel_read(dpy);
+                        }
+                    }
+                }
+            }
+
+            if (clientState.toplevel) xdg_toplevel_destroy(clientState.toplevel);
+            if (clientState.xdgSurf) xdg_surface_destroy(clientState.xdgSurf);
+            if (clientState.surface) wl_surface_destroy(clientState.surface);
+            if (clientState.wmBase) xdg_wm_base_destroy(clientState.wmBase);
+            if (clientState.compositor) wl_compositor_destroy(clientState.compositor);
+            wl_registry_destroy(reg);
+            wl_display_flush(dpy);
+            wl_display_disconnect(dpy);
+        });
+
+        auto pumpUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) -> bool {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
+            while (!pred() && std::chrono::steady_clock::now() < deadline) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            return pred();
+        };
+
+        expect(pumpUntil([&]() { return clientState.readyToResize.load() && host.isReady(); }),
+               "Mock wayland-client binds xdg_wm_base, attaches subsurface, and completes initial configure");
+        expect(clientState.sawXdgWmBase.load() && host.isSubsurfaceAttached(),
+               "WaylandSubsurfaceMpvHost advertises xdg_wm_base and attaches subsurface on get_toplevel");
+
+        // Trigger rapid resizes -> sync mode -> debounced configure -> ack + commit -> desync mode
+        const int beforeConfigureCount = clientState.configureCount.load();
+        host.setViewportGeometry(QRectF(0, 0, 1440, 810), 1.25);
+        host.setViewportGeometry(QRectF(0, 0, 1920, 1080), 1.5);
+        expect(host.isSyncResizeActive(),
+               "WaylandSubsurfaceMpvHost enters synchronized resize mode on viewport resize");
+        expect(host.stats().surfacePixelSize == QSize(2880, 1620),
+               "WaylandSubsurfaceMpvHost computes exact physical-pixel viewport dimensions");
+
+        expect(pumpUntil([&]() {
+                   return clientState.configureCount.load() > beforeConfigureCount
+                          && clientState.lastWidth.load() == 1920
+                          && clientState.lastHeight.load() == 1080
+                          && !host.isSyncResizeActive();
+               }),
+               "Debounced xdg_toplevel configure + ack_configure + commit exits sync resize cleanly");
+        expect(host.lastAckedConfigureSerial() >= host.lastSentConfigureSerial() && host.lastSentConfigureSerial() >= 2,
+               "WaylandSubsurfaceMpvHost tracks configure serial acknowledgements");
+        expect(host.stats().presentedFrames >= 2,
+               "WaylandSubsurfaceMpvHost tracks committed frames in SurfaceHostStats");
+
+        // Disconnect client (EOF) and verify clean signal + teardown
+        clientState.shouldDisconnect.store(true);
+        clientThread.join();
+
+        expect(pumpUntil([&]() { return disconnectedSignal && surfaceLostSignal && !host.isReady(); }),
+               "WaylandSubsurfaceMpvHost detects client socket EOF and emits clientDisconnected/surfaceLost");
+        host.teardown();
+        host.disconnect();
+    }
+
+    // 2. Parent window hide teardown + repeated start/teardown FD hygiene
+    {
+        bool hiddenLost = false;
+        QObject::connect(&host, &WaylandSubsurfaceMpvHost::surfaceLost, &host,
+                         [&](const QString &) { hiddenLost = true; });
+        expect(host.start() && host.isServerRunning(),
+               "WaylandSubsurfaceMpvHost restarts cleanly after teardown");
+        host.handleParentWindowHidden();
+        expect(hiddenLost && !host.isServerRunning() && !host.isReady(),
+               "WaylandSubsurfaceMpvHost tears down cleanly on parent window hide");
+        host.disconnect();
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        expect(host.start(), "WaylandSubsurfaceMpvHost repeated start() succeeds");
+        const int fd = host.takeClientSocketFd();
+        if (fd >= 0) ::close(fd);
+        host.teardown();
+    }
+    const int afterFds = countOpenFds();
+    expect(afterFds <= baselineFds,
+           "WaylandSubsurfaceMpvHost leaks zero file descriptors across start/resize/teardown cycles");
+#endif
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1182,6 +1439,7 @@ int main(int argc, char **argv) {
     testAudioArbiterDspCamillaSyncAndInhibit();
     testShaderExtensionManifests();
     testPipelineDiagnosticsSchemaV1();
+    testWaylandSubsurfaceMpvHost();
 
     std::cout << "[luma_bottom_layer_tests] passed=" << g_passed
               << " failed=" << g_failed << std::endl;
