@@ -1,9 +1,8 @@
 pragma ComponentBehavior: Bound
 import QtQuick
-import QtQuick.Effects
 import LumaCinema
 
-// Folia PICTURE uncover: uncovers from left (inset clip) while settling from grayscale to full colour.
+// Folia PICTURE uncover: uncovers from left (inset clip) beneath a matte tonal scrim.
 Item {
     id: root
     default property alias content: fixedBox.data
@@ -23,10 +22,13 @@ Item {
             id: fixedBox
             width: root.width
             height: root.height
-            layer.enabled: root.revealP < 0.995
-            layer.effect: MultiEffect {
-                saturation: -1.0 + root.revealP
-            }
+        }
+
+        Rectangle {
+            anchors.fill: parent
+            color: Theme.bg
+            opacity: (1.0 - root.revealP) * 0.42
+            visible: root.revealP < 0.995
         }
     }
 
