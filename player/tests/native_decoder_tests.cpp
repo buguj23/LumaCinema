@@ -236,8 +236,14 @@ void testVaapiPolicyAndFallback(const QString &directory) {
     const int hwOnlyFallback[] = {AV_PIX_FMT_CUDA, AV_PIX_FMT_VULKAN, AV_PIX_FMT_NV12, AV_PIX_FMT_NONE};
     expect(luma::NativeMediaDecoder::selectPixelFormat(hwOnlyFallback, true) == AV_PIX_FMT_NV12,
         "get_format falls back to first software format when AV_PIX_FMT_VAAPI is absent");
+    expect(luma::NativeMediaDecoder::selectPixelFormat(hwOnlyFallback, true, true) == AV_PIX_FMT_VULKAN,
+        "get_format selects AV_PIX_FMT_VULKAN when Vulkan Video hardware decode is enabled and offered");
+    const int vulkanAndVaapi[] = {AV_PIX_FMT_VAAPI, AV_PIX_FMT_VULKAN, AV_PIX_FMT_YUV420P, AV_PIX_FMT_NONE};
+    expect(luma::NativeMediaDecoder::selectPixelFormat(vulkanAndVaapi, true, true) == AV_PIX_FMT_VULKAN,
+        "get_format prefers AV_PIX_FMT_VULKAN over AV_PIX_FMT_VAAPI when both are enabled");
     expect(luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Disabled) == QStringLiteral("no")
         && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Auto) == QStringLiteral("auto")
+        && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Vulkan) == QStringLiteral("vulkan")
         && luma::NativeMediaDecoder::hwdecPolicyName(luma::NativeMediaDecoder::HwdecPolicy::Vaapi) == QStringLiteral("vaapi"),
         "Hardware decode policy names match option contract");
 

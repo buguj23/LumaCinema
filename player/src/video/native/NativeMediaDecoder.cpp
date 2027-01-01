@@ -1,14 +1,18 @@
 #include "NativeMediaDecoder.hpp"
+#include "NativeVulkanContext.hpp"
 
+#include <QDebug>
 #include <QFile>
 #include <QCryptographicHash>
 #include <QSet>
+#include <QThread>
 #include <QUrl>
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 #include <set>
+#include <vector>
 #include <new>
 
 extern "C" {
@@ -16,6 +20,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/dovi_meta.h>
 #include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vulkan.h>
 #include <libavutil/imgutils.h>
 #include <libavutil/pixdesc.h>
 #include <libswresample/swresample.h>
@@ -25,6 +30,136 @@ extern "C" {
 namespace luma {
 namespace {
 using SteadyClock = std::chrono::steady_clock;
+
+struct SharedVulkanDeviceBridge {
+    std::shared_ptr<NativeVulkanContext> context;
+    QByteArrayList instExtStorage;
+    std::vector<const char *> instExtPtrs;
+};
+
+void freeSharedVulkanDevice(AVHWDeviceContext *ctx) {
+    delete static_cast<SharedVulkanDeviceBridge *>(ctx->user_opaque);
+    ctx->user_opaque = nullptr;
+}
+
+void lockSharedVulkanQueue(AVHWDeviceContext *ctx, uint32_t queueFamily, uint32_t queueIndex) {
+    if (const auto *bridge = static_cast<const SharedVulkanDeviceBridge *>(ctx->user_opaque)) {
+        if (bridge->context) bridge->context->lockQueue(queueFamily, queueIndex);
+    }
+}
+
+void unlockSharedVulkanQueue(AVHWDeviceContext *ctx, uint32_t queueFamily, uint32_t queueIndex) {
+    if (const auto *bridge = static_cast<const SharedVulkanDeviceBridge *>(ctx->user_opaque)) {
+        if (bridge->context) bridge->context->unlockQueue(queueFamily, queueIndex);
+    }
+}
+
+template <typename VkCtx>
+void populateVulkanDeviceQueues(VkCtx &vkctx, const NativeVulkanContext &context, pl_vulkan vk) {
+    const auto families = context.queueFamilies();
+    if constexpr (requires { vkctx.qf; vkctx.nb_qf; }) {
+        vkctx.nb_qf = 0;
+        for (const auto &fam : families) {
+            if (vkctx.nb_qf >= 64) break;
+            auto &dst = vkctx.qf[vkctx.nb_qf++];
+            dst.idx = static_cast<int>(fam.index);
+            dst.num = static_cast<int>(fam.count);
+            dst.flags = static_cast<VkQueueFlagBits>(fam.flags);
+#ifdef VK_KHR_VIDEO_QUEUE_EXTENSION_NAME
+            dst.video_caps = static_cast<VkVideoCodecOperationFlagBitsKHR>(fam.videoCodecOps);
+#endif
+        }
+    } else if constexpr (requires { vkctx.queue_family_index; vkctx.queue_family_decode_index; }) {
+        vkctx.queue_family_index = static_cast<int>(vk->queue_graphics.index);
+        vkctx.nb_graphics_queues = static_cast<int>(vk->queue_graphics.count);
+        vkctx.queue_family_tx_index = vk->queue_transfer.count > 0
+            ? static_cast<int>(vk->queue_transfer.index) : vkctx.queue_family_index;
+        vkctx.nb_tx_queues = vk->queue_transfer.count > 0
+            ? static_cast<int>(vk->queue_transfer.count) : vkctx.nb_graphics_queues;
+        vkctx.queue_family_comp_index = vk->queue_compute.count > 0
+            ? static_cast<int>(vk->queue_compute.index) : vkctx.queue_family_index;
+        vkctx.nb_comp_queues = vk->queue_compute.count > 0
+            ? static_cast<int>(vk->queue_compute.count) : vkctx.nb_graphics_queues;
+        vkctx.queue_family_encode_index = -1;
+        vkctx.nb_encode_queues = 0;
+        vkctx.queue_family_decode_index = -1;
+        vkctx.nb_decode_queues = 0;
+#ifdef VK_KHR_VIDEO_DECODE_QUEUE_EXTENSION_NAME
+        for (const auto &fam : families) {
+            if ((fam.flags & VK_QUEUE_VIDEO_DECODE_BIT_KHR) != 0 && fam.count > 0) {
+                vkctx.queue_family_decode_index = static_cast<int>(fam.index);
+                vkctx.nb_decode_queues = static_cast<int>(fam.count);
+                break;
+            }
+        }
+#endif
+    }
+}
+
+AVBufferRef *createSharedFfmpegVulkanDevice(const std::shared_ptr<NativeVulkanContext> &context, QString *errorOut) {
+    if (!context || !context->ready() || !context->vulkan() || !context->vulkanVideoDecodeSupported()) {
+        if (errorOut) *errorOut = QStringLiteral("Shared Vulkan Video decode context unavailable");
+        return nullptr;
+    }
+    AVBufferRef *ref = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VULKAN);
+    if (!ref) {
+        if (errorOut) *errorOut = QStringLiteral("FFmpeg Vulkan hwdevice allocation failed");
+        return nullptr;
+    }
+    auto *hwdev = reinterpret_cast<AVHWDeviceContext *>(ref->data);
+    auto *vkctx = reinterpret_cast<AVVulkanDeviceContext *>(hwdev->hwctx);
+    auto *bridge = new (std::nothrow) SharedVulkanDeviceBridge{};
+    if (!bridge) {
+        av_buffer_unref(&ref);
+        if (errorOut) *errorOut = QStringLiteral("Vulkan device bridge allocation failed");
+        return nullptr;
+    }
+    bridge->context = context;
+    bridge->instExtStorage = context->instanceExtensions();
+    bridge->instExtPtrs.reserve(static_cast<size_t>(bridge->instExtStorage.size()));
+    for (const auto &ext : bridge->instExtStorage) bridge->instExtPtrs.push_back(ext.constData());
+    hwdev->user_opaque = bridge;
+    hwdev->free = freeSharedVulkanDevice;
+
+    const pl_vulkan vk = context->vulkan();
+    vkctx->alloc = nullptr;
+    vkctx->get_proc_addr = vk->get_proc_addr ? vk->get_proc_addr : &vkGetInstanceProcAddr;
+    vkctx->inst = vk->instance;
+    vkctx->phys_dev = vk->phys_device;
+    vkctx->act_dev = vk->device;
+    if (vk->features) {
+        vkctx->device_features = *vk->features;
+    } else {
+        vkctx->device_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    }
+    vkctx->enabled_inst_extensions = bridge->instExtPtrs.empty() ? nullptr : bridge->instExtPtrs.data();
+    vkctx->nb_enabled_inst_extensions = static_cast<int>(bridge->instExtPtrs.size());
+    vkctx->enabled_dev_extensions = vk->extensions;
+    vkctx->nb_enabled_dev_extensions = vk->num_extensions;
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    if constexpr (requires { vkctx->lock_queue; vkctx->unlock_queue; }) {
+        vkctx->lock_queue = lockSharedVulkanQueue;
+        vkctx->unlock_queue = unlockSharedVulkanQueue;
+    }
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    populateVulkanDeviceQueues(*vkctx, *context, vk);
+
+    const int initResult = av_hwdevice_ctx_init(ref);
+    if (initResult < 0) {
+        char buf[AV_ERROR_MAX_STRING_SIZE]{};
+        av_strerror(initResult, buf, sizeof(buf));
+        if (errorOut) *errorOut = QString::fromUtf8(buf);
+        qWarning().noquote() << "[LumaCinema NativeVulkan] av_hwdevice_ctx_init failed:" << buf;
+        av_buffer_unref(&ref);
+        return nullptr;
+    }
+    return ref;
+}
 
 QString avError(int result) {
     char buffer[AV_ERROR_MAX_STRING_SIZE]{};
@@ -111,6 +246,23 @@ struct NativeMediaDecoder::State {
     static AVPixelFormat selectVideoFormat(AVCodecContext *context, const AVPixelFormat *pixFmts) {
         auto *state = static_cast<State *>(context->opaque);
         if (!pixFmts) return AV_PIX_FMT_NONE;
+        const bool allowVulkan = state && state->vulkanRequested && context->hw_device_ctx != nullptr;
+        if (allowVulkan) {
+            for (const AVPixelFormat *fmt = pixFmts; *fmt != AV_PIX_FMT_NONE; ++fmt) {
+                if (*fmt == AV_PIX_FMT_VULKAN) {
+                    state->vulkanNegotiated = true;
+                    state->vaapiNegotiated = false;
+                    state->hwdecFallbackReason.clear();
+                    return AV_PIX_FMT_VULKAN;
+                }
+            }
+            state->vulkanNegotiated = false;
+            if (state->hwdecFallbackReason.isEmpty()) {
+                state->hwdecFallbackReason = QStringLiteral("Vulkan Video pixel format unavailable for stream; falling back");
+            }
+        } else if (state) {
+            state->vulkanNegotiated = false;
+        }
         const bool allowVaapi = state && state->vaapiRequested && context->hw_device_ctx != nullptr;
         if (allowVaapi) {
             for (const AVPixelFormat *fmt = pixFmts; *fmt != AV_PIX_FMT_NONE; ++fmt) {
@@ -156,10 +308,10 @@ struct NativeMediaDecoder::State {
         return avcodec_default_get_buffer2(context, frame, flags);
     }
 
-    static bool decoderAdvertisesVaapi(const AVCodec *decoder) {
+    static bool decoderAdvertisesHwConfig(const AVCodec *decoder, AVHWDeviceType deviceType, AVPixelFormat pixFmt) {
         for (int index = 0; const auto *config = avcodec_get_hw_config(decoder, index); ++index) {
-            if (config->device_type == AV_HWDEVICE_TYPE_VAAPI
-                && config->pix_fmt == AV_PIX_FMT_VAAPI
+            if (config->device_type == deviceType
+                && config->pix_fmt == pixFmt
                 && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX)) {
                 return true;
             }
@@ -167,22 +319,42 @@ struct NativeMediaDecoder::State {
         return false;
     }
 
+    enum class HwBackend { None, Vulkan, Vaapi };
+
     AVCodecContext *openCodec(int streamIndex, const HwdecOptions &hwdec = {}) {
         const auto *parameters = format->streams[streamIndex]->codecpar;
         const auto *decoder = avcodec_find_decoder(parameters->codec_id);
         if (!decoder) { fail(QStringLiteral("FFmpeg decoder unavailable")); return nullptr; }
 
-        auto tryOpen = [&](bool attachVaapi) -> AVCodecContext * {
+        auto tryOpen = [&](HwBackend backend) -> AVCodecContext * {
             auto *context = avcodec_alloc_context3(decoder);
             if (!context) { fail(QStringLiteral("FFmpeg decoder allocation failed")); return nullptr; }
             int result = avcodec_parameters_to_context(context, parameters);
-            context->thread_count = 2;
+            context->thread_count = (backend == HwBackend::None && context->codec_type == AVMEDIA_TYPE_VIDEO)
+                ? std::clamp(QThread::idealThreadCount(), 2, 8)
+                : 2;
             context->max_pixels = 8192LL * 8192;
-            context->log_level_offset = 128;
+            context->log_level_offset = (qEnvironmentVariableIntValue("LUMA_NATIVE_DEBUG") == 1) ? 0 : 128;
             if (context->codec_type == AVMEDIA_TYPE_VIDEO) {
                 context->opaque = this;
                 context->get_buffer2 = allocateVideoBuffer;
-                if (attachVaapi) {
+                vulkanRequested = false;
+                vulkanNegotiated = false;
+                vaapiRequested = false;
+                vaapiNegotiated = false;
+                if (backend == HwBackend::Vulkan) {
+                    QString vkErr;
+                    AVBufferRef *hwDevice = createSharedFfmpegVulkanDevice(hwdec.vulkanContext, &vkErr);
+                    if (!hwDevice) {
+                        hwdecFallbackReason = QStringLiteral("Vulkan Video device initialization failed (%1); falling back")
+                            .arg(vkErr);
+                        avcodec_free_context(&context);
+                        return nullptr;
+                    }
+                    context->hw_device_ctx = hwDevice;
+                    context->get_format = selectVideoFormat;
+                    vulkanRequested = true;
+                } else if (backend == HwBackend::Vaapi) {
                     AVBufferRef *hwDevice = nullptr;
                     const QByteArray devicePath = hwdec.vaapiDevice.toUtf8();
                     const char *deviceArg = devicePath.isEmpty() ? nullptr : devicePath.constData();
@@ -190,17 +362,11 @@ struct NativeMediaDecoder::State {
                     if (hwResult < 0 || !hwDevice) {
                         hwdecFallbackReason = QStringLiteral("VA-API device creation failed (%1); falling back to software decode")
                             .arg(avError(hwResult));
-                        vaapiRequested = false;
-                        vaapiNegotiated = false;
                     } else {
                         context->hw_device_ctx = hwDevice;
                         context->get_format = selectVideoFormat;
                         vaapiRequested = true;
-                        vaapiNegotiated = false;
                     }
-                } else {
-                    vaapiRequested = false;
-                    vaapiNegotiated = false;
                 }
             }
             if (result >= 0) result = avcodec_open2(context, decoder, nullptr);
@@ -214,15 +380,40 @@ struct NativeMediaDecoder::State {
         if (parameters->codec_type == AVMEDIA_TYPE_VIDEO) {
             hwdecOptions = hwdec;
             hwdecFallbackReason.clear();
+            vulkanRequested = false;
+            vulkanNegotiated = false;
+            vulkanActive = false;
             vaapiRequested = false;
             vaapiNegotiated = false;
             vaapiActive = false;
-            if (hwdec.policy != HwdecPolicy::Disabled) {
-                if (!decoderAdvertisesVaapi(decoder)) {
-                    hwdecFallbackReason = QStringLiteral("Codec '%1' does not advertise VA-API hardware decode; using software decode")
-                        .arg(QString::fromLatin1(decoder->name));
+            if (hwdec.policy == HwdecPolicy::Auto || hwdec.policy == HwdecPolicy::Vulkan) {
+                const bool vkSupported = hwdec.vulkanContext && hwdec.vulkanContext->vulkanVideoDecodeSupported();
+                if (vkSupported && decoderAdvertisesHwConfig(decoder, AV_HWDEVICE_TYPE_VULKAN, AV_PIX_FMT_VULKAN)) {
+                    auto *context = tryOpen(HwBackend::Vulkan);
+                    if (context) return context;
+                    qWarning().noquote() << "[LumaCinema NativeVulkan] Vulkan decode open failed:" << hwdecFallbackReason << error;
+                    if (hwdecFallbackReason.isEmpty()) {
+                        hwdecFallbackReason = QStringLiteral("Vulkan Video decoder initialization failed (%1); falling back")
+                            .arg(error);
+                    }
+                    error.clear();
+                } else if (hwdec.policy == HwdecPolicy::Vulkan) {
+                    hwdecFallbackReason = !vkSupported
+                        ? QStringLiteral("Vulkan Video decode queue/extensions unavailable on this GPU; falling back to software decode")
+                        : QStringLiteral("Codec '%1' does not advertise Vulkan Video hardware decode; falling back to software decode")
+                              .arg(QString::fromLatin1(decoder->name));
+                }
+            }
+            const bool skipAutoVaapiOnNvidia = (hwdec.policy == HwdecPolicy::Auto)
+                && hwdec.vulkanContext && hwdec.vulkanContext->isNvidia();
+            if ((hwdec.policy == HwdecPolicy::Auto && !skipAutoVaapiOnNvidia) || hwdec.policy == HwdecPolicy::Vaapi) {
+                if (!decoderAdvertisesHwConfig(decoder, AV_HWDEVICE_TYPE_VAAPI, AV_PIX_FMT_VAAPI)) {
+                    if (hwdecFallbackReason.isEmpty()) {
+                        hwdecFallbackReason = QStringLiteral("Codec '%1' does not advertise VA-API hardware decode; using software decode")
+                            .arg(QString::fromLatin1(decoder->name));
+                    }
                 } else {
-                    auto *context = tryOpen(true);
+                    auto *context = tryOpen(HwBackend::Vaapi);
                     if (context) return context;
                     hwdecFallbackReason = QStringLiteral("VA-API decoder initialization failed (%1); falling back to software decode")
                         .arg(error);
@@ -230,7 +421,7 @@ struct NativeMediaDecoder::State {
                 }
             }
         }
-        return tryOpen(false);
+        return tryOpen(HwBackend::None);
     }
 
     void updateVideoDecoderInfo(const AVFrame *frame = nullptr) {
@@ -241,9 +432,10 @@ struct NativeMediaDecoder::State {
         QString swPixFmtName = pixFmtName;
         if (frame) {
             const auto fmt = static_cast<AVPixelFormat>(frame->format);
+            vulkanActive = (fmt == AV_PIX_FMT_VULKAN);
             vaapiActive = (fmt == AV_PIX_FMT_VAAPI);
             if (const char *name = av_get_pix_fmt_name(fmt)) pixFmtName = QString::fromLatin1(name);
-            if (vaapiActive && frame->hw_frames_ctx) {
+            if ((vulkanActive || vaapiActive) && frame->hw_frames_ctx) {
                 const auto *hwFrames = reinterpret_cast<const AVHWFramesContext *>(frame->hw_frames_ctx->data);
                 if (const char *swName = av_get_pix_fmt_name(hwFrames->sw_format)) {
                     swPixFmtName = QString::fromLatin1(swName);
@@ -252,6 +444,7 @@ struct NativeMediaDecoder::State {
                 swPixFmtName = pixFmtName;
             }
         } else {
+            vulkanActive = false;
             vaapiActive = false;
         }
         QVariantList hardwareConfigs;
@@ -265,10 +458,16 @@ struct NativeMediaDecoder::State {
                 {QStringLiteral("adHoc"), bool(config->methods & AV_CODEC_HW_CONFIG_METHOD_AD_HOC)},
             });
         }
+        const QString mode = vulkanActive ? QStringLiteral("vulkan_video")
+            : (vaapiActive ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software"));
+        const bool hwActive = vulkanActive || vaapiActive;
         info.videoDecoder = {
             {QStringLiteral("name"), QString::fromLatin1(decoder->name)},
-            {QStringLiteral("mode"), vaapiActive ? QStringLiteral("vaapi_dmabuf") : QStringLiteral("software")},
+            {QStringLiteral("mode"), mode},
             {QStringLiteral("requestedPolicy"), NativeMediaDecoder::hwdecPolicyName(hwdecOptions.policy)},
+            {QStringLiteral("vulkanRequested"), vulkanRequested},
+            {QStringLiteral("vulkanNegotiated"), vulkanNegotiated},
+            {QStringLiteral("vulkanActive"), vulkanActive},
             {QStringLiteral("vaapiRequested"), vaapiRequested},
             {QStringLiteral("vaapiNegotiated"), vaapiNegotiated},
             {QStringLiteral("vaapiActive"), vaapiActive},
@@ -278,7 +477,7 @@ struct NativeMediaDecoder::State {
             {QStringLiteral("hardwareConfigs"), hardwareConfigs},
         };
         if (!info.mediaInfo.isEmpty()) {
-            info.mediaInfo[QStringLiteral("nativeCpuDecode")] = !vaapiActive;
+            info.mediaInfo[QStringLiteral("nativeCpuDecode")] = !hwActive;
             info.mediaInfo[QStringLiteral("pixelFormat")] = swPixFmtName.isEmpty() ? pixFmtName : swPixFmtName;
         }
     }
@@ -467,6 +666,9 @@ struct NativeMediaDecoder::State {
     ASS_Track *assTrack = nullptr;
     HwdecOptions hwdecOptions;
     QString hwdecFallbackReason;
+    bool vulkanRequested = false;
+    bool vulkanNegotiated = false;
+    bool vulkanActive = false;
     bool vaapiRequested = false;
     bool vaapiNegotiated = false;
     bool vaapiActive = false;
@@ -496,13 +698,19 @@ QString NativeMediaDecoder::hwdecPolicyName(HwdecPolicy policy) {
     switch (policy) {
     case HwdecPolicy::Disabled: return QStringLiteral("no");
     case HwdecPolicy::Auto: return QStringLiteral("auto");
+    case HwdecPolicy::Vulkan: return QStringLiteral("vulkan");
     case HwdecPolicy::Vaapi: return QStringLiteral("vaapi");
     }
     return QStringLiteral("no");
 }
 
-int NativeMediaDecoder::selectPixelFormat(const int *formats, bool vaapiEnabled) {
+int NativeMediaDecoder::selectPixelFormat(const int *formats, bool vaapiEnabled, bool vulkanEnabled) {
     if (!formats) return static_cast<int>(AV_PIX_FMT_NONE);
+    if (vulkanEnabled) {
+        for (const int *fmt = formats; *fmt != static_cast<int>(AV_PIX_FMT_NONE); ++fmt) {
+            if (*fmt == static_cast<int>(AV_PIX_FMT_VULKAN)) return static_cast<int>(AV_PIX_FMT_VULKAN);
+        }
+    }
     if (vaapiEnabled) {
         for (const int *fmt = formats; *fmt != static_cast<int>(AV_PIX_FMT_NONE); ++fmt) {
             if (*fmt == static_cast<int>(AV_PIX_FMT_VAAPI)) return static_cast<int>(AV_PIX_FMT_VAAPI);

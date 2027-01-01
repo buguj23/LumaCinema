@@ -677,16 +677,19 @@ void MpvPlayerController::refreshNativeMetadata() {
     const auto videoDecoder = playback.value(QStringLiteral("videoDecoder")).toMap();
     const QString decodeMode = videoDecoder.value(QStringLiteral("mode"), QStringLiteral("software")).toString();
     const bool zeroCopy = playback.value(QStringLiteral("zeroCopy")).toBool();
+    const bool vulkanActive = (decodeMode == QLatin1String("vulkan_video")) && zeroCopy;
     const bool vaapiActive = (decodeMode == QLatin1String("vaapi_dmabuf")) && zeroCopy;
+    const bool hwActive = vulkanActive || vaapiActive;
     const QString fallbackReason = videoDecoder.value(QStringLiteral("fallbackReason")).toString();
     m_mediaInfo = info.mediaInfo;
-    m_mediaInfo.insert(QStringLiteral("nativeCpuDecode"), !vaapiActive);
-    m_mediaInfo.insert(QStringLiteral("hwdec"), vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no"));
+    m_mediaInfo.insert(QStringLiteral("nativeCpuDecode"), !hwActive);
+    m_mediaInfo.insert(QStringLiteral("hwdec"), vulkanActive ? QStringLiteral("vulkan") : (vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no")));
     m_mediaInfo.insert(QStringLiteral("hwdecMode"), decodeMode);
     m_mediaInfo.insert(QStringLiteral("hwdecZeroCopy"), zeroCopy);
     m_mediaInfo.insert(QStringLiteral("hwdecLabel"),
-        vaapiActive ? QStringLiteral("VA-API DMA-BUF zero-copy (native)")
-                    : QStringLiteral("FFmpeg CPU (native experiment)"));
+        vulkanActive ? QStringLiteral("Vulkan Video zero-copy (native)")
+                     : (vaapiActive ? QStringLiteral("VA-API DMA-BUF zero-copy (native)")
+                                    : QStringLiteral("FFmpeg CPU (native experiment)")));
     const QString decoderPixelFormat = videoDecoder.value(QStringLiteral("pixelFormat")).toString();
     if (!decoderPixelFormat.isEmpty()) {
         m_mediaInfo.insert(QStringLiteral("decoderPixelFormat"), decoderPixelFormat);
@@ -719,11 +722,13 @@ void MpvPlayerController::refreshNativeMetadata() {
     m_secondarySubtitleTrack = 0;
     m_hdrFormatTag = info.video.hdrFormat;
     m_isAudioOnly = false;
-    m_hwdecActive = vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no");
-    m_hwdecReason = vaapiActive
-        ? QStringLiteral("Native VA-API DMA-BUF zero-copy hardware decoding")
-        : (!fallbackReason.isEmpty() ? fallbackReason
-                                     : QStringLiteral("Native engine using FFmpeg CPU decoding"));
+    m_hwdecActive = vulkanActive ? QStringLiteral("vulkan") : (vaapiActive ? QStringLiteral("vaapi") : QStringLiteral("no"));
+    m_hwdecReason = vulkanActive
+        ? QStringLiteral("Native Vulkan Video zero-copy hardware decoding")
+        : (vaapiActive
+            ? QStringLiteral("Native VA-API DMA-BUF zero-copy hardware decoding")
+            : (!fallbackReason.isEmpty() ? fallbackReason
+                                         : QStringLiteral("Native engine using FFmpeg CPU decoding")));
     m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused : PlaybackSession::Phase::Playing);
     applyColorManagement();
     syncTimers();
@@ -757,7 +762,8 @@ void MpvPlayerController::applyNativeRenderSettings() {
     settings.mapDovi = true;
     settings.ditherMethod = QStringLiteral("fruit");
     settings.ditherDepth = 8;
-    const bool dp4a = m_vulkan && m_vulkan->dp4aSupported();
+    const bool dp4a = (m_native->vulkan && m_native->vulkan->dp4aSupported())
+        || (m_vulkan && m_vulkan->dp4aSupported());
     ShaderChainRequest sreq;
     sreq.preset = m_shaderPreset;
     sreq.customShaderNames = m_activeCustomShaders;

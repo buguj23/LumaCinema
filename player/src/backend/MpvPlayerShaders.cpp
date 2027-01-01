@@ -548,9 +548,10 @@ void MpvPlayerController::applyShaderPreset() {
         return;
     }
     if (!m_mpv) return;
-    // Polar LUTs avoid undefined padding in stock libmpv's separable scalers.
-    mpvSetStringAsync("dscale", kEmbeddedScalingKernel);
-    mpvSetStringAsync("correct-downscaling", "yes");
+    // Hardware GL_LINEAR (bilinear) for chroma/downscaling avoids both mpv 0.37's
+    // uninitialized RGBA LUT padding channels and full-res 8K FBO/EWA saturation.
+    mpvSetStringAsync("dscale", kEmbeddedDownscalingKernel);
+    mpvSetStringAsync("correct-downscaling", "no");
     mpvSetStringAsync("scale-antiring", "0.6");
     mpvSetStringAsync("cscale-antiring", "0.6");
     // Explicit 8-bit fruit dithering in embedded OpenGL libmpv (dither-depth=auto turns dithering off!)
@@ -559,7 +560,7 @@ void MpvPlayerController::applyShaderPreset() {
     mpvSetStringAsync("sharpen", "0");
 
     mpvSetStringAsync("scale", kEmbeddedScalingKernel);
-    mpvSetStringAsync("cscale", kEmbeddedScalingKernel);
+    mpvSetStringAsync("cscale", kEmbeddedChromaScalingKernel);
     mpvSetStringAsync("deband", debandOn ? "yes" : "no");
 
     applyCustomShaders();
