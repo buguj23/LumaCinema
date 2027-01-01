@@ -930,6 +930,9 @@ void MpvPlayerController::setWaylandBridge(WaylandNativeBridge *bridge) {
         disconnect(m_waylandBridge, nullptr, this, nullptr);
     }
     m_waylandBridge = bridge;
+    if (m_directLauncher) {
+        m_directLauncher->setWaylandDisplayAdapter(bridge ? bridge->adapter() : nullptr);
+    }
     if (m_waylandBridge) {
         const DisplayOutputMetrics m = m_waylandBridge->outputMetrics();
         m_framePacer.setDisplayRefresh(m.refreshHz, m.refreshNs);

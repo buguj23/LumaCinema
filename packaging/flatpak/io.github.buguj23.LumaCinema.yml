@@ -123,7 +123,6 @@ modules:
     config-opts:
       - -DCMAKE_BUILD_TYPE=RelWithDebInfo
       - -DBUILD_TESTING=OFF
-      - -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
       - -DENABLE_NVOF_PLUGIN=OFF
     sources:
       - type: dir

@@ -69,6 +69,95 @@ def verify_native_proxy_fallback(rpc, hub_socket: Path, player_binary: Path,
                         player.wait(timeout=5)
 
 
+def verify_frozen_native_mpv_fallback(rpc, hub_socket: Path, player_binary: Path,
+                                      environment: dict, media_path: Path) -> dict:
+    """Verify --native-video-engine falls back cleanly to stock mpv when native support is compiled out."""
+    verify_socket = hub_socket.parent / "frozen-native-proxy-verify.sock"
+    child_env = dict(environment, LUMA_HUB_SOCKET=str(hub_socket), LUMA_NO_AUTOSPAWN_HUB="1",
+                     LUMA_MPV_LOG="0", QT_QPA_PLATFORM="xcb", QSG_RHI_BACKEND="opengl",
+                     LIBGL_ALWAYS_SOFTWARE="1", LP_NUM_THREADS="2")
+    with authenticated_range_source(rpc, hub_socket, media_path) as source:
+        source.allow_probe.set()
+        player = subprocess.Popen(
+            [str(player_binary), "--new-instance", "--enable-verify", "--verify-sock",
+             str(verify_socket), "--native-video-engine"],
+            env=child_env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            def call(method, params=None):
+                if player.poll() is not None:
+                    raise AssertionError(f"Frozen native fallback player exited with {player.returncode}")
+                return rpc(str(verify_socket), method, params or {})["result"]
+
+            def command(action, **params):
+                result = call("player_command", {"action": action, **params})
+                if not result.get("ok"):
+                    raise AssertionError(f"Player rejected {action}")
+                return result
+
+            def active_streams():
+                return rpc(str(hub_socket), "sources.proxy_stats")["result"]["activeStreams"]
+
+            def ready():
+                if player.poll() is not None:
+                    raise AssertionError(f"Frozen native fallback player exited with {player.returncode}")
+                return verify_socket.is_socket() and command("status")["settingsRestored"]
+
+            wait_for(ready, "player connected to Hub and restored preferences", 20)
+            pre_load_native = call("pipeline_json")["video"]["nativeEngine"]
+            assert pre_load_native["compiled"] is False, pre_load_native
+            assert pre_load_native["requested"] is True and pre_load_native.get("cliOverride") is True, pre_load_native
+            assert "frozen" in pre_load_native.get("reason", "").lower(), pre_load_native
+            assert active_streams() == 0, "Previous transport retained a lease"
+
+            command("ui_route", route="player")
+            command("load", path=source.url, sourceId=source.source_id)
+
+            def mpv_playing():
+                video = call("pipeline_json")["video"]
+                native = video["nativeEngine"]
+                current = command("status")
+                if video.get("lastRenderError") or video["sessionPhase"] == "error":
+                    raise AssertionError(f"Stock mpv fallback failed in phase {video['sessionPhase']}: {video}")
+                if (native["compiled"] is False and not native["selected"] and not native["active"]
+                        and not native["transitionPending"]
+                        and video["engine"] == "libmpv_gl_interop"
+                        and video["sessionPhase"] == "playing"
+                        and video["streamProxyActive"]
+                        and current["hasVideoFrame"] and not current["lastError"]
+                        and current["currentPath"] == source.url):
+                    return current, native
+                return None
+
+            playing_state, native_diag = wait_for(mpv_playing, "stock mpv playback fallback on authenticated proxy", 30)
+            assert active_streams() == 1, "Expected exactly one active proxy lease during stock mpv fallback"
+            assert "frozen" in native_diag.get("fallbackReason", "").lower(), native_diag
+            command("stop")
+            wait_for(lambda: active_streams() == 0, "proxy lease release after stop", 20)
+            counts = source.counts
+            assert counts["metadataProbes"] == 1 and counts["rangeReads"] > 0 and counts["unauthenticated"] == 0, counts
+            return {
+                "compiled": False,
+                "nativePresentation": False,
+                "mpvFallbackPresentation": True,
+                "cliOverridePreservedOverHubZero": pre_load_native.get("cliOverride") is True,
+                "activeLeasesDuringPlayback": 1,
+                "activeLeasesAfterStop": 0,
+                "proxyRevision": playing_state["activeProxyRevision"],
+                "metadataProbes": counts["metadataProbes"],
+                "authenticatedRanges": counts["rangeReads"],
+                "unauthenticatedRequests": counts["unauthenticated"],
+            }
+        finally:
+            if player.poll() is None:
+                player.terminate()
+                try:
+                    player.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    player.kill()
+                    player.wait(timeout=5)
+
+
 def check_proxy_playback(rpc, hub_socket, player, verify_socket, source):
     def call(method, params=None):
         if player.poll() is not None:

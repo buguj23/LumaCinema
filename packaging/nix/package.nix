@@ -88,7 +88,6 @@ stdenv.mkDerivation rec {
 
   cmakeFlags = [
     "-DBUILD_TESTING=OFF"
-    "-DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON"
     "-DENABLE_NVOF_PLUGIN=OFF"
   ];
 

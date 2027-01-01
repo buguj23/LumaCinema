@@ -5,6 +5,10 @@
 #include <QPointer>
 #include <memory>
 
+struct wl_display;
+struct wl_compositor;
+struct wl_subcompositor;
+struct wl_surface;
 struct wp_fractional_scale_manager_v1;
 struct wp_viewporter;
 
@@ -49,6 +53,13 @@ public:
     // on Qt's top-level wl_surface (QtWayland owns those surface extensions on Qt 6.10+).
     wp_fractional_scale_manager_v1 *fractionalScaleManager() const;
     wp_viewporter *viewporter() const;
+
+    // Shared host Wayland handles for WaylandSubsurfaceMpvHost child subsurface attachment.
+    wl_display *nativeDisplay() const;
+    wl_compositor *compositor() const;
+    wl_subcompositor *subcompositor() const;
+    wl_surface *parentSurface() const;
+    QQuickWindow *attachedWindow() const;
 
 private:
     void recomputeCapabilities(bool emitSignal = true);

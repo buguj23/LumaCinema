@@ -36,8 +36,9 @@ pkg_check_modules(PIPEWIRE REQUIRED IMPORTED_TARGET libpipewire-0.3)
 pkg_check_modules(ALSA QUIET IMPORTED_TARGET alsa)
 pkg_check_modules(X11_RANDR QUIET IMPORTED_TARGET x11 xrandr)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
+pkg_check_modules(WAYLAND_SERVER QUIET IMPORTED_TARGET wayland-server)
 find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
-option(ENABLE_NATIVE_PLACEBO_ENGINE "Build the default-off FFmpeg/libplacebo experimental engine when dependencies exist" ON)
+option(ENABLE_NATIVE_PLACEBO_ENGINE "Build the frozen Route A opt-in legacy FFmpeg/libplacebo experimental engine when dependencies exist" OFF)
 option(LUMA_REQUIRE_NATIVE_PLACEBO_ENGINE "Fail configuration when experimental native dependencies are missing" OFF)
 set(LUMA_HAS_NATIVE_PLACEBO 0)
 if(ENABLE_NATIVE_PLACEBO_ENGINE)
@@ -126,7 +127,7 @@ if(ENABLE_NATIVE_PLACEBO_ENGINE)
     endif()
 endif()
 if(LUMA_REQUIRE_NATIVE_PLACEBO_ENGINE AND NOT LUMA_HAS_NATIVE_PLACEBO)
-    message(FATAL_ERROR "Native engine verification requires FFmpeg >=6, libplacebo >=6.338.2 and libass >=0.17")
+    message(FATAL_ERROR "Native engine verification requires -DENABLE_NATIVE_PLACEBO_ENGINE=ON and FFmpeg >=6, libplacebo >=6.338.2 and libass >=0.17")
 endif()
 
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
@@ -194,6 +195,8 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
     set(_wl_ct_xml "${_wl_proto_datadir}/staging/content-type/content-type-v1.xml")
     set(_wl_fs_xml "${_wl_proto_datadir}/staging/fractional-scale/fractional-scale-v1.xml")
     set(_wl_vp_xml "${_wl_proto_datadir}/stable/viewporter/viewporter.xml")
+    set(_wl_xdg_xml "${_wl_proto_datadir}/stable/xdg-shell/xdg-shell.xml")
+    set(_wl_syncobj_xml "${_wl_proto_datadir}/staging/linux-drm-syncobj/linux-drm-syncobj-v1.xml")
 
     enable_language(C)
     file(MAKE_DIRECTORY "${LUMA_WL_PROTO_DIR}")
@@ -203,14 +206,27 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
         endif()
         set(_hdr "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-client-protocol.h")
         set(_src "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-protocol.c")
-        add_custom_command(
-            OUTPUT "${_hdr}" "${_src}"
-            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${XML_FILE}" "${_hdr}"
-            COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${XML_FILE}" "${_src}"
-            DEPENDS "${XML_FILE}"
-            COMMENT "Generating Wayland client protocol ${OUT_STEM}"
-        )
-        list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_src}")
+        if(WAYLAND_SERVER_FOUND)
+            set(_srv_hdr "${LUMA_WL_PROTO_DIR}/wayland-${OUT_STEM}-server-protocol.h")
+            add_custom_command(
+                OUTPUT "${_hdr}" "${_srv_hdr}" "${_src}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${XML_FILE}" "${_hdr}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" server-header "${XML_FILE}" "${_srv_hdr}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${XML_FILE}" "${_src}"
+                DEPENDS "${XML_FILE}"
+                COMMENT "Generating Wayland client/server protocol ${OUT_STEM}"
+            )
+            list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_srv_hdr}" "${_src}")
+        else()
+            add_custom_command(
+                OUTPUT "${_hdr}" "${_src}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" client-header "${XML_FILE}" "${_hdr}"
+                COMMAND "${WAYLAND_SCANNER_EXECUTABLE}" private-code "${XML_FILE}" "${_src}"
+                DEPENDS "${XML_FILE}"
+                COMMENT "Generating Wayland client protocol ${OUT_STEM}"
+            )
+            list(APPEND LUMA_WL_PROTO_SRCS "${_hdr}" "${_src}")
+        endif()
         list(APPEND LUMA_WL_PROTO_DEFS "${DEF_MACRO}=1")
         foreach(_extra ${ARGN})
             list(APPEND LUMA_WL_PROTO_DEFS "${_extra}=1")
@@ -219,16 +235,18 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
         set(LUMA_WL_PROTO_DEFS "${LUMA_WL_PROTO_DEFS}" PARENT_SCOPE)
     endfunction()
 
-    # Probe all 9 standard Wayland protocol XMLs independently (graceful skip on older LTS distros!)
+    # Probe all standard Wayland protocol XMLs independently (graceful skip on older LTS distros!)
+    luma_gen_wl_proto("${_wl_xdg_xml}" "xdg-shell" "LUMA_HAS_WL_XDG_SHELL")
+    luma_gen_wl_proto("${_wl_vp_xml}" "viewporter" "LUMA_HAS_WL_VIEWPORTER")
+    luma_gen_wl_proto("${_wl_fs_xml}" "fractional-scale-v1" "LUMA_HAS_WL_FRACTIONAL_SCALE")
+    luma_gen_wl_proto("${_wl_syncobj_xml}" "linux-drm-syncobj-v1" "LUMA_HAS_WL_LINUX_DRM_SYNCOBJ")
     luma_gen_wl_proto("${_wl_cm_xml}" "color-management-v1" "LUMA_HAS_WL_COLOR_MANAGEMENT")
     luma_gen_wl_proto("${_wl_cr_xml}" "color-representation-v1" "LUMA_HAS_WL_COLOR_REPRESENTATION")
-    luma_gen_wl_proto("${_wl_pres_xml}" "presentation-time" "LUMA_HAS_WL_PRESENTATION_TIME" "LUMA_HAS_WL_PRESENTATION")
     luma_gen_wl_proto("${_wl_dmabuf_xml}" "linux-dmabuf-v1" "LUMA_HAS_WL_LINUX_DMABUF" "LUMA_HAS_WL_DMABUF")
+    luma_gen_wl_proto("${_wl_pres_xml}" "presentation-time" "LUMA_HAS_WL_PRESENTATION_TIME" "LUMA_HAS_WL_PRESENTATION")
     luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1" "LUMA_HAS_WL_IDLE_INHIBIT")
     luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1" "LUMA_HAS_WL_CONTENT_TYPE")
     luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1" "LUMA_HAS_WL_BG_EFFECT" "LUMA_HAS_WL_EXT_BACKGROUND_EFFECT")
-    luma_gen_wl_proto("${_wl_fs_xml}" "fractional-scale-v1" "LUMA_HAS_WL_FRACTIONAL_SCALE")
-    luma_gen_wl_proto("${_wl_vp_xml}" "viewporter" "LUMA_HAS_WL_VIEWPORTER")
 
     if(LUMA_WL_PROTO_SRCS)
         set(LUMA_HAS_WAYLAND_NATIVE TRUE)
@@ -262,6 +280,10 @@ add_library(luma-core STATIC
     src/display/X11VideoChildWindow.cpp
     src/display/WaylandDisplayAdapter.hpp
     src/display/WaylandDisplayAdapter.cpp
+    src/display/WaylandSubsurfaceMpvHost.hpp
+    src/display/WaylandSubsurfaceMpvHost.cpp
+    src/display/WaylandSubsurfaceHostClient.hpp
+    src/display/WaylandSubsurfaceHostClient.cpp
     src/backend/IMpvTransport.hpp
     src/backend/MpvIpcTransport.hpp
     src/backend/MpvIpcTransport.cpp
@@ -340,6 +362,11 @@ if(LUMA_HAS_WAYLAND_NATIVE)
     target_include_directories(luma-core PUBLIC "${LUMA_WL_PROTO_DIR}")
     target_compile_definitions(luma-core PUBLIC LUMA_HAS_WAYLAND_NATIVE=1 ${LUMA_WL_PROTO_DEFS})
     target_link_libraries(luma-core PUBLIC PkgConfig::WAYLAND_CLIENT Qt6::GuiPrivate)
+    if(WAYLAND_SERVER_FOUND)
+        target_compile_definitions(luma-core PUBLIC LUMA_HAS_WAYLAND_SERVER=1)
+        target_link_libraries(luma-core PUBLIC PkgConfig::WAYLAND_SERVER)
+        message(STATUS "LumaCinema Wayland subsurface proxy server enabled (wayland-server ${WAYLAND_SERVER_VERSION})")
+    endif()
 endif()
 if(ALSA_FOUND)
     target_compile_definitions(luma-core PUBLIC LUMA_HAS_ALSA=1)

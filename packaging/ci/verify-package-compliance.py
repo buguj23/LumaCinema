@@ -53,7 +53,12 @@ def resolve_under_root(root: Path, candidate: str | Path) -> Path:
     return root_resolved / path
 
 
-def find_helper_lib(root: Path, explicit: str | Path | None = None) -> Path:
+def find_helper_lib(
+    root: Path,
+    explicit: str | Path | None = None,
+    *,
+    required: bool = True,
+) -> Path | None:
     """Locate libluma-placebo-libav.so.1 under root."""
     root_resolved = root.resolve()
     if explicit is not None:
@@ -74,14 +79,24 @@ def find_helper_lib(root: Path, explicit: str | Path | None = None) -> Path:
         if candidate.exists() or candidate.is_symlink():
             return candidate
 
+    if not required:
+        return None
+
     raise ComplianceError(
         f"Missing native engine helper library {HELPER_LIB_NAME} under {root_resolved}"
     )
 
 
-def verify_helper_lib(root: Path, explicit: str | Path | None = None) -> Path:
-    """Verify libluma-placebo-libav.so.1 exists, resolves to a non-empty ELF file."""
-    helper_path = find_helper_lib(root, explicit=explicit)
+def verify_helper_lib(
+    root: Path,
+    explicit: str | Path | None = None,
+    *,
+    required: bool = True,
+) -> Path | None:
+    """Verify libluma-placebo-libav.so.1 exists (when required) and resolves to a non-empty ELF file."""
+    helper_path = find_helper_lib(root, explicit=explicit, required=required)
+    if helper_path is None:
+        return None
     try:
         resolved = helper_path.resolve(strict=True)
     except OSError as exc:
@@ -330,6 +345,7 @@ def verify_package_tree(
     camilladsp_commit: str,
     expected_license: str = DEFAULT_EXPECTED_LICENSE,
     helper_lib: str | Path | None = None,
+    require_native_helper: bool = False,
     camilladsp_bin: str | Path | None = None,
     camilladsp_notice_dir: str | Path | None = None,
     metainfo: str | Path | None = None,
@@ -340,7 +356,11 @@ def verify_package_tree(
     if not root.is_dir():
         raise ComplianceError(f"Package root directory does not exist: {root}")
 
-    helper_path = verify_helper_lib(root, explicit=helper_lib)
+    helper_path = verify_helper_lib(
+        root,
+        explicit=helper_lib,
+        required=require_native_helper or (helper_lib is not None),
+    )
     cdsp_bin, reported_version = verify_camilladsp_binary(
         root,
         expected_version=camilladsp_version,
@@ -363,7 +383,7 @@ def verify_package_tree(
         explicit_notices=rust_notices,
     )
     return {
-        "helper_lib": str(helper_path),
+        "helper_lib": str(helper_path) if helper_path is not None else "absent",
         "camilladsp_bin": str(cdsp_bin),
         "camilladsp_version": reported_version,
         "camilladsp_notice_dir": str(notice_dir),
@@ -398,6 +418,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--helper-lib",
         default=None,
         help="Optional explicit path to libluma-placebo-libav.so.1",
+    )
+    parser.add_argument(
+        "--require-native-helper",
+        action="store_true",
+        default=False,
+        help="Require frozen opt-in libluma-placebo-libav.so.1 helper library to be present and ELF-valid",
     )
     parser.add_argument(
         "--camilladsp-bin",
@@ -437,6 +463,7 @@ def main(argv: list[str] | None = None) -> int:
             camilladsp_commit=args.camilladsp_commit,
             expected_license=args.expected_license,
             helper_lib=args.helper_lib,
+            require_native_helper=args.require_native_helper,
             camilladsp_bin=args.camilladsp_bin,
             camilladsp_notice_dir=args.camilladsp_notice_dir,
             metainfo=args.metainfo,

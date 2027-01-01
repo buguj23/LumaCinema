@@ -8,7 +8,9 @@
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QList>
+#include <QMutex>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QRegularExpression>
 #include <QString>
@@ -22,6 +24,9 @@
 #include <memory>
 
 namespace luma {
+
+class WaylandDisplayAdapter;
+class WaylandSubsurfaceMpvHost;
 
 enum class DirectEmbedMode {
     ExternalWindow = 0,
@@ -121,6 +126,9 @@ public:
         return m_embedMode == DirectEmbedMode::WaylandSubsurface
                || m_embedMode == DirectEmbedMode::X11Wid;
     }
+    bool isEmbeddedWaylandSubsurface() const { return m_embeddedWaylandSubsurface; }
+    void setWaylandDisplayAdapter(WaylandDisplayAdapter *adapter);
+    WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_subsurfaceHost.get(); }
     MpvIpcTransport *ipcTransport() const { return m_ipc; }
     QString activeVideoOutput() const { return m_activeVideoOutput; }
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
@@ -183,7 +191,8 @@ public:
                                                       MpvVersion ver,
                                                       bool isWayland,
                                                       const QString &effectiveHwdec,
-                                                      const QString &ipcPath) {
+                                                      const QString &ipcPath,
+                                                      bool embeddedWaylandSubsurface = false) {
         // Conservative fallback when version could not be parsed: assume mpv 0.37 baseline
         const MpvVersion v = ver.valid() ? ver : MpvVersion{0, 37};
         const bool usesNeuralPreset = (p.shaderPreset == QStringLiteral("artcnn")
@@ -203,18 +212,21 @@ public:
                                      ? QStringLiteral("desaturate")
                                      : reqGamut;
 
-        const bool embedded = (p.embedMode == DirectEmbedMode::WaylandSubsurface
-                               || (p.embedMode == DirectEmbedMode::X11Wid && p.embedWid != 0));
+        const bool useWaylandSubsurface = embeddedWaylandSubsurface
+                                          || (p.embedMode == DirectEmbedMode::WaylandSubsurface);
         const bool useX11Wid = (p.embedMode == DirectEmbedMode::X11Wid && p.embedWid != 0);
-        const bool useWaylandContext = (p.embedMode == DirectEmbedMode::WaylandSubsurface)
-                                       || (!useX11Wid && isWayland);
+        const bool embedded = useWaylandSubsurface || useX11Wid;
+        const bool useWaylandContext = useWaylandSubsurface || (!useX11Wid && isWayland);
 
         QStringList args;
         args << QStringLiteral("--no-config")
              << QStringLiteral("--osc=%1").arg(embedded ? QStringLiteral("no") : QStringLiteral("yes"))
              << QStringLiteral("--osd-bar=%1").arg(embedded ? QStringLiteral("no") : QStringLiteral("yes"))
-             << QStringLiteral("--force-window=%1").arg(embedded ? QStringLiteral("no") : QStringLiteral("yes"))
+             << QStringLiteral("--force-window=%1").arg(useX11Wid ? QStringLiteral("no") : QStringLiteral("yes"))
              << QStringLiteral("--keep-open=yes");
+        if (useWaylandSubsurface) {
+            args << QStringLiteral("--no-border");
+        }
         if (useX11Wid) {
             args << QStringLiteral("--wid=%1").arg(p.embedWid);
         }
@@ -423,7 +435,8 @@ public:
                                        bool isWayland,
                                        const QString &effectiveHwdec,
                                        const QString &ipcPath,
-                                       const QString &headerCfgPath = QString()) {
+                                       const QString &headerCfgPath = QString(),
+                                       bool embeddedWaylandSubsurface = false) {
         const DirectHdrLaunchParams p = applyLowVramDegradation(rawParams);
         const QString launchTarget = sanitizeLaunchTarget(p.mediaPath);
         if (launchTarget.isEmpty()) {
@@ -436,7 +449,8 @@ public:
                                  && !p.interpScriptFile.isEmpty()
                                  && QFileInfo::exists(p.interpScriptFile);
 
-        QStringList args = buildVersionCompatibleCoreArgs(p, ver, isWayland, effectiveHwdec, ipcPath);
+        QStringList args = buildVersionCompatibleCoreArgs(
+            p, ver, isWayland, effectiveHwdec, ipcPath, embeddedWaylandSubsurface);
 
         if (!p.replayGainMode.isEmpty() && p.replayGainMode != QStringLiteral("no")) {
             args << QStringLiteral("--replaygain=%1").arg(p.replayGainMode);
@@ -620,6 +634,9 @@ private:
     bool m_active = false;
     bool m_ipcConnectedOnce = false;
     bool m_paused = false;
+    bool m_embeddedWaylandSubsurface = false;
+    QPointer<WaylandDisplayAdapter> m_waylandAdapter;
+    std::unique_ptr<WaylandSubsurfaceMpvHost> m_subsurfaceHost;
     std::shared_ptr<SafeEmitter<DirectHdrLauncher>> m_emitter;
 };
 

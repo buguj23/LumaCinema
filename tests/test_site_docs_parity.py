@@ -36,6 +36,9 @@ METAINFO_XML_CANDIDATES = (
 )
 SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
+ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
+ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
+NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
 
 # Official CMake Presets schema version -> minimum CMake (major, minor) required.
@@ -441,7 +444,14 @@ class TestSiteDocsParity(unittest.TestCase):
                 )
 
     def test_no_stale_branch_references_in_active_docs_and_site(self) -> None:
-        checked_files = [README_MD, LICENSING_MD, *sorted(SITE_DIR.glob("*.html"))]
+        checked_files = [
+            README_MD,
+            ARCH_MD,
+            ARCH_BOTTOM_MD,
+            NATIVE_ENGINE_MD,
+            LICENSING_MD,
+            *sorted(SITE_DIR.glob("*.html")),
+        ]
         for path in checked_files:
             text = path.read_text(encoding="utf-8")
             self.assertNotIn(
@@ -600,11 +610,88 @@ class TestSiteDocsParity(unittest.TestCase):
         arch_text, _ = self.site_pages["architecture.html"]
         self.assertIn("hil_hardware_evidence.json", arch_text)
         self.assertIn("scripts/luma-hil-check.sh --check-native-hdr", arch_text)
+        self.assertIn("Archived Native HDR10-to-SDR HIL Evidence", arch_text)
+        self.assertIn("not active flagship HDR-01 work", arch_text)
+        self.assertNotIn(
+            "Experimental Native HDR10 Probe Output",
+            arch_text,
+            "site/public/architecture.html must frame retained HIL evidence as archived frozen-engine baseline",
+        )
         self.assertNotIn(
             ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
             arch_text,
             "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
         )
+
+    def test_route_a_docs_and_site_parity(self) -> None:
+        readme_text = README_MD.read_text(encoding="utf-8")
+        arch_md_text = ARCH_MD.read_text(encoding="utf-8")
+        arch_bottom_text = ARCH_BOTTOM_MD.read_text(encoding="utf-8")
+        native_md_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
+        index_html, _ = self.site_pages["index.html"]
+        arch_html, _ = self.site_pages["architecture.html"]
+
+        # 1. Section 11 Route A ADR amendment in docs/ARCHITECTURE_BOTTOM_LAYER.md
+        self.assertIn("## 11. Route A Architecture Amendment", arch_bottom_text)
+        self.assertIn("2027-01-01", arch_bottom_text)
+        self.assertIn(
+            "mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan",
+            arch_bottom_text,
+        )
+
+        # 2. Prominent top-level freeze banner in docs/NATIVE_PLACEBO_ENGINE.md
+        native_header = "\n".join(native_md_text.splitlines()[:15])
+        self.assertIn("ROUTE A FREEZE NOTICE", native_header)
+        self.assertIn("NativeVideoEngine", native_header)
+        self.assertIn("no new feature investment", native_header.lower())
+        self.assertNotIn(
+            "HDR-01 remains an experimental, default-off second engine.",
+            native_md_text,
+            "docs/NATIVE_PLACEBO_ENGINE.md must not frame HDR-01 as an active experimental milestone",
+        )
+
+        # 3. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
+        mpv_route_a_flags = "--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan"
+        for label, text in (
+            ("README.md", readme_text),
+            ("docs/ARCHITECTURE.md", arch_md_text),
+            ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
+            ("docs/NATIVE_PLACEBO_ENGINE.md", native_md_text),
+            ("site/public/index.html", index_html),
+            ("site/public/architecture.html", arch_html),
+        ):
+            self.assertIn("Route A", text, f"{label} missing Route A architectural framing")
+            self.assertIn("Tier 0", text, f"{label} missing Route A Tier 0 entry")
+            self.assertIn("Tier 1", text, f"{label} missing Route A Tier 1 entry")
+            self.assertIn("Frozen", text, f"{label} missing Frozen NativeVideoEngine tier")
+            self.assertIn(
+                "WaylandSubsurfaceMpvHost",
+                text,
+                f"{label} missing planned Tier 0 WaylandSubsurfaceMpvHost reference",
+            )
+            self.assertIn("wl_subsurface", text, f"{label} missing wl_subsurface reference")
+            self.assertIn(mpv_route_a_flags, text, f"{label} missing stock Vulkan mpv Route A flags")
+            self.assertIn("NativeVideoEngine", text, f"{label} missing NativeVideoEngine freeze reference")
+            self.assertIn("frozen", text.lower(), f"{label} missing explicit NativeVideoEngine freeze notice")
+
+        # 4. Separate shipped main baseline from planned Route A target and reject pre-Route-A flagship framing
+        for label, text in (
+            ("README.md", readme_text),
+            ("docs/ARCHITECTURE.md", arch_md_text),
+            ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
+            ("site/public/index.html", index_html),
+            ("site/public/architecture.html", arch_html),
+        ):
+            self.assertIn(
+                "not yet shipped in",
+                text.lower(),
+                f"{label} must clearly separate planned WaylandSubsurfaceMpvHost from shipped main baseline",
+            )
+
+        self.assertNotIn("Dual-Engine Precision Pipeline", index_html)
+        self.assertNotIn("DUAL-BACKEND CONTRACT", arch_html)
+        self.assertNotIn("Experimental native FFmpeg / `libplacebo` engine (HDR-01", readme_text)
+        self.assertNotIn("for the refactor branch", arch_md_text)
 
     def test_release_version_single_source_of_truth(self) -> None:
         cargo_match = re.search(

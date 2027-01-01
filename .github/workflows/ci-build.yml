@@ -165,18 +165,26 @@ jobs:
             desktop-file-utils appstream shellcheck \
             python3 python3-yaml python3-gi gir1.2-glib-2.0
       - name: Configure (ci-qt612)
-        run: cmake --preset ci-qt612 -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
+        run: cmake --preset ci-qt612
       - name: Build
         run: cmake --build --preset ci-qt612 -j"$(nproc)"
-      - name: Verify LGPL libav helper ABI is isolated
+      - name: Verify default luma-cinema ELF isolation (no native engine linkage)
         run: |
-          helper="build-ci-qt612/player/libluma-placebo-libav.so.1.0.0"
-          test -s "$helper"
-          readelf_out="$(readelf -d "$helper")"
-          grep -Fq 'Library soname: [libluma-placebo-libav.so.1]' <<< "$readelf_out"
-          actual="$(nm -D --defined-only "$helper" | awk '$2 ~ /^[A-Z]$/ && $3 ~ /^pl_/ { print $3 }' | sort)"
-          expected=$'pl_map_avframe_ex\npl_unmap_avframe'
-          test "$actual" = "$expected"
+          player_bin="build-ci-qt612/player/luma-cinema"
+          test -x "$player_bin"
+          if compgen -G "build-ci-qt612/player/libluma-placebo-libav.so*" > /dev/null; then
+            echo "[FAIL] Unexpected libluma-placebo-libav helper built in default frozen configuration" >&2
+            exit 1
+          fi
+          needed="$(readelf -d "$player_bin" | awk '/\(NEEDED\)/ { print }')"
+          for forbidden in libluma-placebo-libav libplacebo libavcodec libavformat libswresample libass; do
+            if grep -Fq "$forbidden" <<< "$needed"; then
+              echo "[FAIL] Default luma-cinema unexpectedly links forbidden native library: $forbidden" >&2
+              printf '%s\n' "$needed" >&2
+              exit 1
+            fi
+          done
+          echo "[OK] Default luma-cinema ELF isolation verified (zero native engine DT_NEEDED entries)."
       - name: Run CTest (C++ unit tests + QtQuickTest QML suite)
         env:
           ASAN_OPTIONS: 'detect_leaks=0:halt_on_error=1'
