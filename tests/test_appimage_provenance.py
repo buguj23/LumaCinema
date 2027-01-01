@@ -363,6 +363,108 @@ class AppImageProvenanceTests(unittest.TestCase):
                 with self.assertRaisesRegex(FileNotFoundError, r"NonExistent-9\.9.*libalias0:amd64"):
                     PROVENANCE.package_notices("libalias0:amd64", evidence)
 
+    def test_archive_media_source_launchpad_fallback_and_integrity(self) -> None:
+        import sys
+        import types
+
+        class _MiniDsc(dict):
+            def __init__(self, stream):
+                super().__init__()
+                text = stream.read().decode("utf-8")
+                key = None
+                for line in text.splitlines():
+                    if not line.strip():
+                        continue
+                    if line.startswith((" ", "\t")) and key in ("Checksums-Sha256", "Files"):
+                        parts = line.split()
+                        field = "sha256" if key == "Checksums-Sha256" else "md5sum"
+                        self[key].append({field: parts[0], "size": parts[1], "name": parts[2]})
+                    elif ":" in line:
+                        k, v = line.split(":", 1)
+                        key = k.strip()
+                        if key in ("Checksums-Sha256", "Files"):
+                            self[key] = []
+                        else:
+                            self[key] = v.strip()
+
+        try:
+            archive = _load_module("archive_media_source_lp", ARCHIVE_SCRIPT)
+        except ModuleNotFoundError:
+            deb_mod = types.ModuleType("debian")
+            deb822_mod = types.ModuleType("debian.deb822")
+            deb822_mod.Dsc = _MiniDsc
+            deb_mod.deb822 = deb822_mod
+            with mock.patch.dict(sys.modules, {"debian": deb_mod, "debian.deb822": deb822_mod}):
+                archive = _load_module("archive_media_source_lp", ARCHIVE_SCRIPT)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "pkg"
+            tar_bytes = b"exact-ubuntu-source-tarball"
+            tar_sha = hashlib.sha256(tar_bytes).hexdigest()
+            dsc_bytes = (
+                "Format: 3.0 (quilt)\n"
+                "Source: gcc-14\n"
+                "Version: 14.2.0-4ubuntu2~24.04.1\n"
+                f"Checksums-Sha256:\n {tar_sha} {len(tar_bytes)} gcc-14_14.2.0.orig.tar.gz\n"
+                f"Files:\n {'0'*32} {len(tar_bytes)} gcc-14_14.2.0.orig.tar.gz\n"
+            ).encode("utf-8")
+            dsc_sha = hashlib.sha256(dsc_bytes).hexdigest()
+            base_url = "https://launchpad.net/ubuntu/+archive/primary/+sourcefiles/gcc-14/14.2.0-4ubuntu2~24.04.1"
+            payloads = {
+                f"{base_url}/gcc-14_14.2.0-4ubuntu2~24.04.1.dsc": dsc_bytes,
+                f"{base_url}/gcc-14_14.2.0.orig.tar.gz": tar_bytes,
+            }
+
+            def fake_json(url: str):
+                if "getPublishedSources" in url:
+                    return {
+                        "entries": [{
+                            "source_package_name": "gcc-14",
+                            "source_package_version": "14.2.0-4ubuntu2~24.04.1",
+                            "distro_series_link": archive.NOBLE_SERIES_LINK,
+                            "status": "Superseded",
+                            "self_link": f"{archive.LAUNCHPAD_API}/+sourcepub/12345",
+                        }]
+                    }
+                return [
+                    {"url": f"{base_url}/gcc-14_14.2.0-4ubuntu2~24.04.1.dsc", "size": len(dsc_bytes), "sha256": dsc_sha},
+                    {"url": f"{base_url}/gcc-14_14.2.0.orig.tar.gz", "size": len(tar_bytes), "sha256": tar_sha},
+                ]
+
+            def fake_download(url: str, target: Path, expected_size: int, expected_sha256: str):
+                data = payloads[url]
+                if len(data) != expected_size or hashlib.sha256(data).hexdigest() != expected_sha256:
+                    raise ValueError("integrity mismatch")
+                target.write_bytes(data)
+
+            missing_cp = subprocess.CompletedProcess(
+                ["apt-get", "source"], 100, stdout="",
+                stderr="E: Can not find version '14.2.0-4ubuntu2~24.04.1' of package 'gcc-14'\n",
+            )
+            with mock.patch.object(archive.subprocess, "run", return_value=missing_cp), \
+                 mock.patch.object(archive, "_https_get_json", side_effect=fake_json), \
+                 mock.patch.object(archive, "_download_verified_file", side_effect=fake_download):
+                archive.fetch_source([], dest, "gcc-14", "14.2.0-4ubuntu2~24.04.1")
+            self.assertTrue((dest / "gcc-14_14.2.0.orig.tar.gz").is_file())
+
+            # Refuses untrusted URL host on download helper.
+            with self.assertRaisesRegex(ValueError, "Refusing unexpected Launchpad source file URL"):
+                archive._download_verified_file(
+                    "https://evil.example/ubuntu/+archive/primary/+sourcefiles/a/b",
+                    Path(tmp) / "evil", 10, "0" * 64,
+                )
+
+            # Real non-superseded apt failure must NOT fall back to Launchpad.
+            net_cp = subprocess.CompletedProcess(
+                ["apt-get", "source"], 100, stdout="",
+                stderr="E: Failed to fetch https://archive.ubuntu.com/...\n",
+            )
+            with mock.patch.object(archive.subprocess, "run", return_value=net_cp), \
+                 mock.patch.object(archive, "fetch_source_from_launchpad") as lp_mock:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    archive.fetch_source([], Path(tmp) / "pkg2", "gcc-14", "14.2.0-4ubuntu2~24.04.1")
+                lp_mock.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
