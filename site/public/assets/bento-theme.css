@@ -3,6 +3,7 @@
 :root {
   /* Matugen-aligned solid darkroom tonal surfaces */
   --theater-backdrop: #050608;
+  --surface-container-lowest: #090a0c;
   --canvas-background: #090a0c;
   --sunken-chrome: #0c0d10;
   --input-background: #0d0f12;
@@ -24,7 +25,7 @@
   --ink-primary: #f3f2ef;
   --ink-secondary: #bcbec6;
   --ink-tertiary: #9298a6;
-  --ink-muted: #969ca8;
+  --ink-muted: #868c9a;
 
   /* WCAG 2.2 AA semantic accent tokens */
   --status-emerald: #34d399;
@@ -33,6 +34,11 @@
   --hdr-gold: #d99a26;
   --dolby-violet: #c084fc;
   --error-red: #f28b82;
+
+  /* Material 3 Expressive Bento geometry tokens */
+  --bento-radius-tile: 22px;
+  --bento-radius-control: 14px;
+  --bento-radius-pill: 999px;
 }
 
 html {
@@ -41,40 +47,49 @@ html {
   color: var(--ink-primary);
 }
 
-/* Offset anchor targets beneath sticky/fixed Quickshell header */
+/* Offset anchor targets beneath sticky Quickshell header */
 section[id],
 main[id] {
   scroll-margin-top: 6rem;
 }
 
-/* Matte Quickshell Bento topbar capsule (zero backdrop-blur glass effects) */
+/* Matte Quickshell Bento topbar capsule (solid matte fill, zero frosted glass) */
 .bento-topbar {
-  background-color: var(--surface-container);
+  background-color: var(--surface-container-low);
   border: 1px solid var(--outline-variant);
+  border-radius: var(--bento-radius-tile);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
 }
 
 .bento-panel {
-  background-color: var(--surface-container);
+  background-color: var(--surface-container-low);
   border-top: 1px solid var(--outline-variant);
+  border-bottom-left-radius: var(--bento-radius-tile);
+  border-bottom-right-radius: var(--bento-radius-tile);
 }
 
-/* Matte card rim & dividers */
-.specular-rim {
-  border-top: 1px solid rgba(255, 255, 255, 0.12);
-  border-left: 1px solid rgba(255, 255, 255, 0.05);
-  border-right: 1px solid rgba(255, 255, 255, 0.05);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+/* Matte Bento tile, control, and pill surfaces */
+.bento-tile {
+  border-radius: var(--bento-radius-tile);
+  border: 1px solid var(--outline-variant);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
+  transition: transform 200ms cubic-bezier(0.2, 0, 0, 1), opacity 200ms ease;
+}
+
+.bento-control {
+  border-radius: var(--bento-radius-control);
+}
+
+.bento-pill {
+  border-radius: var(--bento-radius-pill);
 }
 
 .darkroom-shadow {
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
 }
 
-.hairline-divider,
-.hairpin-divider {
-  border-color: rgba(255, 255, 255, 0.08);
+.hairline-divider {
+  border-color: var(--outline-variant);
 }
 
 .tabular-nums {

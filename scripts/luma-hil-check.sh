@@ -1062,6 +1062,7 @@ if cycle_probes:
 
 # Only read reports referenced by cases and probes from this invocation.
 matrix_report = load_pipeline_report(matrix_json_path)
+upscale_shader_regression = matrix_report.get("upscaleShaderRegression")
 json_files = {case["json_path"] for case in matrix_report.get("results", []) if case.get("json_path")}
 sampled_probes = wakeup_probes + cycle_probes
 if native_hdr and "probe" in native_hdr:
@@ -1235,6 +1236,7 @@ evidence = {
     "schemaVersion": 1,
     "host": host_info,
     "softwareRasterizerObserved": any_sw,
+    "upscaleShaderRegression": upscale_shader_regression,
     "wakeupProbes": wakeup_probes,
     "repeatedCycleDelta": cycle_deltas,
     "inProcessSoak": in_process_soak,
@@ -1386,9 +1388,10 @@ probe_failed = any(
 )
 soak_failed = in_process_soak is not None and not in_process_soak.get("allCompleted", False)
 native_hdr_failed = native_hdr is not None and not native_hdr["passed"]
+upscale_failed = isinstance(upscale_shader_regression, dict) and not bool(upscale_shader_regression.get("passed"))
 if compare_rc != 0:
     sys.exit(compare_rc)
-sys.exit(1 if probe_failed or soak_failed or native_hdr_failed else 0)
+sys.exit(1 if probe_failed or soak_failed or native_hdr_failed or upscale_failed else 0)
 PY
 PROBE_RC=$?
 set -e
