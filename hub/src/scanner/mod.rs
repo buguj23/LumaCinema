@@ -1193,7 +1193,7 @@ async fn image_mean_luma_async(img_path: &Path) -> Option<f64> {
     }
     let mut sum = 0.0f64;
     let mut n = 0.0f64;
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         sum += (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
         n += 1.0;
     }
@@ -1521,8 +1521,10 @@ fn compute_waveform_bins_from_s16le(pcm_bytes: &[u8], bins: usize) -> Vec<f32> {
         return vec![0.25; n_bins];
     }
     let samples: Vec<f32> = pcm_bytes
-        .chunks_exact(2)
-        .map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0)
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0)
         .collect();
     if samples.is_empty() {
         return vec![0.25; n_bins];
@@ -2191,7 +2193,7 @@ fn dominant_oklch_hex(rgb: &[u8], ambient_guardrails: bool) -> Option<String> {
     let mut total_b = 0.0f64;
     let mut count = 0.0f64;
 
-    for px in rgb.chunks_exact(3) {
+    for px in rgb.as_chunks::<3>().0 {
         let lr = srgb_u8_to_linear(px[0]);
         let lg = srgb_u8_to_linear(px[1]);
         let lb = srgb_u8_to_linear(px[2]);
@@ -3210,15 +3212,14 @@ pub fn parse_filename_metadata(stem: &str, ext: &str) -> ParsedMeta {
     let mut tech_cut = tokens.len();
 
     for (idx, u) in upper_tokens.iter().enumerate() {
-        if season_episode.is_none() {
-            if let Some(ep) = parse_season_episode(u)
+        if season_episode.is_none()
+            && let Some(ep) = parse_season_episode(u)
                 .or_else(|| parse_ep_or_ova_token(u))
                 .or_else(|| parse_cjk_episode_token(tokens[idx]))
-            {
-                season_episode = Some(ep);
-                tech_cut = tech_cut.min(idx);
-                continue;
-            }
+        {
+            season_episode = Some(ep);
+            tech_cut = tech_cut.min(idx);
+            continue;
         }
         if is_tech_tag(u) {
             tech_cut = tech_cut.min(idx);

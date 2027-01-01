@@ -131,15 +131,18 @@ Item {
                 }
             }
 
-            // Sliding Vinyl Platter Group (glides out from sleeve when spinning)
+            // Sliding Vinyl Platter Group (glides out from sleeve when spinning via GPU Translate)
             Item {
                 id: platterGroup
                 z: 2
                 width: turntableAssembly.discSize
                 height: turntableAssembly.discSize
                 anchors.verticalCenter: parent.verticalCenter
-                x: turntableAssembly.showSleeve ? (stage.spinning ? 88 : 54) : 0
-                Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: 540; easing.type: Easing.OutQuint } }
+                x: turntableAssembly.showSleeve ? 54 : 0
+                transform: Translate {
+                    x: (turntableAssembly.showSleeve && stage.spinning) ? 34 : 0
+                    Behavior on x { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durSheet; easing.type: Theme.easeOutEmphasized } }
+                }
 
                 // Outer Platter Shadow Ring + Click Vinyl to Toggle Play/Pause!
                 Item {

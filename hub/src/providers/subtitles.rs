@@ -328,14 +328,14 @@ pub fn compute_opensubtitles_moviehash(path: &Path) -> Option<String> {
     let mut hash: u64 = size;
 
     file.read_exact(&mut buf).ok()?;
-    for word in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(word.try_into().ok()?));
+    for &word in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(word));
     }
 
     file.seek(SeekFrom::End(-(CHUNK as i64))).ok()?;
     file.read_exact(&mut buf).ok()?;
-    for word in buf.chunks_exact(8) {
-        hash = hash.wrapping_add(u64::from_le_bytes(word.try_into().ok()?));
+    for &word in buf.as_chunks::<8>().0 {
+        hash = hash.wrapping_add(u64::from_le_bytes(word));
     }
 
     Some(format!("{hash:016x}"))

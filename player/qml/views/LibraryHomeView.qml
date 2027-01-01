@@ -63,7 +63,7 @@ Item {
         return Qt.rgba(a.r + (b.r - a.r) * c, a.g + (b.g - a.g) * c, a.b + (b.b - a.b) * c, 1.0)
     }
     property real themeMix: Theme.darkMode ? 1.0 : 0.0
-    Behavior on themeMix { NumberAnimation { duration: 500; easing.type: Easing.OutCubic } }
+    Behavior on themeMix { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durRoute; easing.type: Theme.easeOut } }
     readonly property real tb: themeMix
     readonly property color rlPaper: mixColor("#e8e5e1", "#11181b", tb)
     readonly property color rSurface: mixColor("#efece7", "#172024", tb)
@@ -687,8 +687,8 @@ Item {
 
                                     Item {
                                         anchors.fill: parent
-                                        scale: tkMa.containsMouse ? 1.04 : 1.0
-                                        Behavior on scale { NumberAnimation { duration: 260; easing.type: Easing.OutQuint } }
+                                        scale: (tkMa.containsMouse && !Theme.reducedMotion) ? 1.04 : 1.0
+                                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
                                         RoundedImage {
                                             anchors.fill: parent
                                             source: tkCard.modelData.stillPath ? libView.localArt(tkCard.modelData.stillPath) : ""
