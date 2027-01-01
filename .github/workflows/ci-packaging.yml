@@ -1008,7 +1008,7 @@ jobs:
   release-publish:
     name: Publish Native Packages, Checksums and Provenance
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [pkg-deb, pkg-rpm, pkg-arch]
+    needs: [pkg-deb, pkg-rpm, pkg-arch, pkg-deb-aarch64, pkg-rpm-aarch64, pkg-arch-aarch64]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

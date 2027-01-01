@@ -5334,9 +5334,9 @@ void testAsyncCamillaBinaryProbeAndNonBlockingBypass() {
         expect(f.open(QIODevice::WriteOnly | QIODevice::Truncate), "Created mock camilladsp script");
         f.write(QStringLiteral(
             "#!/bin/sh\n"
-            "echo x >> '%1'\n"
-            "sleep 0.08\n"
             "if [ \"$1\" = --help ]; then\n"
+            "  echo x >> '%1'\n"
+            "  sleep 0.08\n"
             "  printf 'CamillaDSP v4.1.0\\nBuilt with features: websocket\\nCapture: Alsa, PipeWire\\nPlayback: Alsa, PipeWire\\n'\n"
             "  exit 0\n"
             "fi\n"
