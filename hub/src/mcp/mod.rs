@@ -1,12 +1,23 @@
 use crate::db::LibraryDb;
 use crate::scanner;
+use bytes::Bytes;
+use http::header::{
+    ALLOW, AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HOST, HeaderName, HeaderValue, ORIGIN,
+};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{Value, json};
+use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use subtle::{Choice, ConstantTimeEq};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream, UnixStream};
 use tokio::sync::Semaphore;
 
@@ -15,6 +26,16 @@ const MAX_HEADERS: usize = 64;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_MCP_CONNS: usize = 64;
 const MCP_PROTOCOL_LATEST: &str = "2025-11-25";
+const HDR_MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
+
+#[derive(Clone)]
+struct McpHttpState {
+    db: LibraryDb,
+    verify_sock: PathBuf,
+    thumb_dir: PathBuf,
+    auth_token: String,
+    read_only: Arc<AtomicBool>,
+}
 
 fn normalize_protocol_version(raw: &str) -> &'static str {
     match raw.trim() {
@@ -23,6 +44,44 @@ fn normalize_protocol_version(raw: &str) -> &'static str {
         "2025-11-25" => "2025-11-25",
         _ => MCP_PROTOCOL_LATEST,
     }
+}
+
+fn json_response(
+    status: StatusCode,
+    proto_ver: &'static str,
+    body: impl Into<Bytes>,
+) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(body.into()));
+    *resp.status_mut() = status;
+    let headers = resp.headers_mut();
+    headers.insert(
+        HDR_MCP_PROTOCOL_VERSION,
+        HeaderValue::from_static(proto_ver),
+    );
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn empty_response(status: StatusCode, proto_ver: &'static str) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        HDR_MCP_PROTOCOL_VERSION,
+        HeaderValue::from_static(proto_ver),
+    );
+    resp
+}
+
+fn mcp_http1_builder() -> http1::Builder {
+    let mut builder = http1::Builder::new();
+    builder
+        .keep_alive(false)
+        .title_case_headers(true)
+        .timer(TokioTimer::new())
+        .header_read_timeout(Duration::from_secs(5))
+        .max_buf_size(MAX_HEADER_LINE_BYTES * 8);
+    builder
 }
 
 pub async fn serve_mcp_http_listener(
@@ -38,6 +97,13 @@ pub async fn serve_mcp_http_listener(
         "[luma-hub] Secure MCP Streamable HTTP listening on {endpoint_display} (Bearer token required)"
     );
     let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_MCP_CONNS));
+    let state = McpHttpState {
+        db,
+        verify_sock,
+        thumb_dir,
+        auth_token,
+        read_only,
+    };
 
     loop {
         let (stream, _) = match listener.accept().await {
@@ -49,24 +115,24 @@ pub async fn serve_mcp_http_listener(
             }
         };
         let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
-            let mut s = stream;
-            let _ = write_http_with_headers(
-                &mut s,
-                "503 Service Unavailable",
-                "",
-                r#"{"error":"Too many concurrent MCP connections"}"#,
-            )
-            .await;
+            tokio::spawn(async move {
+                let svc = service_fn(|_req: Request<Incoming>| async {
+                    Ok::<_, Infallible>(json_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        MCP_PROTOCOL_LATEST,
+                        r#"{"error":"Too many concurrent MCP connections"}"#,
+                    ))
+                });
+                let _ = mcp_http1_builder()
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
             continue;
         };
-        let db_c = db.clone();
-        let vs_c = verify_sock.clone();
-        let td_c = thumb_dir.clone();
-        let tok_c = auth_token.clone();
-        let ro_c = read_only.clone();
+        let st = state.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = handle_http_conn(stream, db_c, vs_c, td_c, tok_c, ro_c).await;
+            let _ = handle_http_conn(stream, st).await;
         });
     }
 }
@@ -113,487 +179,235 @@ fn constant_time_auth_eq(actual: &str, expected: &str) -> bool {
     bool::from(eq)
 }
 
-async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+async fn read_bounded_stdio_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_len: usize,
-    timeout_opt: Option<Duration>,
 ) -> Result<Option<String>, &'static str> {
     let mut buf = Vec::with_capacity(256);
-    let fut = async {
-        loop {
-            let available = reader.fill_buf().await.map_err(|_| "io")?;
-            if available.is_empty() {
-                return Ok(if buf.is_empty() { None } else { Some(buf) });
-            }
-            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-                let take_len = pos + 1;
-                if buf.len() + take_len > max_len {
-                    return Err("line_too_long");
-                }
-                buf.extend_from_slice(&available[..take_len]);
-                reader.consume(take_len);
-                return Ok(Some(buf));
-            }
-            let avail_len = available.len();
-            if buf.len() + avail_len > max_len {
+    loop {
+        let available = reader.fill_buf().await.map_err(|_| "io")?;
+        if available.is_empty() {
+            return if buf.is_empty() {
+                Ok(None)
+            } else {
+                String::from_utf8(buf).map(Some).map_err(|_| "utf8")
+            };
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take_len = pos + 1;
+            if buf.len() + take_len > max_len {
                 return Err("line_too_long");
             }
-            buf.extend_from_slice(available);
-            reader.consume(avail_len);
+            buf.extend_from_slice(&available[..take_len]);
+            reader.consume(take_len);
+            return String::from_utf8(buf).map(Some).map_err(|_| "utf8");
         }
-    };
-    let res = match timeout_opt {
-        Some(dur) => match tokio::time::timeout(dur, fut).await {
-            Ok(inner) => inner,
-            Err(_) => Err("timeout"),
-        },
-        None => fut.await,
-    };
-    match res {
-        Ok(Some(bytes)) => String::from_utf8(bytes).map(Some).map_err(|_| "utf8"),
-        Ok(None) => Ok(None),
-        Err(e) => Err(e),
+        let avail_len = available.len();
+        if buf.len() + avail_len > max_len {
+            return Err("line_too_long");
+        }
+        buf.extend_from_slice(available);
+        reader.consume(avail_len);
     }
 }
 
-async fn read_chunked_body<R: AsyncBufRead + Unpin>(
-    reader: &mut R,
-    max_bytes: usize,
-) -> Result<Vec<u8>, &'static str> {
-    let mut out = Vec::new();
-    let timeout = Some(Duration::from_secs(5));
-    loop {
-        let Some(size_line) = read_bounded_line(reader, 256, timeout).await? else {
-            return Err("unexpected_eof");
-        };
-        let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        // RFC 9112 §7.1: chunk-size = 1*HEXDIG (reject '+' sign prefix or empty size)
-        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err("bad_chunk_size");
-        }
-        let chunk_size = usize::from_str_radix(size_hex, 16).map_err(|_| "bad_chunk_size")?;
-        if chunk_size == 0 {
-            // Drain trailing headers until empty CRLF line (fail cleanly if >16 trailers)
-            let mut terminated = false;
-            for _ in 0..17 {
-                match read_bounded_line(reader, 1024, timeout).await? {
-                    Some(l) if l == "\r\n" || l == "\n" => {
-                        terminated = true;
-                        break;
-                    }
-                    None => {
-                        terminated = true;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-            if !terminated {
-                return Err("too_many_trailers");
-            }
-            return Ok(out);
-        }
-        if out.len().saturating_add(chunk_size) > max_bytes {
-            return Err("body_too_large");
-        }
-        let start = out.len();
-        out.resize(start + chunk_size, 0);
-        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut out[start..]))
-            .await
-            .map_err(|_| "timeout")?
-            .map_err(|_| "io")?;
-
-        // Consume trailing CRLF after chunk payload
-        let mut crlf = [0u8; 2];
-        tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut crlf))
-            .await
-            .map_err(|_| "timeout")?
-            .map_err(|_| "io")?;
-        if &crlf != b"\r\n" {
-            return Err("bad_chunk_crlf");
-        }
+async fn handle_mcp_http_request(
+    req: Request<Incoming>,
+    state: McpHttpState,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    let headers = req.headers();
+    if headers.len() > MAX_HEADERS {
+        return Ok(json_response(
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            MCP_PROTOCOL_LATEST,
+            r#"{"error":"Too many HTTP headers"}"#,
+        ));
     }
-}
 
-async fn write_http_with_headers_ver(
-    stream: &mut TcpStream,
-    status: &str,
-    proto_ver: &str,
-    extra_headers: &str,
-    body: &str,
-) -> std::io::Result<()> {
-    let resp = format!(
-        "HTTP/1.1 {status}\r\nMCP-Protocol-Version: {proto_ver}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{extra_headers}Connection: close\r\n\r\n{body}",
-        body.len(),
-    );
-    stream.write_all(resp.as_bytes()).await?;
-    stream.flush().await
-}
-
-async fn write_http_with_headers(
-    stream: &mut TcpStream,
-    status: &str,
-    extra_headers: &str,
-    body: &str,
-) -> std::io::Result<()> {
-    write_http_with_headers_ver(stream, status, MCP_PROTOCOL_LATEST, extra_headers, body).await
-}
-
-async fn write_http(stream: &mut TcpStream, status: &str, body: &str) -> std::io::Result<()> {
-    write_http_with_headers_ver(stream, status, MCP_PROTOCOL_LATEST, "", body).await
-}
-
-async fn handle_http_conn(
-    stream: TcpStream,
-    db: LibraryDb,
-    verify_sock: PathBuf,
-    thumb_dir: PathBuf,
-    auth_token: String,
-    read_only: Arc<AtomicBool>,
-) -> std::io::Result<()> {
-    let mut reader = BufReader::new(stream);
-    let timeout = Some(Duration::from_secs(5));
-    let req_line = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, timeout).await {
-        Ok(Some(l)) => l,
-        Ok(None) => return Ok(()),
-        Err("line_too_long") => {
-            return write_http(
-                reader.get_mut(),
-                "414 URI Too Long",
-                r#"{"error":"Request line too long"}"#,
-            )
-            .await;
-        }
-        Err(_) => return Ok(()),
-    };
-
-    let parts: Vec<&str> = req_line.split_whitespace().collect();
-    if parts.len() < 2 {
-        return write_http(
-            reader.get_mut(),
-            "400 Bad Request",
-            r#"{"error":"Malformed request line"}"#,
-        )
-        .await;
-    }
-    let http_method = parts[0];
-    let http_path = parts[1];
-
-    let mut content_len: Option<usize> = None;
-    let mut is_chunked = false;
-    let mut seen_cl = false;
-    let mut seen_te = false;
-    let mut seen_host = false;
-    let mut seen_origin = false;
-    let mut seen_auth = false;
-    let mut seen_ct = false;
-    let mut host_hdr = String::new();
-    let mut content_type = String::new();
-    let mut auth_hdr = String::new();
-    let mut req_proto_ver: Option<&'static str> = None;
-    let mut header_count = 0usize;
-    let mut saw_end_of_headers = false;
-
-    while header_count <= MAX_HEADERS {
-        let hline = match read_bounded_line(&mut reader, MAX_HEADER_LINE_BYTES, timeout).await {
-            Ok(Some(l)) => l,
-            Ok(None) => break,
-            Err("line_too_long") => {
-                return write_http(
-                    reader.get_mut(),
-                    "431 Request Header Fields Too Large",
-                    r#"{"error":"Header line too large"}"#,
-                )
-                .await;
-            }
-            Err(_) => return Ok(()),
-        };
-        if hline == "\r\n" || hline == "\n" {
-            saw_end_of_headers = true;
-            break;
-        }
-        header_count += 1;
-        if header_count > MAX_HEADERS {
-            return write_http(
-                reader.get_mut(),
-                "431 Request Header Fields Too Large",
-                r#"{"error":"Too many HTTP headers"}"#,
-            )
-            .await;
-        }
-        if let Some((k, v)) = hline.split_once(':') {
-            let kl = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            match kl.as_str() {
-                "content-length" => {
-                    if seen_cl {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Content-Length header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_cl = true;
-                    match val.parse::<usize>() {
-                        Ok(n) => content_len = Some(n),
-                        Err(_) => {
-                            return write_http(
-                                reader.get_mut(),
-                                "400 Bad Request",
-                                r#"{"error":"Invalid Content-Length"}"#,
-                            )
-                            .await;
-                        }
-                    }
-                }
-                "transfer-encoding" => {
-                    if seen_te {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Transfer-Encoding header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_te = true;
-                    if val.to_ascii_lowercase().contains("chunked") {
-                        is_chunked = true;
-                    } else {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Unsupported Transfer-Encoding"}"#,
-                        )
-                        .await;
-                    }
-                }
-                "host" => {
-                    if seen_host {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Host header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_host = true;
-                    host_hdr = val;
-                }
-                "origin" => {
-                    if seen_origin {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Origin header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_origin = true;
-                }
-                "content-type" => {
-                    if seen_ct {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Content-Type header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_ct = true;
-                    content_type = val;
-                }
-                "mcp-protocol-version" => {
-                    req_proto_ver = Some(normalize_protocol_version(&val));
-                }
-                "authorization" => {
-                    if seen_auth {
-                        return write_http(
-                            reader.get_mut(),
-                            "400 Bad Request",
-                            r#"{"error":"Duplicate Authorization header"}"#,
-                        )
-                        .await;
-                    }
-                    seen_auth = true;
-                    auth_hdr = val;
-                }
-                _ => {}
-            }
+    // Reject duplicate security-sensitive headers (RFC 9110 / CSRF / header-smuggling defense)
+    for (name, msg) in [
+        (HOST, r#"{"error":"Duplicate Host header"}"#),
+        (ORIGIN, r#"{"error":"Duplicate Origin header"}"#),
+        (CONTENT_TYPE, r#"{"error":"Duplicate Content-Type header"}"#),
+        (
+            AUTHORIZATION,
+            r#"{"error":"Duplicate Authorization header"}"#,
+        ),
+    ] {
+        if headers.get_all(&name).iter().count() > 1 {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                MCP_PROTOCOL_LATEST,
+                msg,
+            ));
         }
     }
 
-    if !saw_end_of_headers {
-        return write_http(
-            reader.get_mut(),
-            "400 Bad Request",
-            r#"{"error":"Incomplete HTTP headers"}"#,
-        )
-        .await;
-    }
-    // RFC 9112 §6.3: reject messages containing BOTH Transfer-Encoding and Content-Length (request smuggling)
-    if seen_cl && seen_te {
-        return write_http(
-            reader.get_mut(),
-            "400 Bad Request",
-            r#"{"error":"Conflicting Content-Length and Transfer-Encoding headers"}"#,
-        )
-        .await;
-    }
-
-    // Strict CSRF, DNS rebinding, and constant-time Bearer Token enforcement
-    if http_path != "/mcp" {
-        return write_http(
-            reader.get_mut(),
-            "404 Not Found",
+    if req.uri().path() != "/mcp" {
+        return Ok(json_response(
+            StatusCode::NOT_FOUND,
+            MCP_PROTOCOL_LATEST,
             r#"{"error":"MCP endpoint is /mcp"}"#,
-        )
-        .await;
+        ));
     }
-    if !is_valid_loopback_host(&host_hdr) {
-        return write_http(
-            reader.get_mut(),
-            "403 Forbidden",
+
+    let host_hdr = headers
+        .get(HOST)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !is_valid_loopback_host(host_hdr) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            MCP_PROTOCOL_LATEST,
             r#"{"error":"Invalid Host header"}"#,
-        )
-        .await;
+        ));
     }
+
     // Block ANY request carrying an Origin header (including empty `Origin:` or `Origin: null`)
-    if seen_origin {
-        return write_http(
-            reader.get_mut(),
-            "403 Forbidden",
+    if headers.contains_key(ORIGIN) {
+        return Ok(json_response(
+            StatusCode::FORBIDDEN,
+            MCP_PROTOCOL_LATEST,
             r#"{"error":"Cross-origin browser requests are blocked"}"#,
-        )
-        .await;
+        ));
     }
-    let expected_auth = format!("Bearer {auth_token}");
-    if !constant_time_auth_eq(&auth_hdr, &expected_auth) {
-        return write_http(
-            reader.get_mut(),
-            "401 Unauthorized",
+
+    let auth_hdr = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    let expected_auth = format!("Bearer {}", state.auth_token);
+    if !constant_time_auth_eq(auth_hdr, &expected_auth) {
+        return Ok(json_response(
+            StatusCode::UNAUTHORIZED,
+            MCP_PROTOCOL_LATEST,
             r#"{"error":"Missing or invalid Bearer token"}"#,
-        )
-        .await;
+        ));
     }
-    let resp_ver = req_proto_ver.unwrap_or(MCP_PROTOCOL_LATEST);
-    // MCP Streamable HTTP: DELETE /mcp closes session cleanly; GET /mcp returns 405 with Allow header
-    if http_method == "DELETE" {
-        let resp = format!(
-            "HTTP/1.1 200 OK\r\nMCP-Protocol-Version: {resp_ver}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        reader.get_mut().write_all(resp.as_bytes()).await?;
-        reader.get_mut().flush().await?;
-        return Ok(());
+
+    let resp_ver = headers
+        .get(HDR_MCP_PROTOCOL_VERSION)
+        .and_then(|v| v.to_str().ok())
+        .map(normalize_protocol_version)
+        .unwrap_or(MCP_PROTOCOL_LATEST);
+
+    if req.method() == Method::DELETE {
+        return Ok(empty_response(StatusCode::OK, resp_ver));
     }
-    if http_method != "POST" {
-        return write_http_with_headers_ver(
-            reader.get_mut(),
-            "405 Method Not Allowed",
+    if req.method() != Method::POST {
+        let mut resp = json_response(
+            StatusCode::METHOD_NOT_ALLOWED,
             resp_ver,
-            "Allow: POST, DELETE\r\n",
             r#"{"error":"Only POST /mcp (and DELETE /mcp) are accepted"}"#,
-        )
-        .await;
+        );
+        resp.headers_mut()
+            .insert(ALLOW, HeaderValue::from_static("POST, DELETE"));
+        return Ok(resp);
     }
+
+    let content_type = headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
     if !content_type
         .to_ascii_lowercase()
         .starts_with("application/json")
     {
-        return write_http(
-            reader.get_mut(),
-            "415 Unsupported Media Type",
+        return Ok(json_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            MCP_PROTOCOL_LATEST,
             r#"{"error":"Content-Type must be application/json"}"#,
-        )
-        .await;
+        ));
     }
 
-    let body = if is_chunked {
-        match read_chunked_body(&mut reader, MAX_BODY_BYTES).await {
-            Ok(b) => b,
-            Err("body_too_large") => {
-                return write_http(
-                    reader.get_mut(),
-                    "413 Payload Too Large",
-                    r#"{"error":"Body too large"}"#,
-                )
-                .await;
-            }
-            Err(_) => {
-                return write_http(
-                    reader.get_mut(),
-                    "400 Bad Request",
-                    r#"{"error":"Invalid chunked body"}"#,
-                )
-                .await;
-            }
-        }
-    } else {
-        let len = content_len.unwrap_or(0);
-        if len > MAX_BODY_BYTES {
-            return write_http(
-                reader.get_mut(),
-                "413 Payload Too Large",
+    let body = match tokio::time::timeout(
+        Duration::from_secs(5),
+        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
+    )
+    .await
+    {
+        Ok(Ok(collected)) => collected.to_bytes(),
+        Ok(Err(err)) if err.is::<LengthLimitError>() => {
+            return Ok(json_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                MCP_PROTOCOL_LATEST,
                 r#"{"error":"Body too large"}"#,
-            )
-            .await;
+            ));
         }
-        let mut buf = vec![0u8; len];
-        if !buf.is_empty() {
-            tokio::time::timeout(Duration::from_secs(5), reader.read_exact(&mut buf))
-                .await
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "Body timeout"))??;
+        Ok(Err(_)) => {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                MCP_PROTOCOL_LATEST,
+                r#"{"error":"Invalid request body"}"#,
+            ));
         }
-        buf
+        Err(_) => {
+            return Ok(json_response(
+                StatusCode::REQUEST_TIMEOUT,
+                MCP_PROTOCOL_LATEST,
+                r#"{"error":"Body timeout"}"#,
+            ));
+        }
     };
 
-    let req: Value = match serde_json::from_slice(&body) {
+    let rpc_req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(_) => {
-            return write_http(
-                reader.get_mut(),
-                "400 Bad Request",
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                MCP_PROTOCOL_LATEST,
                 r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Invalid JSON"}}"#,
-            )
-            .await;
+            ));
         }
     };
 
-    if !req.is_object() {
-        return write_http(
-            reader.get_mut(),
-            "400 Bad Request",
+    if !rpc_req.is_object() {
+        return Ok(json_response(
+            StatusCode::BAD_REQUEST,
+            MCP_PROTOCOL_LATEST,
             r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: expected JSON object"}}"#,
-        )
-        .await;
+        ));
     }
 
     // MCP notifications (valid JSON-RPC object with method and no "id") return 202 Accepted
-    if req.get("id").is_none() {
-        if req.get("method").and_then(Value::as_str).is_none() {
-            return write_http(
-                reader.get_mut(),
-                "400 Bad Request",
+    if rpc_req.get("id").is_none() {
+        if rpc_req.get("method").and_then(Value::as_str).is_none() {
+            return Ok(json_response(
+                StatusCode::BAD_REQUEST,
+                MCP_PROTOCOL_LATEST,
                 r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request: missing method"}}"#,
-            )
-            .await;
+            ));
         }
-        let resp = format!(
-            "HTTP/1.1 202 Accepted\r\nMCP-Protocol-Version: {resp_ver}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-        );
-        reader.get_mut().write_all(resp.as_bytes()).await?;
-        reader.get_mut().flush().await?;
-        return Ok(());
+        return Ok(empty_response(StatusCode::ACCEPTED, resp_ver));
     }
 
-    let resp = handle_mcp_jsonrpc(&req, &db, &verify_sock, &thumb_dir, &read_only).await;
+    let resp = handle_mcp_jsonrpc(
+        &rpc_req,
+        &state.db,
+        &state.verify_sock,
+        &state.thumb_dir,
+        &state.read_only,
+    )
+    .await;
     let effective_ver = resp
         .get("result")
         .and_then(|r| r.get("protocolVersion"))
         .and_then(Value::as_str)
+        .map(normalize_protocol_version)
         .unwrap_or(resp_ver);
     let payload = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
-    write_http_with_headers_ver(reader.get_mut(), "200 OK", effective_ver, "", &payload).await
+    Ok(json_response(StatusCode::OK, effective_ver, payload))
+}
+
+async fn handle_http_conn(stream: TcpStream, state: McpHttpState) -> std::io::Result<()> {
+    let svc = service_fn(move |req: Request<Incoming>| {
+        let st = state.clone();
+        handle_mcp_http_request(req, st)
+    });
+    let _ = mcp_http1_builder()
+        .serve_connection(TokioIo::new(stream), svc)
+        .await;
+    Ok(())
 }
 
 pub async fn run_mcp_stdio(
@@ -607,7 +421,7 @@ pub async fn run_mcp_stdio(
     let mut reader = BufReader::new(stdin);
 
     loop {
-        let raw_line = match read_bounded_line(&mut reader, MAX_BODY_BYTES, None).await {
+        let raw_line = match read_bounded_stdio_line(&mut reader, MAX_BODY_BYTES).await {
             Ok(Some(l)) => l,
             Ok(None) => break,
             Err("line_too_long") => {
@@ -1336,6 +1150,7 @@ async fn handle_mcp_jsonrpc(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn host_validation_blocks_dns_rebinding() {
@@ -1365,21 +1180,17 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let token = "test_secret_token_0123456789abcdef".to_string();
 
-        let db_s = db.clone();
-        let tok_s = token.clone();
-        let ro_s = Arc::new(AtomicBool::new(false));
+        let state = McpHttpState {
+            db: db.clone(),
+            verify_sock: PathBuf::new(),
+            thumb_dir: PathBuf::new(),
+            auth_token: token.clone(),
+            read_only: Arc::new(AtomicBool::new(false)),
+        };
         let srv = tokio::spawn(async move {
             for _ in 0..8 {
                 let (s, _) = listener.accept().await.unwrap();
-                let _ = handle_http_conn(
-                    s,
-                    db_s.clone(),
-                    PathBuf::new(),
-                    PathBuf::new(),
-                    tok_s.clone(),
-                    ro_s.clone(),
-                )
-                .await;
+                let _ = handle_http_conn(s, state.clone()).await;
             }
         });
 
@@ -1417,7 +1228,8 @@ mod tests {
                 "Expected 200 for chunked POST, got: {resp}"
             );
             assert!(
-                resp.contains("MCP-Protocol-Version: 2025-11-25"),
+                resp.to_ascii_lowercase()
+                    .contains("mcp-protocol-version: 2025-11-25"),
                 "Missing MCP-Protocol-Version 2025-11-25: {resp}"
             );
             assert!(

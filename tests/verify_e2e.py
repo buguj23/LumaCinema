@@ -483,7 +483,7 @@ def main() -> int:
 
         print("[3/9] Verifying MCP 2025-11-25 auth, CSRF, DNS-rebinding, header-smuggling, SSRF & tools/list ...")
         st, hdrs, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, None)
-        assert st == 401 and "MCP-Protocol-Version: 2025-11-25" in hdrs
+        assert st == 401 and "mcp-protocol-version: 2025-11-25" in hdrs.lower()
         st, _, _ = http_mcp_raw(mcp_port, f"localhost.attacker.com:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token)
         assert st == 403
         st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, origin="https://evil.example")
@@ -498,9 +498,9 @@ def main() -> int:
         assert st == 400, f"CL+TE smuggling must be rejected (400), got {st}"
         st, hdrs, body = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, mcp_token)
         assert st == 200 and '"set_hdr_tone_mode"' in body and '"dump_process_stats"' in body
-        assert "MCP-Protocol-Version: 2025-11-25" in hdrs
+        assert "mcp-protocol-version: 2025-11-25" in hdrs.lower()
         st, hdrs2, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 3, "method": "resources/list"}, mcp_token, extra_headers=["MCP-Protocol-Version: 2025-06-18"])
-        assert st == 200 and "MCP-Protocol-Version: 2025-06-18" in hdrs2
+        assert st == 200 and "mcp-protocol-version: 2025-06-18" in hdrs2.lower()
         ssrf_iptv = unix_rpc(str(hub_sock), "iptv.import", {"url": f"http://127.0.0.1:{mcp_port}/mcp"})["result"]
         assert ssrf_iptv.get("ok") is False, f"iptv.import SSRF to loopback must be blocked, got {ssrf_iptv}"
         ghost_upd = unix_rpc(str(hub_sock), "tickets.update", {"id": 999999, "rating": 3})["result"]
