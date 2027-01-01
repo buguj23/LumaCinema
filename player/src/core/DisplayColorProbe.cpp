@@ -11,9 +11,6 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QGuiApplication>
-#include <QJsonArray>
-#include <QJsonDocument>
-#include <QJsonObject>
 #include <QMetaObject>
 #include <QPointF>
 #include <QScreen>
@@ -453,12 +450,9 @@ ChromaticityTriangle DisplayColorProbe::readDrmEdidForConnector(const QString &c
 }
 
 DisplayColorProbe::SessionColorGate DisplayColorProbe::evaluateSessionColorGate(
-    const QString &platformName,
-    const QString &xdgCurrentDesktop) {
+    const QString &platformName) {
     SessionColorGate gate;
     gate.waylandSession = platformName.contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
-    const QString de = xdgCurrentDesktop.toUpper();
-    gate.useKwinConfig = gate.waylandSession && de.contains(QStringLiteral("KDE"));
     return gate;
 }
 
@@ -472,7 +466,7 @@ void DisplayColorProbe::startAsyncColordQuery(uint64_t gen,
 
     QDBusConnection sysBus = dbusConnection();
     if (!sysBus.isConnected()) {
-        dispatchWorkerFileProbe(gen, connector, false, {}, baseReport, hasWaylandCm, wlCmTri, adapterIcc);
+        dispatchWorkerFileProbe(gen, connector, {}, baseReport, hasWaylandCm, wlCmTri, adapterIcc);
         return;
     }
 
@@ -494,7 +488,6 @@ void DisplayColorProbe::startAsyncColordQuery(uint64_t gen,
         doneCtx->clearWatchersAndTimer(this);
         dispatchWorkerFileProbe(gen,
                                 doneCtx->connector,
-                                false,
                                 candidates,
                                 doneCtx->baseReport,
                                 doneCtx->hasWaylandCm,
@@ -689,41 +682,6 @@ void DisplayColorProbe::startAsyncColordQuery(uint64_t gen,
             });
 }
 
-void DisplayColorProbe::readLegacyKwinOutputConfig(const QString &connectorName,
-                                                   QString *iccPathOut,
-                                                   QString *colorProfileSourceOut,
-                                                   bool *hdrOut,
-                                                   bool *wcgOut) {
-    const QString cfgPath = QDir::homePath() + QStringLiteral("/.config/kwinoutputconfig.json");
-    QFile f(cfgPath);
-    if (!f.open(QIODevice::ReadOnly)) return;
-    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
-    if (!doc.isArray()) return;
-
-    for (const QJsonValue &sectionVal : doc.array()) {
-        const QJsonObject sec = sectionVal.toObject();
-        if (sec.value(QStringLiteral("name")).toString() != QLatin1String("outputs")) continue;
-        QJsonObject fallbackObj;
-        for (const QJsonValue &ov : sec.value(QStringLiteral("data")).toArray()) {
-            const QJsonObject obj = ov.toObject();
-            const QString cname = obj.value(QStringLiteral("connectorName")).toString();
-            if (cname.isEmpty()) continue;
-            if (fallbackObj.isEmpty()) fallbackObj = obj;
-            if (!connectorName.isEmpty() && cname.compare(connectorName, Qt::CaseInsensitive) == 0) {
-                fallbackObj = obj;
-                break;
-            }
-        }
-        if (!fallbackObj.isEmpty()) {
-            if (iccPathOut) *iccPathOut = fallbackObj.value(QStringLiteral("iccProfilePath")).toString();
-            if (colorProfileSourceOut) *colorProfileSourceOut = fallbackObj.value(QStringLiteral("colorProfileSource")).toString();
-            if (hdrOut) *hdrOut = fallbackObj.value(QStringLiteral("highDynamicRange")).toBool(false);
-            if (wcgOut) *wcgOut = fallbackObj.value(QStringLiteral("wideColorGamut")).toBool(false);
-        }
-        break;
-    }
-}
-
 void DisplayColorProbe::setDisplayAdapter(IDisplayAdapter *adapter) {
     if (m_displayAdapter == adapter) return;
     if (m_displayAdapter) {
@@ -801,7 +759,6 @@ void DisplayColorProbe::finalizeReport(DisplayColorReport rep,
 
 void DisplayColorProbe::dispatchWorkerFileProbe(uint64_t gen,
                                                 const QString &connector,
-                                                bool useKwinConfig,
                                                 const QStringList &colordCandidates,
                                                 const DisplayColorReport &baseReport,
                                                 bool hasWaylandCm,
@@ -816,24 +773,14 @@ void DisplayColorProbe::dispatchWorkerFileProbe(uint64_t gen,
     const FileProbeOverrideFn overrideFn = m_fileProbeOverride;
 
     QThreadPool::globalInstance()->start(
-        [self, gen, connector, useKwinConfig, colordCandidates, baseReport,
+        [self, gen, connector, colordCandidates, baseReport,
          hasWaylandCm, wlCmTri, adapterIcc, adapterIccValid, overrideFn]() {
             FileProbeResult res;
             if (overrideFn) {
-                res = overrideFn(connector, useKwinConfig, colordCandidates);
+                res = overrideFn(connector, colordCandidates);
             } else {
                 QString activeIccPath;
-                if (useKwinConfig) {
-                    readLegacyKwinOutputConfig(connector,
-                                               &res.kwinIccPath,
-                                               &res.kwinColorSource,
-                                               &res.kwinHdr,
-                                               &res.kwinWcg);
-                    res.kwinIccExists = !res.kwinIccPath.isEmpty() && QFileInfo::exists(res.kwinIccPath);
-                    if (res.kwinIccExists) {
-                        activeIccPath = res.kwinIccPath;
-                    }
-                } else if (!adapterIccValid) {
+                if (!adapterIccValid) {
                     for (const QString &cand : colordCandidates) {
                         if (!cand.isEmpty() && QFileInfo(cand).isFile()) {
                             activeIccPath = cand;
@@ -857,9 +804,9 @@ void DisplayColorProbe::dispatchWorkerFileProbe(uint64_t gen,
             }
             QMetaObject::invokeMethod(
                 self.data(),
-                [self, gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, useKwinConfig, res = std::move(res)]() {
+                [self, gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, res = std::move(res)]() {
                     if (self) {
-                        self->applyWorkerProbeResult(gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, useKwinConfig, res);
+                        self->applyWorkerProbeResult(gen, baseReport, hasWaylandCm, wlCmTri, adapterIcc, res);
                     }
                 },
                 Qt::QueuedConnection);
@@ -871,7 +818,6 @@ void DisplayColorProbe::applyWorkerProbeResult(uint64_t gen,
                                                bool hasWaylandCm,
                                                const ChromaticityTriangle &wlCmTri,
                                                const ParsedIccProfile &adapterIcc,
-                                               bool useKwinConfig,
                                                const FileProbeResult &workerRes) {
     if (gen != m_refreshGen) {
         return;
@@ -880,14 +826,6 @@ void DisplayColorProbe::applyWorkerProbeResult(uint64_t gen,
 
     DisplayColorReport rep = baseReport;
     ParsedIccProfile icc = adapterIcc;
-
-    if (!hasWaylandCm && useKwinConfig) {
-        rep.hdrEnabled = workerRes.kwinHdr;
-        rep.wcgEnabled = workerRes.kwinWcg;
-        const bool kwinUsesIcc = (workerRes.kwinColorSource.compare(QStringLiteral("ICC"), Qt::CaseInsensitive) == 0)
-                                 && workerRes.kwinIccExists;
-        rep.compositorManagesColor = kwinUsesIcc || workerRes.kwinHdr || workerRes.kwinWcg;
-    }
 
     if (!icc.valid && !workerRes.iccPath.isEmpty()) {
         icc = workerRes.icc;
@@ -908,7 +846,7 @@ void DisplayColorProbe::refresh() {
     DisplayColorReport rep;
     const bool hasGuiApp = (qobject_cast<QGuiApplication *>(QCoreApplication::instance()) != nullptr);
     const QString platform = hasGuiApp ? QGuiApplication::platformName() : QString();
-    const SessionColorGate gate = evaluateSessionColorGate(platform, qEnvironmentVariable("XDG_CURRENT_DESKTOP"));
+    const SessionColorGate gate = evaluateSessionColorGate(platform);
     rep.waylandSession = gate.waylandSession;
 
     QString connector = m_activeConnector;
@@ -981,12 +919,10 @@ void DisplayColorProbe::refresh() {
     m_report = std::move(provisional);
 
     m_refreshInFlight = true;
-    if (!hasWaylandCm && gate.useKwinConfig) {
-        dispatchWorkerFileProbe(gen, connector, true, {}, rep, hasWaylandCm, wlCmTri, icc);
-    } else if (!hasWaylandCm) {
+    if (!hasWaylandCm) {
         startAsyncColordQuery(gen, connector, rep, hasWaylandCm, wlCmTri, icc);
     } else {
-        dispatchWorkerFileProbe(gen, connector, false, {}, rep, hasWaylandCm, wlCmTri, icc);
+        dispatchWorkerFileProbe(gen, connector, {}, rep, hasWaylandCm, wlCmTri, icc);
     }
 }
 

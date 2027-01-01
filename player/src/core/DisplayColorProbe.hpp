@@ -58,9 +58,8 @@ struct DisplayColorReport {
 //   1. Wayland `wp_color_management_output_v1` (via attached WaylandDisplayAdapter)
 //   2. X11 `_ICC_PROFILE` root atom (via attached X11DisplayAdapter)
 //   3. Direct zero-fork D-Bus `org.freedesktop.ColorManager` (colord)
-//   4. Legacy KDE Plasma <6.3 `kwinoutputconfig.json` (ONLY when wp_color_management_v1 absent)
-//   5. Raw DRM hardware EDID (`/sys/class/drm/*/edid`)
-//   6. Safe Rec.709 fallback
+//   4. Raw DRM hardware EDID (`/sys/class/drm/*/edid`)
+//   5. Safe Rec.709 fallback
 class DisplayColorProbe : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -104,10 +103,8 @@ public:
 
     struct SessionColorGate {
         bool waylandSession = false;
-        bool useKwinConfig = false;
     };
-    static SessionColorGate evaluateSessionColorGate(const QString &platformName,
-                                                     const QString &xdgCurrentDesktop);
+    static SessionColorGate evaluateSessionColorGate(const QString &platformName);
 
     // Wire native Wayland/X11 display adapter for wp_color_management_output_v1 & _ICC_PROFILE
     void setDisplayAdapter(IDisplayAdapter *adapter);
@@ -138,17 +135,11 @@ public:
     const DisplayColorReport &report() const { return m_report; }
 
     struct FileProbeResult {
-        QString kwinIccPath;
-        QString kwinColorSource;
-        bool kwinHdr = false;
-        bool kwinWcg = false;
-        bool kwinIccExists = false;
         QString iccPath;
         ParsedIccProfile icc;
         ChromaticityTriangle edid;
     };
     using FileProbeOverrideFn = std::function<FileProbeResult(const QString &connector,
-                                                              bool useKwinConfig,
                                                               const QStringList &colordCandidates)>;
 
     // Deterministic test hooks for async D-Bus, worker I/O, and stale-generation filtering
@@ -166,11 +157,6 @@ private:
     struct ColordQueryContext;
 
     static ChromaticityTriangle readDrmEdidForConnector(const QString &connectorName);
-    static void readLegacyKwinOutputConfig(const QString &connectorName,
-                                           QString *iccPathOut,
-                                           QString *colorProfileSourceOut,
-                                           bool *hdrOut,
-                                           bool *wcgOut);
 
     QDBusConnection dbusConnection() const;
     void cancelPendingColordQuery();
@@ -182,7 +168,6 @@ private:
                                const ParsedIccProfile &adapterIcc);
     void dispatchWorkerFileProbe(uint64_t gen,
                                  const QString &connector,
-                                 bool useKwinConfig,
                                  const QStringList &colordCandidates,
                                  const DisplayColorReport &baseReport,
                                  bool hasWaylandCm,
@@ -193,7 +178,6 @@ private:
                                 bool hasWaylandCm,
                                 const ChromaticityTriangle &wlCmTri,
                                 const ParsedIccProfile &adapterIcc,
-                                bool useKwinConfig,
                                 const FileProbeResult &workerRes);
     void finalizeReport(DisplayColorReport rep,
                         bool hasWaylandCm,

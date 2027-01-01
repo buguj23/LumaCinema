@@ -2845,20 +2845,17 @@ void testBatch7LinuxEcosystemP2() {
         }
     }
 
-    // 2. LNX-13: DisplayColorProbe session & KWin gating (never misclassifies xcb or leaks KWin into GNOME/Hyprland/Niri)
-    const auto xcbKde = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("xcb"), QStringLiteral("KDE"));
-    expect(!xcbKde.waylandSession && !xcbKde.useKwinConfig,
-           "LNX-13 QT_QPA_PLATFORM=xcb never classified as Wayland or KWin Wayland");
-    const auto wlGnome = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("GNOME"));
-    expect(wlGnome.waylandSession && !wlGnome.useKwinConfig,
-           "LNX-13 GNOME Wayland never loads stale ~/.config/kwinoutputconfig.json");
-    const auto wlHypr = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("Hyprland"));
-    const auto wlNiri = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("niri"));
-    expect(wlHypr.waylandSession && !wlHypr.useKwinConfig && wlNiri.waylandSession && !wlNiri.useKwinConfig,
-           "LNX-13 Hyprland & Niri Wayland sessions never load stale KWin config");
-    const auto wlKde = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"), QStringLiteral("KDE"));
-    expect(wlKde.waylandSession && wlKde.useKwinConfig,
-           "LNX-13 KDE Plasma Wayland enables KWin output config");
+    // 2. LNX-13: DisplayColorProbe session gating inspects only platformName (no desktop-name or KWin config branching)
+    const auto xcbGate = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("xcb"));
+    expect(!xcbGate.waylandSession,
+           "LNX-13 QT_QPA_PLATFORM=xcb is never classified as Wayland");
+    const auto offscreenGate = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("offscreen"));
+    expect(!offscreenGate.waylandSession,
+           "LNX-13 QT_QPA_PLATFORM=offscreen is never classified as Wayland");
+    const auto wlGate = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland"));
+    const auto wlEglGate = DisplayColorProbe::evaluateSessionColorGate(QStringLiteral("wayland-egl"));
+    expect(wlGate.waylandSession && wlEglGate.waylandSession,
+           "LNX-13 Wayland platform plugins classify uniformly as Wayland regardless of desktop environment");
 
     // 3. LNX-15: PipeWireController loudnorm appends aresample=48000,aformat=sample_fmts=fltp
     PipeWireController pw(nullptr);
@@ -5481,7 +5478,6 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
         auto st = std::make_shared<StaleGenState>();
 
         probe.setFileProbeOverrideForTest([uiThread, st](const QString &connector,
-                                                         bool /*useKwin*/,
                                                          const QStringList & /*candidates*/) -> DisplayColorProbe::FileProbeResult {
             st->workerRanOffUiThread.store(QThread::currentThread() != uiThread, std::memory_order_relaxed);
             DisplayColorProbe::FileProbeResult res;
@@ -5571,7 +5567,6 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
 
             QStringList observedCandidates;
             probe.setFileProbeOverrideForTest([&](const QString & /*connector*/,
-                                                  bool /*useKwin*/,
                                                   const QStringList &candidates) -> DisplayColorProbe::FileProbeResult {
                 observedCandidates = candidates;
                 DisplayColorProbe::FileProbeResult res;
@@ -5614,7 +5609,7 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
         {
             DisplayColorProbe transient(nullptr);
             transient.setDbusConnectionForTest(QDBusConnection(QStringLiteral("luma-disconnected-test-bus-2")));
-            transient.setFileProbeOverrideForTest([st](const QString &, bool, const QStringList &) {
+            transient.setFileProbeOverrideForTest([st](const QString &, const QStringList &) {
                 st->entered.store(true, std::memory_order_release);
                 QElapsedTimer w;
                 w.start();

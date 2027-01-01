@@ -8,7 +8,6 @@
 #include <QPointer>
 #include <QQuickWindow>
 #include <QString>
-#include <QVector>
 #include <cstdint>
 
 namespace luma {
@@ -24,15 +23,8 @@ class MprisService : public QObject {
     Q_PROPERTY(QString screenInhibitState READ screenInhibitState NOTIFY screenInhibitStateChanged)
 
 public:
-    using InhibitTarget = IdleInhibitCoordinator::DbusInhibitTarget;
-
     explicit MprisService(MpvPlayerController *player, QObject *parent = nullptr);
     ~MprisService() override;
-
-    // Preserved static compatibility helper forwarding to IdleInhibitCoordinator
-    static QVector<InhibitTarget> buildInhibitChain(const QString &xdgCurrentDesktop) {
-        return IdleInhibitCoordinator::buildDbusInhibitChain(xdgCurrentDesktop);
-    }
 
     // Wire the application-wide single-owner IdleInhibitCoordinator (Wave 2B in main.cpp).
     void setIdleInhibitCoordinator(IdleInhibitCoordinator *coordinator);
