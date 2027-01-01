@@ -31,6 +31,7 @@ RENDERERS="native"
 SKIP_WAKEUP_PROBE=0
 CHECK_HOST_ONLY=0
 CHECK_NATIVE_HDR=0
+NATIVE_HDR_MODE=""
 NATIVE_HDR_MEDIA=""
 COMPARE_BASELINE=""
 WRITE_BASELINE=""
@@ -58,6 +59,9 @@ Options:
   --renderers <list>                  Comma-separated renderers (default: ${RENDERERS})
   --skip-wakeup-probe                 Skip dedicated idle/playback /proc wakeup sampling
   --check-native-hdr                  Require HDR source playback through the experimental Vulkan engine on a hardware GPU
+  --native-hdr-mode <modes>           Comma-separated native HDR check mode(s): software-fallback, vaapi-dmabuf,
+                                      output-color-space, physical-hdr-scanout (default: software-fallback,output-color-space;
+                                      implies --check-native-hdr)
   --native-hdr-media <file>           Use a readable local HDR10 file for --check-native-hdr (default: synthetic fixture)
   --check-host-only                   Record host GPU/Wayland/PipeWire/RAPL inventory only (no player run)
   --compare <baseline.json>           Compare HIL metrics against a versioned baseline JSON file
@@ -164,6 +168,19 @@ while [[ $# -gt 0 ]]; do
             CHECK_NATIVE_HDR=1
             shift
             ;;
+        --native-hdr-mode)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--native-hdr-mode requires one or more modes (software-fallback, vaapi-dmabuf, output-color-space, physical-hdr-scanout)" >&2
+                exit 2
+            fi
+            if [[ -n "${NATIVE_HDR_MODE}" ]]; then
+                NATIVE_HDR_MODE="${NATIVE_HDR_MODE},$2"
+            else
+                NATIVE_HDR_MODE="$2"
+            fi
+            CHECK_NATIVE_HDR=1
+            shift 2
+            ;;
         --native-hdr-media)
             if [[ $# -lt 2 || -z "$2" ]]; then
                 echo "--native-hdr-media requires a local filename" >&2
@@ -191,6 +208,22 @@ done
 if [[ "${CHECK_HOST_ONLY}" -eq 1 && "${CHECK_NATIVE_HDR}" -eq 1 ]]; then
     echo "--check-host-only and --check-native-hdr are mutually exclusive" >&2
     exit 2
+fi
+
+if [[ -n "${NATIVE_HDR_MODE}" ]]; then
+    python3 - "${ROOT_DIR}" "${NATIVE_HDR_MODE}" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]) / "tests"))
+from hil_native_hdr_checks import parse_native_hdr_modes  # noqa: E402
+
+try:
+    parse_native_hdr_modes(sys.argv[2])
+except ValueError as exc:
+    print(f"[ERROR] {exc}", file=sys.stderr)
+    sys.exit(2)
+PY
 fi
 
 if [[ -n "${NATIVE_HDR_MEDIA}" ]]; then
@@ -455,7 +488,8 @@ python3 - \
     "${MAX_RSS_REGRESSION_PCT}" \
     "${MAX_RSS_REGRESSION_MB}" \
     "${MAX_FD_REGRESSION}" \
-    "${MAX_POWER_REGRESSION_PCT}" <<'PY'
+    "${MAX_POWER_REGRESSION_PCT}" \
+    "${NATIVE_HDR_MODE}" <<'PY'
 import json
 import os
 import shutil
@@ -492,6 +526,7 @@ thresholds = {
     "max_fd_regression": int(sys.argv[23]),
     "max_power_regression_pct": float(sys.argv[24]),
 }
+native_hdr_mode_raw = sys.argv[25] if len(sys.argv) > 25 else ""
 
 sys.path.insert(0, str(root_dir / "tests"))
 from benchmark_utils import (  # noqa: E402
@@ -509,6 +544,11 @@ from benchmark_utils import (  # noqa: E402
     validate_benchmark_document,
 )
 from verify_e2e import unix_rpc  # noqa: E402
+from hil_native_hdr_checks import (  # noqa: E402
+    build_missing_media_result,
+    evaluate_native_hdr_probe,
+    format_native_hdr_markdown,
+)
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -553,11 +593,6 @@ def load_pipeline_report(path: Path) -> dict[str, Any]:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def report_section(report: dict[str, Any], key: str) -> dict[str, Any]:
-    value = report.get(key)
-    return value if isinstance(value, dict) else {}
 
 
 def run_sampled_probe(
@@ -948,68 +983,16 @@ if check_native_hdr:
     media_path = native_hdr_media if native_hdr_media is not None else hdr_fixture
     input_kind = "local_file" if native_hdr_media is not None else "synthetic_fixture"
     if not media_path.is_file():
-        native_hdr = {"passed": False, "inputKind": input_kind, "failures": ["HDR media unavailable"]}
+        native_hdr = build_missing_media_result(input_kind, native_hdr_mode_raw)
     else:
         probe = run_sampled_probe("native_hdr", "hdr", media_path, playback_ms, native_vulkan=True)
         pipeline = load_pipeline_report(Path(probe["pipelineJson"])) if probe["pipelineJson"] else {}
-        video = report_section(pipeline, "video")
-        engine = report_section(video, "nativeEngine")
-        details = report_section(engine, "details")
-        render_settings = report_section(engine, "renderSettings")
-        playback = report_section(engine, "playback")
-        decoder = report_section(playback, "videoDecoder")
-        source_color = report_section(playback, "sourceColor")
-        frame_color = report_section(render_settings, "sceneGraphFrameColor")
-        bit_depth = video.get("bitDepth")
-        frames = playback.get("presentedFrames")
-        checks = {
-            "player completed with valid diagnostics": probe["exitCode"] == 0
-                and not probe["timedOut"] and pipeline.get("schemaVersion") == 1,
-            "HDR source detected": video.get("hdrFormat") == "HDR10"
-                and type(bit_depth) is int and bit_depth >= 10
-                and source_color.get("primaries") == "bt2020"
-                and source_color.get("transfer") == "smpte2084",
-            "presented frame has BT.2020 PQ labels": frame_color.get("primaries") == "bt2020"
-                and frame_color.get("transfer") == "smpte2084"
-                and frame_color.get("matrix") == "bt2020nc",
-            "native Vulkan engine presented without fallback": video.get("engine") == "libplacebo_native"
-                and engine.get("active") is True and engine.get("selected") is True
-                and details.get("backend") == "libplacebo_vulkan" and engine.get("fallbackReason") == ""
-                and render_settings.get("sceneGraphEngine") == "libplacebo_native"
-                and video.get("interopSyncMode") == "shared_vulkan_queue"
-                and type(frames) is int and frames > 0,
-            "hardware GPU confirmed": details.get("hardwareDevice") is True
-                and details.get("softwareDevice") is False,
-            "current decode path documented": playback.get("cpuDecode") is True
-                and decoder.get("mode") == "software"
-                and isinstance(decoder.get("name"), str) and bool(decoder["name"])
-                and isinstance(decoder.get("hardwareConfigs"), list),
-            "native SDR output confirmed": playback.get("outputColorSpace") == "rec709_bt1886_100nits_sdr"
-                and playback.get("physicalHdrActive") is False,
-        }
-        native_hdr = {
-            "passed": all(checks.values()),
-            "inputKind": input_kind,
-            "failures": [check for check, passed in checks.items() if not passed],
-            "probe": probe,
-            "sourceHdrFormat": video.get("hdrFormat"),
-            "sourceBitDepth": bit_depth,
-            "sourceColor": source_color,
-            "sceneGraphFrameColor": frame_color,
-            "engine": video.get("engine"),
-            "sceneGraphEngine": render_settings.get("sceneGraphEngine"),
-            "interopSyncMode": video.get("interopSyncMode"),
-            "deviceName": details.get("deviceName"),
-            "deviceUuid": details.get("deviceUuid"),
-            "hardwareDevice": details.get("hardwareDevice"),
-            "softwareDevice": details.get("softwareDevice"),
-            "presentedFrames": frames,
-            "fallbackReason": engine.get("fallbackReason"),
-            "cpuDecode": playback.get("cpuDecode"),
-            "videoDecoder": decoder,
-            "outputColorSpace": playback.get("outputColorSpace"),
-            "physicalHdrActive": playback.get("physicalHdrActive"),
-        }
+        native_hdr = evaluate_native_hdr_probe(
+            probe,
+            pipeline,
+            input_kind=input_kind,
+            modes=native_hdr_mode_raw,
+        )
 
 if not skip_wakeup_probe:
     wakeup_probes.append(run_sampled_probe("idle", "probe-only", None, idle_ms))
@@ -1270,19 +1253,7 @@ md_lines = [
 ]
 
 if native_hdr is not None:
-    md_lines.extend([
-        "#### Experimental Vulkan Engine and HDR Source Playback",
-        "",
-        f"- **Passed**: {fmt(native_hdr['passed'])}",
-        f"- **Input**: {fmt(native_hdr['inputKind'])}",
-        f"- **Device**: {fmt(native_hdr.get('deviceName'))}",
-        f"- **Hardware GPU**: {fmt(native_hdr.get('hardwareDevice'))}",
-        f"- **Interop synchronization**: {fmt(native_hdr.get('interopSyncMode'))}",
-        f"- **Presented frames**: {fmt(native_hdr.get('presentedFrames'))}",
-        f"- **Output color space**: {fmt(native_hdr.get('outputColorSpace'))}",
-    ])
-    md_lines.extend(f"- Failed check: {check}" for check in native_hdr["failures"])
-    md_lines.append("")
+    md_lines.extend(format_native_hdr_markdown(native_hdr))
 
 if wakeup_probes:
     md_lines.extend([
