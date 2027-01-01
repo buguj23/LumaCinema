@@ -187,6 +187,23 @@
     const inventoryRows = document.querySelectorAll("#inventory-body tr");
     if (!filterButtons.length || !inventoryRows.length) return;
 
+    const inventoryStatus = document.getElementById("inventory-status");
+    let inventoryStatusTimer = null;
+
+    function announceInventoryStatus(message) {
+      if (inventoryStatus) {
+        if (inventoryStatusTimer) {
+          clearTimeout(inventoryStatusTimer);
+        }
+        inventoryStatus.textContent = "";
+        inventoryStatusTimer = setTimeout(function () {
+          inventoryStatus.textContent = message;
+        }, 20);
+        return;
+      }
+      announce(message);
+    }
+
     filterButtons.forEach(function (btn) {
       btn.addEventListener("click", function () {
         const filter = btn.getAttribute("data-filter");
@@ -201,14 +218,17 @@
 
         let visibleCount = 0;
         inventoryRows.forEach(function (row) {
-          const categories = row.getAttribute("data-category") || "";
+          const categories = (row.getAttribute("data-category") || "")
+            .trim()
+            .split(/\s+/)
+            .filter(Boolean);
           const show = filter === "all" || categories.includes(filter);
           row.classList.toggle("hidden", !show);
           if (show) visibleCount += 1;
         });
 
-        announce(
-          "Showing " + visibleCount + " of " + inventoryRows.length + " components for filter " + btn.textContent.trim() + "."
+        announceInventoryStatus(
+          "Showing " + visibleCount + " of " + inventoryRows.length + " components for " + btn.textContent.trim() + "."
         );
       });
     });
