@@ -106,7 +106,10 @@ Window {
     // Pause background video when leaving "player" — NEVER pause background Hi-Res audio playback!
     onCurrentRouteChanged: {
         if (currentRoute === "library") libraryWarmed = true
-        if (currentRoute === "player") playerWarmed = true
+        if (currentRoute === "player") {
+            playerWarmed = true
+            Desktop.trimPixmapCache()
+        }
         touchWarmRoute(currentRoute)
         if (currentRoute !== "player" && Player.hasMedia && !Player.paused && !Player.directHdrActive && !Player.isAudioOnly) {
             Player.setPaused(true)

@@ -30,6 +30,8 @@ namespace luma {
  */
 class RoundedImageProvider final : public QQuickImageProvider {
 public:
+    static constexpr int kMaxDecodeDim = 960;
+
     RoundedImageProvider()
         : QQuickImageProvider(QQuickImageProvider::Image,
                               QQmlImageProviderBase::ForceAsynchronousImageLoading) {}
@@ -70,14 +72,31 @@ public:
                    : (logicalW > 0 ? logicalW : (origSize.isValid() ? origSize.width() : 320));
         int outH = (requestedSize.height() > 0) ? requestedSize.height()
                    : (logicalH > 0 ? logicalH : (origSize.isValid() ? origSize.height() : 480));
-        outW = std::clamp(outW, 16, 1600);
-        outH = std::clamp(outH, 16, 1600);
+        outW = std::max(16, outW);
+        outH = std::max(16, outH);
+        const int maxEdge = std::max(outW, outH);
+        if (maxEdge > kMaxDecodeDim) {
+            const double downScale = static_cast<double>(kMaxDecodeDim) / static_cast<double>(maxEdge);
+            outW = std::clamp(static_cast<int>(std::lround(outW * downScale)), 16, kMaxDecodeDim);
+            outH = std::clamp(static_cast<int>(std::lround(outH * downScale)), 16, kMaxDecodeDim);
+        }
 
         if (origSize.isValid() && origSize.width() > 0 && origSize.height() > 0) {
             const QSize preScaled = origSize.scaled(outW, outH, Qt::KeepAspectRatioByExpanding);
-            if (preScaled.width() > 0 && preScaled.height() > 0 &&
-                preScaled.width() < origSize.width() && preScaled.height() < origSize.height()) {
+            const bool isDownscale = preScaled.width() > 0 && preScaled.height() > 0
+                                     && preScaled.width() <= origSize.width()
+                                     && preScaled.height() <= origSize.height()
+                                     && (preScaled.width() < origSize.width()
+                                         || preScaled.height() < origSize.height());
+            if (isDownscale) {
                 reader.setScaledSize(preScaled);
+                if (reader.transformation() == QImageIOHandler::TransformationNone) {
+                    const int clipW = std::min(outW, preScaled.width());
+                    const int clipH = std::min(outH, preScaled.height());
+                    const int clipX = std::max(0, (preScaled.width() - clipW) / 2);
+                    const int clipY = std::max(0, (preScaled.height() - clipH) / 2);
+                    reader.setScaledClipRect(QRect(clipX, clipY, clipW, clipH));
+                }
             }
         }
 
