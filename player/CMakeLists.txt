@@ -295,6 +295,8 @@ add_library(luma-core STATIC
     src/core/MediaLibraryModel.cpp
     src/core/PipelineDiagnostics.hpp
     src/core/PipelineDiagnostics.cpp
+    src/core/QueueTraversalPolicy.hpp
+    src/core/QueueTraversalPolicy.cpp
     src/core/SafeDispatch.hpp
     src/core/SingleInstanceGuard.hpp
     src/core/SingleInstanceGuard.cpp

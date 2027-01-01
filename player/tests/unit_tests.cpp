@@ -6,6 +6,7 @@
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
 #include "core/PipelineDiagnostics.hpp"
+#include "core/QueueTraversalPolicy.hpp"
 #include "core/RoundedImageProvider.hpp"
 #include "core/SafeDispatch.hpp"
 #include "core/SingleInstanceGuard.hpp"
@@ -30,6 +31,8 @@
 #include <chrono>
 #include <cmath>
 #include <iostream>
+#include <random>
+#include <set>
 #include <thread>
 #include <vector>
 
@@ -2662,6 +2665,220 @@ void testTicketAudioPlayerLazyBackendInit() {
            "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
 }
 
+void testQueueShuffleTraversalPolicy() {
+    auto acceptAll = [](int) { return true; };
+
+    // 1. Mid-queue shuffle traversal must NOT fall back to sequential A -> B
+    {
+        // Deterministic RNG always returning 0:
+        // Fisher-Yates on [0, 1, 2, 3]:
+        //   i=3, j=0 -> [3, 1, 2, 0]
+        //   i=2, j=0 -> [2, 1, 3, 0]
+        //   i=1, j=0 -> [1, 2, 3, 0]
+        // Place currentIndex=0 at front -> swap(pos 0, pos 3) -> [0, 2, 3, 1]
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.setMode(QStringLiteral("shuffle"), -1);
+        policy.onQueueReset(4, 0);
+        expect(policy.hasNext(0), "Shuffle policy reports hasNext=true in mid-queue when size > 1");
+        expect(policy.peekNext(0) == 2, "Shuffle peekNext previews true next shuffled index (2), not linear index 1");
+
+        const int first = policy.advanceForEof(0, acceptAll);
+        expect(first == 2, "Mid-queue shuffle EOF at index 0 advances to shuffled index 2 instead of sequential 1");
+        const int second = policy.advanceForEof(first, acceptAll);
+        const int third = policy.advanceForEof(second, acceptAll);
+        expect(second == 3 && third == 1,
+               "Mid-queue shuffle visits every remaining entry in the first cycle (0 -> 2 -> 3 -> 1)");
+
+        // Cycle boundary: last played was 1; with RNG=0 raw Fisher-Yates starts with 1,
+        // so boundary-avoidance swap must prevent immediate 1 -> 1 repeat!
+        const int nextCycleFirst = policy.advanceForEof(third, acceptAll);
+        expect(nextCycleFirst != third && nextCycleFirst >= 0 && nextCycleFirst < 4,
+               "Shuffle avoids immediate back-to-back repeat across cycle boundary even under adversarial RNG");
+    }
+
+    // 2. Full-queue coverage & non-immediate repeat across multiple cycles with seeded PRNG
+    {
+        std::mt19937 gen(20261231u);
+        QueueTraversalPolicy policy([&gen](int bound) {
+            return static_cast<int>(gen() % static_cast<uint32_t>(bound));
+        });
+        const int n = 6;
+        int cur = 2; // start mid-queue
+        policy.onQueueReset(n, cur);
+        policy.setMode(QStringLiteral("shuffle"), cur);
+
+        bool allCyclesCovered = true;
+        bool noImmediateRepeat = true;
+        // Finish first cycle (n - 1 remaining) + 4 full subsequent cycles
+        std::set<int> firstCycle{cur};
+        for (int step = 0; step < n - 1; ++step) {
+            const int nxt = policy.advanceForEof(cur, acceptAll);
+            if (nxt == cur || nxt < 0 || nxt >= n) noImmediateRepeat = false;
+            firstCycle.insert(nxt);
+            cur = nxt;
+        }
+        if (static_cast<int>(firstCycle.size()) != n) allCyclesCovered = false;
+
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            std::set<int> seen;
+            for (int step = 0; step < n; ++step) {
+                const int nxt = policy.advanceForEof(cur, acceptAll);
+                if (nxt == cur || nxt < 0 || nxt >= n) noImmediateRepeat = false;
+                seen.insert(nxt);
+                cur = nxt;
+            }
+            if (static_cast<int>(seen.size()) != n) allCyclesCovered = false;
+        }
+        expect(allCyclesCovered, "Shuffle visits every queue entry exactly once per cycle across 5 cycles");
+        expect(noImmediateRepeat, "Shuffle never repeats the same item back-to-back within or across cycle boundaries");
+    }
+
+    // 3. Queue size 2 boundary non-repeat and size 0/1 edge cases
+    {
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(2, 0);
+        policy.setMode(QStringLiteral("shuffle"), 0);
+        int cur = 0;
+        bool alternatesCleanly = true;
+        for (int i = 0; i < 6; ++i) {
+            const int nxt = policy.advanceForEof(cur, acceptAll);
+            if (nxt == cur || (nxt != 0 && nxt != 1)) alternatesCleanly = false;
+            cur = nxt;
+        }
+        expect(alternatesCleanly, "Shuffle on 2-item queue never repeats back-to-back across cycles");
+
+        policy.onQueueReset(1, 0);
+        expect(!policy.hasNext(0) && policy.advanceForEof(0, acceptAll) == -1,
+               "Shuffle on 1-item queue reports no next item and does not self-loop");
+        policy.onQueueReset(0, -1);
+        expect(!policy.hasNext(-1) && policy.advanceForEof(-1, acceptAll) == -1,
+               "Shuffle on empty queue returns -1 cleanly");
+    }
+
+    // 4. Item deletion (unplayed item, currently playing item, already-played item)
+    {
+        // Order from RNG=0 with size=4, start=0 is [0, 2, 3, 1]
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(4, 0);
+        policy.setMode(QStringLiteral("shuffle"), 0);
+
+        // Delete unplayed item at index 2 -> remaining queue has size 3 (old 0->0, old 1->1, old 3->2)
+        policy.onItemRemoved(2, 0);
+        const int a = policy.advanceForEof(0, acceptAll); // old 3 -> now 2
+        const int b = policy.advanceForEof(a, acceptAll); // old 1 -> still 1
+        expect(a == 2 && b == 1, "Deleting an unplayed item remaps remaining shuffle indices without out-of-bounds");
+
+        // Delete currently playing item at index 0 while starting from [0, 2, 3, 1]
+        policy.onQueueReset(4, 0);
+        policy.onItemRemoved(0, 0); // old 0 removed; remaining are [0, 1, 2]
+        std::set<int> visitedAfterCurrentRemoved;
+        int cur = 0;
+        for (int i = 0; i < 3; ++i) {
+            const int nxt = policy.advanceForEof(cur, acceptAll);
+            visitedAfterCurrentRemoved.insert(nxt);
+            cur = nxt;
+        }
+        expect(visitedAfterCurrentRemoved == std::set<int>({0, 1, 2}),
+               "Deleting currently playing item visits all remaining items without skipping shifted slot 0");
+
+        // Delete already-played item mid-cycle
+        policy.onQueueReset(4, 0); // [0, 2, 3, 1], cursor=0
+        const int played = policy.advanceForEof(0, acceptAll); // plays 2, cursor=1
+        expect(played == 2, "Mid-cycle advance plays index 2 before deleting already-played index 0");
+        policy.onItemRemoved(0, 1); // old 0 removed -> old 2 is now 1, old 3 is 2, old 1 is 0
+        const int rem1 = policy.advanceForEof(1, acceptAll);
+        const int rem2 = policy.advanceForEof(rem1, acceptAll);
+        expect(rem1 == 2 && rem2 == 0,
+               "Deleting an already-played item keeps cursor aligned and visits remaining unplayed items");
+    }
+
+    // 5. Item move remaps shuffle indices cleanly
+    {
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(4, 0); // [0, 2, 3, 1]
+        policy.setMode(QStringLiteral("shuffle"), 0);
+        policy.onItemMoved(3, 1); // old 3 -> 1, old 1 -> 2, old 2 -> 3 => order becomes [0, 3, 1, 2]
+        const int m1 = policy.advanceForEof(0, acceptAll);
+        const int m2 = policy.advanceForEof(m1, acceptAll);
+        const int m3 = policy.advanceForEof(m2, acceptAll);
+        expect(m1 == 3 && m2 == 1 && m3 == 2,
+               "Moving a queue item remaps shuffle bag indices cleanly");
+    }
+
+    // 6. Playback failure / skip handling (skip failing item, avoid infinite loop when all fail)
+    {
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(4, 0); // [0, 2, 3, 1]
+        policy.setMode(QStringLiteral("shuffle"), 0);
+
+        // Candidate 2 fails to play; policy must skip straight to 3
+        std::vector<int> attempted;
+        const int recovered = policy.advanceForEof(0, [&](int idx) {
+            attempted.push_back(idx);
+            return idx != 2;
+        });
+        expect(recovered == 3 && attempted == std::vector<int>({2, 3}),
+               "Shuffle advance skips unplayable item 2 and lands on next shuffled item 3");
+
+        // Explicit playback error notification followed by manual skip
+        policy.onPlaybackFailed(recovered);
+        const int afterErr = policy.advanceManualNext(recovered, acceptAll);
+        expect(afterErr == 1, "Manual skip after onPlaybackFailed advances to remaining unplayed item 1");
+
+        // All items fail -> must terminate cleanly with -1 and never infinite-loop
+        int failAttempts = 0;
+        const int allFailed = policy.advanceForEof(afterErr, [&](int) {
+            ++failAttempts;
+            return false;
+        });
+        expect(allFailed == -1 && failAttempts == 3,
+               "Shuffle advance terminates cleanly with -1 when all other queue items fail playback");
+    }
+
+    // 7. Queue rebuild / replacement discards stale cycle state
+    {
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(5, 0);
+        policy.setMode(QStringLiteral("shuffle"), 0);
+        policy.advanceForEof(0, acceptAll);
+
+        // Replace with a smaller 3-item queue starting at index 1
+        policy.onQueueReset(3, 1);
+        std::set<int> rebuilt{1};
+        int cur = 1;
+        for (int i = 0; i < 2; ++i) {
+            const int nxt = policy.advanceForEof(cur, acceptAll);
+            expect(nxt >= 0 && nxt < 3 && nxt != cur,
+                   "Queue rebuild produces valid in-bounds shuffle indices without stale entries");
+            rebuilt.insert(nxt);
+            cur = nxt;
+        }
+        expect(rebuilt == std::set<int>({0, 1, 2}),
+               "Queue rebuild covers all entries of the replacement queue");
+    }
+
+    // 8. Existing sequential ("off"), loop-one ("one"), and loop-all ("all") modes remain intact
+    {
+        QueueTraversalPolicy policy([](int) { return 0; });
+        policy.onQueueReset(3, 0);
+        policy.setMode(QStringLiteral("off"), 0);
+        expect(policy.advanceForEof(0, acceptAll) == 1
+                   && policy.advanceForEof(1, acceptAll) == 2
+                   && policy.advanceForEof(2, acceptAll) == -1,
+               "Sequential ('off') mode advances 0 -> 1 -> 2 and stops at end of queue");
+
+        policy.setMode(QStringLiteral("all"), 2);
+        expect(policy.advanceForEof(2, acceptAll) == 0
+                   && policy.advanceForEof(0, acceptAll) == 1
+                   && policy.advanceManualNext(2, acceptAll) == -1,
+               "Loop-all ('all') mode wraps 2 -> 0 on EOF while preserving manual next semantics");
+
+        policy.setMode(QStringLiteral("one"), 0);
+        expect(policy.advanceManualNext(0, acceptAll) == 1 && !policy.hasNext(2),
+               "Loop-one ('one') mode preserves sequential manual next behavior");
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -2691,5 +2908,6 @@ int main(int argc, char *argv[]) {
     testBatch8P3ReadBufferBurstAndSubtitleBgBox();
     testVulkanWsiValidationAndFallbackGuards();
     testTicketAudioPlayerLazyBackendInit();
+    testQueueShuffleTraversalPolicy();
     return g_failures == 0 ? 0 : 1;
 }
