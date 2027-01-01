@@ -70,11 +70,20 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
 
                      if (append) {
                          if (!page.isEmpty()) {
+                             const int baseIdx = static_cast<int>(m_libraryItems.size());
                              m_libraryItems.append(page);
+                             m_libraryPathIndex.reserve(m_libraryItems.size());
+                             for (int i = 0; i < page.size(); ++i) {
+                                 const QString p = page[i].toMap().value(QStringLiteral("path")).toString();
+                                 if (!p.isEmpty() && !m_libraryPathIndex.contains(p)) {
+                                     m_libraryPathIndex.insert(p, baseIdx + i);
+                                 }
+                             }
                              m_libraryModel->appendRawItems(page);
                          }
                      } else {
                          m_libraryItems = page;
+                         rebuildLibraryPathIndex();
                          m_libraryModel->setRawItems(m_libraryItems);
                          m_libraryLoaded = true;
                      }

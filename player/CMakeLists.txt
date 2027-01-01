@@ -295,6 +295,8 @@ add_library(luma-core STATIC
     src/core/MediaLibraryModel.cpp
     src/core/PipelineDiagnostics.hpp
     src/core/PipelineDiagnostics.cpp
+    src/core/QueueTraversalPolicy.hpp
+    src/core/QueueTraversalPolicy.cpp
     src/core/SafeDispatch.hpp
     src/core/SingleInstanceGuard.hpp
     src/core/SingleInstanceGuard.cpp
@@ -415,6 +417,7 @@ qt_add_qml_module(luma-cinema
         qml/theme/Theme.qml
         ${LUMA_VECTOR_ICON_QML}
         qml/components/RoundedImage.qml
+        qml/components/BentoMotion.qml
         qml/components/GlassIsland.qml
         qml/components/IconButton.qml
         qml/components/ToggleSwitch.qml

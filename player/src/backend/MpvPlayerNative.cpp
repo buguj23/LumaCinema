@@ -8,7 +8,6 @@
 #include <QCoreApplication>
 #include <QFile>
 #include <QFileInfo>
-#include <QRandomGenerator>
 #include <QQuickWindow>
 #include <QUrl>
 #include <mpv/client.h>
@@ -564,16 +563,7 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
                 emit playbackFinished(m_currentPath, m_position, m_duration, m_currentSourceId);
             }
             if (!nativePlaybackSelected()) return;
-            if (m_endAction == QLatin1String("loop") || m_queueLoopMode == QLatin1String("one")) replayFromStart();
-            else if (m_endAction == QLatin1String("close")) emit closePlayerRequested();
-            else if (m_autoPlayNext && !m_autoPlaySuppressedForCurrent && !playNextInQueue()) {
-                if (m_queueLoopMode == QLatin1String("all") && !m_queuePaths.isEmpty()) playQueueIndex(0);
-                else if (m_queueLoopMode == QLatin1String("shuffle") && m_queuePaths.size() > 1) {
-                    int next = QRandomGenerator::global()->bounded(static_cast<int>(m_queuePaths.size()));
-                    if (next == m_queueIndex) next = (next + 1) % static_cast<int>(m_queuePaths.size());
-                    playQueueIndex(next);
-                }
-            }
+            handleEndOfFileQueuePolicy();
         });
     }
     m_native->selected = true;
