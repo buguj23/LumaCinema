@@ -109,10 +109,11 @@ fn secret_cache_key_seed() -> &'static [u8; 32] {
         if getrandom::fill(&mut seed).is_err() {
             use std::collections::hash_map::RandomState;
             use std::hash::{BuildHasher, Hasher};
-            for chunk in seed.as_chunks_mut::<8>().0 {
+            let (chunks, _) = seed.as_chunks_mut::<8>();
+            for chunk in chunks {
                 let mut h = RandomState::new().build_hasher();
                 h.write_u8(0xA5);
-                chunk.copy_from_slice(&h.finish().to_le_bytes());
+                *chunk = h.finish().to_le_bytes();
             }
         }
         seed
