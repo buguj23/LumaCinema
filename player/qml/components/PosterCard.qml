@@ -126,14 +126,17 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: parent.width * 0.88
                 height: parent.height
-                y: card.hovered ? -9 : -6
+                y: -6
                 radius: 6
                 color: Theme.darkMode ? "#171920" : "#dcd8d0"
                 border.width: 1
                 border.color: Theme.darkMode ? "#1cffffff" : "#22000000"
                 rotation: card.hovered ? -2.2 : -0.6
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutQuint } }
+                transform: Translate {
+                    y: (!Theme.reducedMotion && card.hovered) ? -3 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerExit; easing.type: Theme.easeOutEmphasized } }
             }
             Rectangle {
                 visible: card.isSeriesStack
@@ -141,14 +144,17 @@ Item {
                 anchors.horizontalCenter: parent.horizontalCenter
                 width: parent.width * 0.94
                 height: parent.height
-                y: card.hovered ? -5 : -3
+                y: -3
                 radius: 6
                 color: Theme.darkMode ? "#1d2028" : "#e5e1d9"
                 border.width: 1
                 border.color: Theme.darkMode ? "#26ffffff" : "#2a000000"
                 rotation: card.hovered ? 1.5 : 0.4
-                Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 200; easing.type: Easing.OutQuint } }
-                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutQuint } }
+                transform: Translate {
+                    y: (!Theme.reducedMotion && card.hovered) ? -2 : 0
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedback; easing.type: Theme.easeOutEmphasized } }
+                }
+                Behavior on rotation { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
             }
 
             // Grounded physical contact shadow (darkroom shelf depth)

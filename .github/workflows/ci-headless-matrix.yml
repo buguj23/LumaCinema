@@ -84,7 +84,9 @@ jobs:
             cmake ninja-build gcc gcc-c++ pkgconf-pkg-config ccache python3 \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
-            mpv-devel pipewire-devel alsa-lib-devel \
+            mpv-devel libplacebo-devel libass-devel \
+            libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
+            pipewire-devel alsa-lib-devel \
             vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel plasma-wayland-protocols-devel \
             libX11-devel libXrandr-devel
@@ -97,7 +99,7 @@ jobs:
           max-size: 1G
       - name: Configure & build luma-cinema
         run: |
-          cmake --preset ci-headless
+          cmake --preset ci-headless -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
           cmake --build --preset ci-headless --target luma-cinema -j"$(nproc)"
       - name: Preserve native helper SONAME chain for compositor jobs
         run: |
@@ -211,7 +213,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ ccache \
-            libmpv-dev libpipewire-0.3-dev pipewire libasound2-dev \
+            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libpipewire-0.3-dev pipewire libasound2-dev \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols libx11-dev libxrandr-dev \
             libxkbcommon-dev libxcb-cursor0 libxcb-xinerama0 libfontconfig1 libfreetype6 \
@@ -219,8 +222,9 @@ jobs:
             ffmpeg python3 python3-gi gir1.2-glib-2.0
       - name: Build luma-cinema (ccache warm)
         run: |
-          cmake --preset ci-qt612
+          cmake --preset ci-qt612 -DLUMA_REQUIRE_NATIVE_PLACEBO_ENGINE=ON
           cmake --build --preset ci-qt612 --target luma-cinema -j"$(nproc)"
+          test -e build-ci-qt612/player/libluma-placebo-libav.so.1
       - name: Download synthetic fixtures
         uses: actions/download-artifact@v4
         with:

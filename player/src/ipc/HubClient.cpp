@@ -596,33 +596,31 @@ void HubClient::refreshLoadedLibraryArtwork() {
             const QVariantList patches = res.value(QStringLiteral("items")).toList();
             if (patches.isEmpty()) return;
 
-            QHash<QString, QVariantMap> byPath;
-            byPath.reserve(patches.size());
+            bool rawChanged = false;
             for (const QVariant &pv : patches) {
                 const QVariantMap pm = pv.toMap();
                 const QString p = pm.value(QStringLiteral("path")).toString();
-                if (!p.isEmpty()) byPath.insert(p, pm);
-            }
-            bool rawChanged = false;
-            for (int i = 0; i < m_libraryItems.size(); ++i) {
+                if (p.isEmpty()) continue;
+                const auto idxIt = m_libraryPathIndex.constFind(p);
+                if (idxIt == m_libraryPathIndex.constEnd()) continue;
+                const int i = idxIt.value();
+                if (i < 0 || i >= m_libraryItems.size()) continue;
                 QVariantMap item = m_libraryItems[i].toMap();
-                const auto it = byPath.constFind(item.value(QStringLiteral("path")).toString());
-                if (it == byPath.constEnd()) continue;
                 bool touched = false;
                 for (const QString &k : {QStringLiteral("posterPath"), QStringLiteral("backdropPath"),
                                          QStringLiteral("clearlogoPath"), QStringLiteral("accentColor")}) {
-                    const QString val = it->value(k).toString();
+                    const QString val = pm.value(k).toString();
                     if (!val.isEmpty() && item.value(k).toString() != val) {
                         item[k] = val;
                         touched = true;
                     }
                 }
-                const QVariantList badges = it->value(QStringLiteral("badges")).toList();
+                const QVariantList badges = pm.value(QStringLiteral("badges")).toList();
                 if (!badges.isEmpty() && item.value(QStringLiteral("badges")).toList() != badges) {
                     item[QStringLiteral("badges")] = badges;
                     touched = true;
                 }
-                const double dur = it->value(QStringLiteral("durationSec")).toDouble();
+                const double dur = pm.value(QStringLiteral("durationSec")).toDouble();
                 if (dur > 0.5 && std::abs(item.value(QStringLiteral("durationSec")).toDouble() - dur) > 0.5) {
                     item[QStringLiteral("durationSec")] = dur;
                     touched = true;
@@ -676,28 +674,51 @@ void HubClient::pollThumbStatus() {
     });
 }
 
-void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
-    bool mutated = false;
+void HubClient::rebuildLibraryPathIndex() {
+    m_libraryPathIndex.clear();
+    m_libraryPathIndex.reserve(m_libraryItems.size());
     for (int i = 0; i < m_libraryItems.size(); ++i) {
+        const QString p = m_libraryItems[i].toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty() && !m_libraryPathIndex.contains(p)) {
+            m_libraryPathIndex.insert(p, i);
+        }
+    }
+}
+
+void HubClient::patchLibraryProgressInPlace(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
+    auto applyOne = [&](int i) {
         QVariantMap item = m_libraryItems[i].toMap();
-        if (clearAll || item.value(QStringLiteral("path")).toString() == path) {
-            const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
-            const bool finished = (!clearAll && completed);
-            const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
-            const double storedPos = (clearAll || finished || nearEof)
-                                         ? 0.0
-                                         : std::max(0.0, resumeSec);
-            item[QStringLiteral("resumeSec")] = storedPos;
-            if (!clearAll && dur > 1.0) {
-                item[QStringLiteral("durationSec")] = dur;
-            }
-            item[QStringLiteral("progress")] = (dur > 1.0) ? std::clamp(storedPos / dur, 0.0, 1.0) : 0.0;
-            if (finished) {
-                item[QStringLiteral("isWatched")] = true;
-            }
-            m_libraryItems[i] = item;
+        const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
+        const bool finished = (!clearAll && completed);
+        const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
+        const double storedPos = (clearAll || finished || nearEof)
+                                     ? 0.0
+                                     : std::max(0.0, resumeSec);
+        item[QStringLiteral("resumeSec")] = storedPos;
+        if (!clearAll && dur > 1.0) {
+            item[QStringLiteral("durationSec")] = dur;
+        }
+        item[QStringLiteral("progress")] = (dur > 1.0) ? std::clamp(storedPos / dur, 0.0, 1.0) : 0.0;
+        if (finished) {
+            item[QStringLiteral("isWatched")] = true;
+        }
+        m_libraryItems[i] = item;
+    };
+
+    bool mutated = false;
+    if (clearAll) {
+        for (int i = 0; i < m_libraryItems.size(); ++i) {
+            applyOne(i);
             mutated = true;
-            if (!clearAll) break;
+        }
+    } else {
+        const auto idxIt = m_libraryPathIndex.constFind(path);
+        if (idxIt != m_libraryPathIndex.constEnd()) {
+            const int i = idxIt.value();
+            if (i >= 0 && i < m_libraryItems.size()) {
+                applyOne(i);
+                mutated = true;
+            }
         }
     }
     if (mutated) {
@@ -815,11 +836,11 @@ void HubClient::patchHistoryProgressInPlace(const QString &path,
     if (m_lastHistStatus == QStringLiteral("finished") && !finished) return;
 
     QVariantMap item;
-    for (const QVariant &v : m_libraryItems) {
-        const QVariantMap libIt = v.toMap();
-        if (libIt.value(QStringLiteral("path")).toString() == path) {
-            item = libIt;
-            break;
+    const auto libIt = m_libraryPathIndex.constFind(path);
+    if (libIt != m_libraryPathIndex.constEnd()) {
+        const int idx = libIt.value();
+        if (idx >= 0 && idx < m_libraryItems.size()) {
+            item = m_libraryItems[idx].toMap();
         }
     }
     item[QStringLiteral("path")] = path;
@@ -1172,17 +1193,19 @@ void HubClient::toggleFavorite(const QString &path, int sourceId) {
                          const bool fav = res.value(QStringLiteral("isFavorite")).toBool();
                          emit toastMessage(fav ? QStringLiteral("已加入收藏") : QStringLiteral("已取消收藏"), false);
                          bool mutated = false;
-                         for (int i = 0; i < m_libraryItems.size(); ++i) {
-                             QVariantMap item = m_libraryItems[i].toMap();
-                             if (item.value(QStringLiteral("path")).toString() == path) {
+                         const auto idxIt = m_libraryPathIndex.constFind(path);
+                         if (idxIt != m_libraryPathIndex.constEnd()) {
+                             const int i = idxIt.value();
+                             if (i >= 0 && i < m_libraryItems.size()) {
                                  if (!fav && m_lastLibFilter == QStringLiteral("favorites")) {
                                      m_libraryItems.removeAt(i);
+                                     rebuildLibraryPathIndex();
                                  } else {
+                                     QVariantMap item = m_libraryItems[i].toMap();
                                      item[QStringLiteral("isFavorite")] = fav;
                                      m_libraryItems[i] = item;
                                  }
                                  mutated = true;
-                                 break;
                              }
                          }
                          if (mutated) {
@@ -1216,15 +1239,36 @@ void HubClient::setFavoriteBatch(const QStringList &paths, bool favorite, int so
                                            false);
                          QSet<QString> pathSet(paths.begin(), paths.end());
                          bool mutated = false;
-                         for (int i = m_libraryItems.size() - 1; i >= 0; --i) {
-                             QVariantMap item = m_libraryItems[i].toMap();
-                             if (pathSet.contains(item.value(QStringLiteral("path")).toString())) {
-                                 if (!favorite && m_lastLibFilter == QStringLiteral("favorites")) {
-                                     m_libraryItems.removeAt(i);
-                                 } else {
-                                     item[QStringLiteral("isFavorite")] = favorite;
-                                     m_libraryItems[i] = item;
+                         const bool removeOnUnfav = (!favorite && m_lastLibFilter == QStringLiteral("favorites"));
+                         if (removeOnUnfav) {
+                             QList<int> toRemove;
+                             toRemove.reserve(pathSet.size());
+                             for (const QString &p : pathSet) {
+                                 const auto idxIt = m_libraryPathIndex.constFind(p);
+                                 if (idxIt != m_libraryPathIndex.constEnd()) {
+                                     const int i = idxIt.value();
+                                     if (i >= 0 && i < m_libraryItems.size()) {
+                                         toRemove.append(i);
+                                     }
                                  }
+                             }
+                             if (!toRemove.isEmpty()) {
+                                 std::sort(toRemove.begin(), toRemove.end(), std::greater<int>());
+                                 for (const int i : toRemove) {
+                                     m_libraryItems.removeAt(i);
+                                 }
+                                 rebuildLibraryPathIndex();
+                                 mutated = true;
+                             }
+                         } else {
+                             for (const QString &p : pathSet) {
+                                 const auto idxIt = m_libraryPathIndex.constFind(p);
+                                 if (idxIt == m_libraryPathIndex.constEnd()) continue;
+                                 const int i = idxIt.value();
+                                 if (i < 0 || i >= m_libraryItems.size()) continue;
+                                 QVariantMap item = m_libraryItems[i].toMap();
+                                 item[QStringLiteral("isFavorite")] = favorite;
+                                 m_libraryItems[i] = item;
                                  mutated = true;
                              }
                          }
@@ -1248,17 +1292,19 @@ void HubClient::toggleWatched(const QString &path) {
                          const bool watched = res.value(QStringLiteral("isWatched")).toBool();
                          emit toastMessage(watched ? QStringLiteral("已标记为已看") : QStringLiteral("已标记为未看"), false);
                          bool mutated = false;
-                         for (int i = 0; i < m_libraryItems.size(); ++i) {
-                             QVariantMap item = m_libraryItems[i].toMap();
-                             if (item.value(QStringLiteral("path")).toString() == path) {
+                         const auto idxIt = m_libraryPathIndex.constFind(path);
+                         if (idxIt != m_libraryPathIndex.constEnd()) {
+                             const int i = idxIt.value();
+                             if (i >= 0 && i < m_libraryItems.size()) {
                                  if (watched && m_lastLibFilter == QStringLiteral("unwatched")) {
                                      m_libraryItems.removeAt(i);
+                                     rebuildLibraryPathIndex();
                                  } else {
+                                     QVariantMap item = m_libraryItems[i].toMap();
                                      item[QStringLiteral("isWatched")] = watched;
                                      m_libraryItems[i] = item;
                                  }
                                  mutated = true;
-                                 break;
                              }
                          }
                          if (mutated) {
@@ -1286,15 +1332,36 @@ void HubClient::setWatchedBatch(const QStringList &paths, bool watched) {
                                            false);
                          QSet<QString> pathSet(paths.begin(), paths.end());
                          bool mutated = false;
-                         for (int i = m_libraryItems.size() - 1; i >= 0; --i) {
-                             QVariantMap item = m_libraryItems[i].toMap();
-                             if (pathSet.contains(item.value(QStringLiteral("path")).toString())) {
-                                 if (watched && m_lastLibFilter == QStringLiteral("unwatched")) {
-                                     m_libraryItems.removeAt(i);
-                                 } else {
-                                     item[QStringLiteral("isWatched")] = watched;
-                                     m_libraryItems[i] = item;
+                         const bool removeOnWatched = (watched && m_lastLibFilter == QStringLiteral("unwatched"));
+                         if (removeOnWatched) {
+                             QList<int> toRemove;
+                             toRemove.reserve(pathSet.size());
+                             for (const QString &p : pathSet) {
+                                 const auto idxIt = m_libraryPathIndex.constFind(p);
+                                 if (idxIt != m_libraryPathIndex.constEnd()) {
+                                     const int i = idxIt.value();
+                                     if (i >= 0 && i < m_libraryItems.size()) {
+                                         toRemove.append(i);
+                                     }
                                  }
+                             }
+                             if (!toRemove.isEmpty()) {
+                                 std::sort(toRemove.begin(), toRemove.end(), std::greater<int>());
+                                 for (const int i : toRemove) {
+                                     m_libraryItems.removeAt(i);
+                                 }
+                                 rebuildLibraryPathIndex();
+                                 mutated = true;
+                             }
+                         } else {
+                             for (const QString &p : pathSet) {
+                                 const auto idxIt = m_libraryPathIndex.constFind(p);
+                                 if (idxIt == m_libraryPathIndex.constEnd()) continue;
+                                 const int i = idxIt.value();
+                                 if (i < 0 || i >= m_libraryItems.size()) continue;
+                                 QVariantMap item = m_libraryItems[i].toMap();
+                                 item[QStringLiteral("isWatched")] = watched;
+                                 m_libraryItems[i] = item;
                                  mutated = true;
                              }
                          }

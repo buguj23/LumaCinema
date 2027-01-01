@@ -34,14 +34,23 @@ GlassIsland {
         return "测量中 / VBR"
     }
 
-    component InfoRow: Row {
+    component InfoRow: BentoMotion {
         id: rowObj39
         property string k: ""
         property string v: ""
         width: infoCol.width
-        spacing: 8
-        Text { text: rowObj39.k; color: "#a5adbd"; font.family: Theme.fontSans; font.pixelSize: 12; width: 66 }
-        Text { text: rowObj39.v; color: "#f3f5f8"; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.Wrap; width: infoCol.width - 74 }
+        height: innerRow.implicitHeight
+        active: sheet.visible
+        enterOffsetY: 6
+        enterDuration: Theme.durFeedbackSlow
+        exitDuration: Theme.durFeedbackFast
+        Row {
+            id: innerRow
+            width: parent.width
+            spacing: 8
+            Text { text: rowObj39.k; color: "#a5adbd"; font.family: Theme.fontSans; font.pixelSize: 12; width: 66 }
+            Text { text: rowObj39.v; color: "#f3f5f8"; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.Wrap; width: infoCol.width - 74 }
+        }
     }
 
     Flickable {

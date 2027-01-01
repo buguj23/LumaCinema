@@ -88,73 +88,82 @@ GlassIsland {
             boundsBehavior: Flickable.StopAtBounds
             model: Player.queueTitles
 
-            delegate: Rectangle {
+            delegate: BentoMotion {
                 id: qRow
                 required property int index
                 required property string modelData
                 readonly property bool isCurrent: index === Player.queueIndex
                 width: Math.max(0, ListView.view.width)
                 height: 36
-                radius: 9
-                color: isCurrent ? "#383b82f6" : (qMa.containsMouse ? "#1affffff" : "transparent")
-                border.width: isCurrent ? 1 : 0
-                border.color: "#6660a5fa"
-                scale: (qMa.pressed && !Theme.reducedMotion) ? 0.985 : 1.0
-                Behavior on color { ColorAnimation { duration: Theme.durFast } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durPress; easing.type: Easing.OutCubic } }
+                staggerIndex: Math.min(index, 8)
+                enterOffsetY: 6
+                enterDuration: Theme.durFeedbackSlow
+                hovered: qMa.containsMouse
+                pressed: qMa.pressed
+                hoverScale: 1.0
+                pressScale: 0.985
 
-                MouseArea {
-                    id: qMa
+                Rectangle {
                     anchors.fill: parent
-                    hoverEnabled: true
-                    cursorShape: Qt.PointingHandCursor
-                    onClicked: Player.playQueueIndex(qRow.index)
-                }
+                    radius: 9
+                    color: qRow.isCurrent ? "#383b82f6" : (qMa.containsMouse ? "#1affffff" : "transparent")
+                    border.width: qRow.isCurrent ? 1 : 0
+                    border.color: "#6660a5fa"
+                    Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
-                Row {
-                    anchors.left: parent.left; anchors.right: parent.right
-                    anchors.leftMargin: 10; anchors.rightMargin: 8
-                    anchors.verticalCenter: parent.verticalCenter
-                    spacing: 6
+                    MouseArea {
+                        id: qMa
+                        anchors.fill: parent
+                        hoverEnabled: true
+                        cursorShape: Qt.PointingHandCursor
+                        onClicked: Player.playQueueIndex(qRow.index)
+                    }
 
-                    Text {
-                        visible: !qRow.isCurrent
-                        text: (qRow.index + 1) >= 100 ? String(qRow.index + 1) : ("00" + (qRow.index + 1)).slice(-2)
-                        color: "#7c8596"
-                        font.family: Theme.fontMono; font.pixelSize: 11
-                        width: 22
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    VectorIcon {
-                        visible: qRow.isCurrent
-                        name: Player.paused ? "pause" : "play"
-                        size: 11; color: "#60a5fa"
-                        width: 22
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
-                    Text {
-                        text: qRow.modelData || ("项目 " + (qRow.index + 1))
-                        color: qRow.isCurrent ? "#ffffff" : "#d8dee9"
-                        font.family: Theme.fontSans; font.pixelSize: 12
-                        font.weight: qRow.isCurrent ? Font.DemiBold : Font.Normal
-                        elide: Text.ElideRight
-                        width: Math.max(40, parent.width - 82)
-                        anchors.verticalCenter: parent.verticalCenter
-                    }
                     Row {
-                        spacing: 2
+                        anchors.left: parent.left; anchors.right: parent.right
+                        anchors.leftMargin: 10; anchors.rightMargin: 8
                         anchors.verticalCenter: parent.verticalCenter
-                        visible: qMa.containsMouse || qRow.isCurrent
-                        IconButton {
-                            label: "↑"; compact: true; buttonHeight: 20; onDarkSurface: true
-                            enabled: qRow.index > 0
-                            tooltip: "上移"
-                            onClicked: Player.moveQueueItem(qRow.index, qRow.index - 1)
+                        spacing: 6
+
+                        Text {
+                            visible: !qRow.isCurrent
+                            text: (qRow.index + 1) >= 100 ? String(qRow.index + 1) : ("00" + (qRow.index + 1)).slice(-2)
+                            color: "#7c8596"
+                            font.family: Theme.fontMono; font.pixelSize: 11
+                            width: 22
+                            anchors.verticalCenter: parent.verticalCenter
                         }
-                        IconButton {
-                            iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
-                            tooltip: "从队列移除"
-                            onClicked: Player.removeQueueIndex(qRow.index)
+                        VectorIcon {
+                            visible: qRow.isCurrent
+                            name: Player.paused ? "pause" : "play"
+                            size: 11; color: "#60a5fa"
+                            width: 22
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Text {
+                            text: qRow.modelData || ("项目 " + (qRow.index + 1))
+                            color: qRow.isCurrent ? "#ffffff" : "#d8dee9"
+                            font.family: Theme.fontSans; font.pixelSize: 12
+                            font.weight: qRow.isCurrent ? Font.DemiBold : Font.Normal
+                            elide: Text.ElideRight
+                            width: Math.max(40, parent.width - 82)
+                            anchors.verticalCenter: parent.verticalCenter
+                        }
+                        Row {
+                            spacing: 2
+                            anchors.verticalCenter: parent.verticalCenter
+                            visible: qMa.containsMouse || qRow.isCurrent
+                            IconButton {
+                                label: "↑"; compact: true; buttonHeight: 20; onDarkSurface: true
+                                enabled: qRow.index > 0
+                                tooltip: "上移"
+                                onClicked: Player.moveQueueItem(qRow.index, qRow.index - 1)
+                            }
+                            IconButton {
+                                iconName: "close"; compact: true; buttonHeight: 20; onDarkSurface: true
+                                tooltip: "从队列移除"
+                                onClicked: Player.removeQueueIndex(qRow.index)
+                            }
                         }
                     }
                 }

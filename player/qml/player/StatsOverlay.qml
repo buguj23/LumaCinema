@@ -11,7 +11,8 @@ Rectangle {
     color: viewfinderMode ? "#ea08090c" : "#e20e1016"
     border.width: 1
     border.color: viewfinderMode ? "#40e8b44c" : "#34ffffff"
-    Behavior on width { enabled: !Theme.reducedMotion; NumberAnimation { duration: 160; easing.type: Easing.OutCubic } }
+    Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+    Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
     property bool foreground: true
     property bool viewfinderMode: false
@@ -110,19 +111,28 @@ Rectangle {
             }
             Row {
                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter; spacing: 4
-                Rectangle {
-                    height: 22; width: modeTxt.implicitWidth + 12; radius: 5
-                    color: modeMa.containsMouse ? "#30ffffff" : "#1cffffff"
-                    border.width: 1; border.color: hud.viewfinderMode ? "#66e8b44c" : "#28ffffff"
-                    Text {
-                        id: modeTxt; anchors.centerIn: parent
-                        text: hud.viewfinderMode ? "统计" : "取景器"
-                        color: hud.viewfinderMode ? "#fde68a" : "#cfd6e4"
-                        font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium
-                    }
-                    MouseArea {
-                        id: modeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: hud.viewfinderMode = !hud.viewfinderMode
+                BentoMotion {
+                    height: 22; width: modeTxt.implicitWidth + 12
+                    hovered: modeMa.containsMouse
+                    pressed: modeMa.pressed
+                    hoverScale: 1.03
+                    pressScale: Theme.bentoPressScale
+                    Rectangle {
+                        anchors.fill: parent; radius: 5
+                        color: modeMa.containsMouse ? "#30ffffff" : "#1cffffff"
+                        border.width: 1; border.color: hud.viewfinderMode ? "#66e8b44c" : "#28ffffff"
+                        Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                        Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                        Text {
+                            id: modeTxt; anchors.centerIn: parent
+                            text: hud.viewfinderMode ? "统计" : "取景器"
+                            color: hud.viewfinderMode ? "#fde68a" : "#cfd6e4"
+                            font.family: Theme.fontSans; font.pixelSize: 10; font.weight: Font.Medium
+                        }
+                        MouseArea {
+                            id: modeMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                            onClicked: hud.viewfinderMode = !hud.viewfinderMode
+                        }
                     }
                 }
                 IconButton {
@@ -135,10 +145,19 @@ Rectangle {
         // =====================================================================
         // MODE A: LIVE PLAYBACK TELEMETRY & 60s BITRATE SPARKLINE
         // =====================================================================
-        Column {
+        BentoMotion {
             visible: !hud.viewfinderMode
+            active: hud.visible && !hud.viewfinderMode
             width: parent.width
-            spacing: 8
+            height: telemetryCol.implicitHeight
+            enterOffsetY: 6
+            enterDuration: Theme.durFeedbackSlow
+            exitDuration: Theme.durFeedbackFast
+
+            Column {
+                id: telemetryCol
+                width: parent.width
+                spacing: 8
 
             Rectangle {
                 width: parent.width; height: 58; radius: 8
@@ -257,15 +276,25 @@ Rectangle {
                    + (PipeWire && PipeWire.camillaDspActive ? (" · Camilla " + Math.round(PipeWire.camillaDspLatencyMs) + "ms") : "")
                    + (Vulkan.vramTotalMB > 0 ? (" · VRAM " + Math.round(Vulkan.vramUsedMB) + "/" + Math.round(Vulkan.vramTotalMB) + " MB") : "")
             }
+            }
         }
 
         // =====================================================================
         // MODE B: ARRI / SONY VENICE CINEMA VIEWFINDER HUD
         // =====================================================================
-        Column {
+        BentoMotion {
             visible: hud.viewfinderMode
+            active: hud.visible && hud.viewfinderMode
             width: parent.width
-            spacing: 9
+            height: viewfinderCol.implicitHeight
+            enterOffsetY: 6
+            enterDuration: Theme.durFeedbackSlow
+            exitDuration: Theme.durFeedbackFast
+
+            Column {
+                id: viewfinderCol
+                width: parent.width
+                spacing: 9
 
             // SMPTE Timecode & Camera Gate Strip
             Rectangle {
@@ -396,29 +425,39 @@ Rectangle {
                             { id: "1.85", label: "1.85:1" },
                             { id: "4:3",  label: "4:3" }
                         ]
-                        Rectangle {
+                        BentoMotion {
                             id: agChip
                             required property var modelData
                             readonly property bool active: hud.aspectGuide === modelData.id
-                            height: 22; width: agTxt.implicitWidth + 12; radius: 5
-                            color: active ? "#38e8b44c" : (agMa.containsMouse ? "#24ffffff" : "#14ffffff")
-                            border.width: 1; border.color: active ? "#99e8b44c" : "#22ffffff"
-                            Text {
-                                id: agTxt; anchors.centerIn: parent
-                                text: agChip.modelData.label
-                                color: agChip.active ? "#fde68a" : "#cbd5e1"
-                                font.family: Theme.fontMono; font.pixelSize: 9; font.weight: agChip.active ? Font.Bold : Font.Normal
-                            }
-                            MouseArea {
-                                id: agMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                onClicked: {
-                                    hud.aspectGuide = agChip.modelData.id
-                                    hud.aspectGuidePicked(agChip.modelData.id)
+                            height: 22; width: agTxt.implicitWidth + 12
+                            hovered: agMa.containsMouse
+                            pressed: agMa.pressed
+                            hoverScale: 1.03
+                            pressScale: Theme.bentoPressScale
+                            Rectangle {
+                                anchors.fill: parent; radius: 5
+                                color: agChip.active ? "#38e8b44c" : (agMa.containsMouse ? "#24ffffff" : "#14ffffff")
+                                border.width: 1; border.color: agChip.active ? "#99e8b44c" : "#22ffffff"
+                                Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                                Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
+                                Text {
+                                    id: agTxt; anchors.centerIn: parent
+                                    text: agChip.modelData.label
+                                    color: agChip.active ? "#fde68a" : "#cbd5e1"
+                                    font.family: Theme.fontMono; font.pixelSize: 9; font.weight: agChip.active ? Font.Bold : Font.Normal
+                                }
+                                MouseArea {
+                                    id: agMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                    onClicked: {
+                                        hud.aspectGuide = agChip.modelData.id
+                                        hud.aspectGuidePicked(agChip.modelData.id)
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            }
             }
         }
     }

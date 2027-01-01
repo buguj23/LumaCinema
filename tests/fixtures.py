@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Deterministic, cached synthetic FFmpeg media fixture generator for LumaCinema CI & HIL.
 
-Generates 5 lightweight media files (total < 1.5 MiB) without committing binary blobs to Git:
-  1. h264_sdr_720p30.mkv   - BT.709 SDR video + 48 kHz audio + embedded SRT subtitle
-  2. hevc_hdr10_10bit.mkv  - 10-bit BT.2020 ST.2084 PQ HDR10 with mastering-display metadata
-  3. av1_10bit_360p.mkv    - 10-bit AV1 stream for capability probe & fallback verification
-  4. flac_192k_24bit.flac  - 192 kHz / 24-bit lossless FLAC for Hi-Res PipeWire/ALSA probe
-  5. corrupt_stream.mkv    - Intentionally malformed Matroska container for crash/hang safety
+Generates 6 lightweight media files (total < 1.6 MiB) without committing binary blobs to Git:
+  1. h264_sdr_720p30.mkv      - BT.709 SDR video + 48 kHz audio + embedded SRT subtitle
+  2. hevc_hdr10_10bit.mkv     - 10-bit BT.2020 ST.2084 PQ HDR10 with mastering-display metadata
+  3. av1_10bit_360p.mkv       - 10-bit AV1 stream for capability probe & fallback verification
+  4. flac_192k_24bit.flac     - 192 kHz / 24-bit lossless FLAC for Hi-Res PipeWire/ALSA probe
+  5. corrupt_stream.mkv       - Intentionally malformed Matroska container for crash/hang safety
+  6. upscale_orient_320x180.mkv - 320x180 BT.709 YUV420P split-band orientation clip (>1.3x upscale trigger)
 
 Zero external Python dependencies (stdlib only). Automatically adapts to distros shipping
 restricted FFmpeg builds (e.g. Fedora `ffmpeg-free`) while recording actual codecs in
@@ -25,7 +26,16 @@ import sys
 import tempfile
 from pathlib import Path
 
-GENERATOR_VERSION = 1
+GENERATOR_VERSION = 2
+
+UPSCALE_ENCODER_CANDIDATES = (
+    "libx264",
+    "libopenh264",
+    "libvpx-vp9",
+    "mpeg4",
+    "ffv1",
+    "rawvideo",
+)
 
 FIXTURE_SPECS = (
     "h264_sdr_720p30.mkv",
@@ -33,6 +43,7 @@ FIXTURE_SPECS = (
     "av1_10bit_360p.mkv",
     "flac_192k_24bit.flac",
     "corrupt_stream.mkv",
+    "upscale_orient_320x180.mkv",
 )
 
 
@@ -92,6 +103,11 @@ def _pick_encoder(available: set[str], candidates: tuple[str, ...]) -> str:
         if enc in available:
             return enc
     raise RuntimeError(f"None of the required FFmpeg encoders are available: {', '.join(candidates)}")
+
+
+def pick_upscale_encoder(available: set[str]) -> str:
+    """Select an available video encoder for the 320x180 upscale clip, with patent-free fallbacks."""
+    return _pick_encoder(available, UPSCALE_ENCODER_CANDIDATES)
 
 
 def generate_all(
@@ -292,6 +308,44 @@ def generate_all(
             "sha256": sha256_file(corrupt_path),
         }
 
+        # 6. 320x180 BT.709 YUV420P split-band orientation clip for >=2x (>1.3x WHEN) neural shader regression.
+        # Top half: warm bright (#dcc8a0, Y~0.79); bottom half: dark cool slate (#2c3e56, Y~0.24).
+        upscale_path = out_dir / "upscale_orient_320x180.mkv"
+        upscale_enc = pick_upscale_encoder(encoders)
+        upscale_vargs: list[str] = ["-c:v", upscale_enc, "-pix_fmt", "yuv420p"]
+        if upscale_enc == "libx264":
+            upscale_vargs += ["-preset", "ultrafast", "-crf", "18", "-g", "24"]
+        elif upscale_enc == "libvpx-vp9":
+            upscale_vargs += ["-deadline", "realtime", "-cpu-used", "8"]
+        elif upscale_enc == "mpeg4":
+            upscale_vargs += ["-q:v", "4"]
+        run_ffmpeg(
+            [
+                "-f", "lavfi", "-i", "color=c=#dcc8a0:size=320x90:rate=24:duration=6",
+                "-f", "lavfi", "-i", "color=c=#2c3e56:size=320x90:rate=24:duration=6",
+                "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "6",
+                "-filter_complex", "[0:v][1:v]vstack=inputs=2,format=yuv420p[v]",
+                "-map", "[v]", "-map", "2:a",
+                *upscale_vargs,
+                "-color_primaries", "bt709",
+                "-color_trc", "bt709",
+                "-colorspace", "bt709",
+                "-c:a", audio_lossy, "-ac", "2",
+                str(upscale_path),
+            ],
+            ffmpeg_bin=ffmpeg_bin,
+        )
+        files_meta[upscale_path.name] = {
+            "path": str(upscale_path),
+            "profile": "upscale",
+            "encoder": upscale_enc,
+            "expectedHdr": False,
+            "expectedWidth": 320,
+            "expectedHeight": 180,
+            "sizeBytes": upscale_path.stat().st_size,
+            "sha256": sha256_file(upscale_path),
+        }
+
     # Record ffprobe metadata for verification
     if shutil.which(ffprobe_bin):
         for name, meta in files_meta.items():
@@ -357,6 +411,15 @@ def verify_manifest(manifest: dict, ffprobe_bin: str = "ffprobe") -> None:
     assert a_flac.get("codec_name") == "flac", f"Expected flac codec, got {a_flac.get('codec_name')}"
     assert int(a_flac.get("sample_rate", 0)) == 192000, f"Expected 192000 Hz, got {a_flac.get('sample_rate')}"
     assert int(a_flac.get("bits_per_raw_sample", 0)) == 24, f"Expected 24-bit, got {a_flac.get('bits_per_raw_sample')}"
+
+    # 5. 320x180 upscale orientation clip check
+    up_probe = ffprobe_json(Path(files["upscale_orient_320x180.mkv"]["path"]), ffprobe_bin)
+    v_up = next((s for s in up_probe.get("streams", []) if s.get("codec_type") == "video"), None)
+    assert v_up is not None, "Upscale orientation fixture missing video stream"
+    assert int(v_up.get("width", 0)) == 320 and int(v_up.get("height", 0)) == 180, (
+        f"Expected 320x180 upscale fixture, got {v_up.get('width')}x{v_up.get('height')}"
+    )
+    assert v_up.get("pix_fmt") == "yuv420p", f"Expected yuv420p for upscale fixture, got {v_up.get('pix_fmt')}"
 
 
 def main(argv: list[str] | None = None) -> int:
