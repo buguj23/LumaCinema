@@ -4,11 +4,9 @@ import LumaCinema
 
 // Tabbed Subtitle / Dual-Sub / Audio / Picture / Chapters Drawer
 // Tactile pill steppers, honest SDR/ASS hints, and keyboard-accessible style pickers.
-GlassIsland {
+BentoDrawerFrame {
     id: drawer
-    width: 368
-    height: Math.min(548, Math.min(parent ? Math.max(240, parent.height - 178) : 548, trackCol.implicitHeight + 36))
-    radius: 16
+    height: Math.min(548, Math.min(maxDrawerHeight, trackCol.implicitHeight + 36))
 
     property string activeTab: "subtitle" // "subtitle" | "audio"
     property bool onlineSearchExpanded: false

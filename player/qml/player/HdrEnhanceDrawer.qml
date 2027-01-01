@@ -4,11 +4,9 @@ import LumaCinema
 
 // Tabbed Cinema HDR Look + Shaders + PipeWire Audio Drawer
 // Split into two clean tabs (画质与 HDR | 着色器与音频) so every control fits without clipping.
-GlassIsland {
+BentoDrawerFrame {
     id: drawer
-    width: 376
-    height: Math.min(620, Math.min(parent ? Math.max(240, parent.height - 178) : 620, contentCol.implicitHeight + 32))
-    radius: 16
+    height: Math.min(620, Math.min(maxDrawerHeight, contentCol.implicitHeight + 32))
 
     onVisibleChanged: {
         if (visible) {

@@ -25,6 +25,10 @@ public slots:
                                  "LumaCinema", 1, 0, "Theme");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/BentoMotion.qml")),
                         "LumaCinema", 1, 0, "BentoMotion");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/BentoTile.qml")),
+                        "LumaCinema", 1, 0, "BentoTile");
+        qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/BentoDrawerFrame.qml")),
+                        "LumaCinema", 1, 0, "BentoDrawerFrame");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/GlassIsland.qml")),
                         "LumaCinema", 1, 0, "GlassIsland");
         qmlRegisterType(QUrl::fromLocalFile(root + QStringLiteral("/components/IconButton.qml")),
