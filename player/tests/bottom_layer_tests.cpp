@@ -996,6 +996,40 @@ void testPipelineDiagnosticsSchemaV1() {
     const PipelineInvariants badInv = PipelineDiagnostics::evaluateInvariants(broken);
     expect(!badInv.passthroughNoDisplayResample && !badInv.bitPerfectNoResample && !badInv.allPassed(),
            "PipelineDiagnostics detects passthrough/display-resample and bit-perfect resample violations");
+
+    // Latched cold-start latency: latches once on first frameSwapped, never grows with uptime.
+    StartupLatencyLatch latch;
+    expect(!latch.isLatched() && latch.valueOr(42) == 42 && latch.valueOr(-5) == 0,
+           "StartupLatencyLatch falls back cleanly before first frame swap");
+    expect(!latch.latchOnce(-10) && !latch.isLatched(),
+           "StartupLatencyLatch ignores negative elapsed values");
+    expect(latch.latchOnce(185) && latch.isLatched() && latch.valueOr(185) == 185,
+           "StartupLatencyLatch latches initial presentation latency");
+    expect(!latch.latchOnce(2185) && latch.valueOr(2185) == 185 && latch.valueOr(5000) == 185,
+           "StartupLatencyLatch remains constant across repeated queries separated by 2+ seconds");
+
+    // Dynamic fboCopiesPerFrame & zeroGlFinishStall telemetry computation.
+    expect(computeSurfaceFboCopiesPerFrame(/*useSwFallback=*/false, /*directSceneGraphNode=*/true, 0) == 0,
+           "Direct GPU ring presentation with no offscreen overlays reports 0 FBO copies");
+    expect(computeSurfaceFboCopiesPerFrame(/*useSwFallback=*/true, /*directSceneGraphNode=*/false, 0) == 1,
+           "Software fallback upload path reports 1 copy per frame");
+    expect(computeSurfaceFboCopiesPerFrame(/*useSwFallback=*/false, /*directSceneGraphNode=*/true, 2) == 2,
+           "Active offscreen/blur overlay passes increment fboCopiesPerFrame dynamically");
+    expect(computeSurfaceFboCopiesPerFrame(/*useSwFallback=*/true, /*directSceneGraphNode=*/false, 1) == 2,
+           "Software fallback combined with active offscreen overlay reports additive copy count");
+
+    expect(computeSurfaceZeroGlFinishStall(InteropSyncMode::ExternalSemaphoreFd, false, false)
+               && computeSurfaceZeroGlFinishStall(InteropSyncMode::DmabufSyncFile, false, false)
+               && computeSurfaceZeroGlFinishStall(InteropSyncMode::GlFenceRing, false, false)
+               && computeSurfaceZeroGlFinishStall(InteropSyncMode::SharedVulkanQueue, false, false)
+               && computeSurfaceZeroGlFinishStall(InteropSyncMode::SharedOpenGlContext, false, false),
+           "Explicit zero-glFinish GPU sync modes report zeroGlFinishStall == true");
+    expect(computeSurfaceZeroGlFinishStall(InteropSyncMode::None, /*useSwFallback=*/true, false),
+           "CPU software upload fallback without glFinish reports zeroGlFinishStall == true");
+    expect(!computeSurfaceZeroGlFinishStall(InteropSyncMode::None, /*useSwFallback=*/false, false),
+           "Unsynchronized GPU interop path reports zeroGlFinishStall == false");
+    expect(!computeSurfaceZeroGlFinishStall(InteropSyncMode::GlFenceRing, false, /*usedGlFinishFallback=*/true),
+           "Explicit glFinish fallback reports zeroGlFinishStall == false");
 }
 
 } // namespace

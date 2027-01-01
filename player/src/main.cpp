@@ -4,7 +4,6 @@
 #if LUMA_HAS_NATIVE_PLACEBO
 #include "video/native/NativeVulkanContext.hpp"
 #endif
-#include "backend/MpvVideoItem.hpp"
 #include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
@@ -54,6 +53,7 @@
 #include <clocale>
 #include <cstring>
 #include <memory>
+#include <thread>
 #include <vector>
 #include <vulkan/vulkan.h>
 
@@ -245,8 +245,9 @@ private:
 };
 #endif
 
-QString pickInstalledFont(const QStringList &candidates, const QString &fallback) {
-    const QStringList available = QFontDatabase::families();
+QString pickInstalledFont(const QStringList &available,
+                          const QStringList &candidates,
+                          const QString &fallback) {
     for (const QString &c : candidates) {
         if (available.contains(c, Qt::CaseInsensitive)) {
             return c;
@@ -255,36 +256,48 @@ QString pickInstalledFont(const QStringList &candidates, const QString &fallback
     return fallback;
 }
 
-void maybeAutoStartHub(const QString &hubSockPath) {
+std::jthread maybeAutoStartHub(const QString &hubSockPath) {
     if (qEnvironmentVariableIntValue("LUMA_NO_AUTOSPAWN_HUB") == 1) {
-        return;
+        return {};
     }
-    if (QFileInfo::exists(hubSockPath)) {
-        QLocalSocket probe;
-        probe.connectToServer(hubSockPath);
-        if (probe.waitForConnected(80)) {
-            probe.disconnectFromServer();
+    QString sockPath = hubSockPath;
+    QString appDir = QCoreApplication::applicationDirPath();
+    return std::jthread([sockPath = std::move(sockPath), appDir = std::move(appDir)](std::stop_token stopToken) {
+        if (stopToken.stop_requested()) {
             return;
         }
-    }
-    const QString appDir = QCoreApplication::applicationDirPath();
-    QStringList candidates = {
-        appDir + QStringLiteral("/luma-hub"),
-        appDir + QStringLiteral("/../hub/target/release/luma-hub"),
-        QStringLiteral("/usr/local/bin/luma-hub"),
-        QStringLiteral("/usr/bin/luma-hub"),
-    };
-    const QString inPath = QStandardPaths::findExecutable(QStringLiteral("luma-hub"));
-    if (!inPath.isEmpty() && !candidates.contains(inPath)) {
-        candidates << inPath;
-    }
-    for (const QString &bin : candidates) {
-        const QFileInfo fi(bin);
-        if (fi.exists() && fi.isExecutable()) {
-            QProcess::startDetached(bin, {});
+        if (QFileInfo::exists(sockPath)) {
+            QLocalSocket probe;
+            probe.connectToServer(sockPath);
+            if (probe.waitForConnected(80)) {
+                probe.disconnectFromServer();
+                return;
+            }
+        }
+        if (stopToken.stop_requested()) {
             return;
         }
-    }
+        QStringList candidates = {
+            appDir + QStringLiteral("/luma-hub"),
+            appDir + QStringLiteral("/../hub/target/release/luma-hub"),
+            QStringLiteral("/usr/local/bin/luma-hub"),
+            QStringLiteral("/usr/bin/luma-hub"),
+        };
+        const QString inPath = QStandardPaths::findExecutable(QStringLiteral("luma-hub"));
+        if (!inPath.isEmpty() && !candidates.contains(inPath)) {
+            candidates << inPath;
+        }
+        for (const QString &bin : candidates) {
+            if (stopToken.stop_requested()) {
+                return;
+            }
+            const QFileInfo fi(bin);
+            if (fi.exists() && fi.isExecutable()) {
+                QProcess::startDetached(bin, {});
+                return;
+            }
+        }
+    });
 }
 
 } // namespace
@@ -294,6 +307,7 @@ extern void qml_register_types_LumaCinema();
 int main(int argc, char *argv[]) {
     QElapsedTimer startupTimer;
     startupTimer.start();
+    luma::StartupLatencyLatch startupLatencyLatch;
 
 #ifdef __GLIBC__
     ::mallopt(M_ARENA_MAX, 4);
@@ -423,7 +437,9 @@ int main(int argc, char *argv[]) {
     app.setDesktopFileName(qEnvironmentVariable("FLATPAK_ID", QStringLiteral("io.lumacinema.LumaCinema")));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
+    const QStringList availableFonts = QFontDatabase::families();
     const QString sansFont = pickInstalledFont(
+        availableFonts,
         {
             QStringLiteral("Noto Sans CJK SC"),
             QStringLiteral("Source Han Sans SC"),
@@ -436,6 +452,7 @@ int main(int argc, char *argv[]) {
         QStringLiteral("sans-serif"));
 
     const QString monoFont = pickInstalledFont(
+        availableFonts,
         {
             QStringLiteral("JetBrains Mono"),
             QStringLiteral("JetBrainsMono Nerd Font Mono"),
@@ -620,10 +637,6 @@ int main(int argc, char *argv[]) {
     luma::VerificationServer verifyServer(&player, verifyEnabled, parser.value(verifySockOpt));
     luma::AppFonts appFontsSingleton(appFonts);
 
-    if (!selfTestMode) {
-        maybeAutoStartHub(hub.socketPath());
-    }
-
     QObject::connect(&player, &luma::MpvPlayerController::progressSnapshot,
                      &hub, [&hub, selfTestMode](const QString &path, const QString &title, double pos, double dur, int sourceId) {
                          if (!selfTestMode) hub.saveProgress(path, title, pos, dur, sourceId);
@@ -642,7 +655,11 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
                      &ticketAudio, stopTicketAudioOnMoviePlay);
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, selfTestMode]() {
+    // Owned in main() after QGuiApplication so it is always stopped and joined before Qt teardown.
+    std::jthread hubAutoStartThread;
+
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &hubAutoStartThread, selfTestMode]() {
+        hubAutoStartThread.request_stop();
         vulkan.shutdownWorker();
         ticketAudio.stop();
         player.stop(); // Release the stream lease while the hub event loop is alive.
@@ -835,9 +852,20 @@ int main(int argc, char *argv[]) {
                                  }
                              });
 
+            // Latch cold-start latency once on the first presented window frame swap so
+            // repeated diagnostics queries report initial presentation latency rather than uptime.
+            QObject::connect(win, &QQuickWindow::frameSwapped, &app,
+                             [&startupLatencyLatch, &startupTimer]() {
+                                 startupLatencyLatch.latchOnce(startupTimer.elapsed());
+                             },
+                             Qt::DirectConnection);
+
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
+            if (!selfTestMode) {
+                hubAutoStartThread = maybeAutoStartHub(hub.socketPath());
+            }
         }
     }
 
@@ -856,7 +884,7 @@ int main(int argc, char *argv[]) {
         const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
         auto rep = player.collectDiagnosticsReport(
             desktopObj,
-            startupTimer.elapsed(),
+            startupLatencyLatch.valueOr(startupTimer.elapsed()),
             firstFrameMs,
             qmlErrorCount);
         if (rhiChoice == RhiChoice::Vulkan) {

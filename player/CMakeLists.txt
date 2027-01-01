@@ -302,6 +302,8 @@ add_library(luma-core STATIC
     src/core/SingleInstanceGuard.cpp
     src/core/UrlSanitizer.hpp
     src/core/UrlSanitizer.cpp
+    src/gpu/VramBudgetPolicy.hpp
+    src/gpu/VramBudgetPolicy.cpp
     src/gpu/VulkanWsiProbe.hpp
     src/gpu/VulkanWsiProbe.cpp
 )
@@ -362,16 +364,12 @@ qt_add_executable(luma-cinema
     src/ipc/MprisService.cpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
-    src/gpu/VulkanExternalVideo.hpp
-    src/gpu/VulkanExternalVideo.cpp
     src/gpu/VulkanRingInterop.hpp
     src/gpu/VulkanRingInterop.cpp
     src/display/VideoViewportItem.hpp
     src/display/VideoViewportItem.cpp
     src/backend/DirectHdrLauncher.hpp
     src/backend/DirectHdrLauncher.cpp
-    src/backend/MpvVideoItem.hpp
-    src/backend/MpvVideoItem.cpp
     src/backend/MpvPlayerController.hpp
     src/backend/MpvPlayerController.cpp
     src/backend/MpvPlayerNative.hpp
@@ -406,7 +404,6 @@ qt_add_qml_module(luma-cinema
         src/audio/TicketAudioPlayer.hpp
         src/ipc/HubClient.hpp
         src/backend/MpvPlayerController.hpp
-        src/backend/MpvVideoItem.hpp
         src/display/VideoViewportItem.hpp
         src/ui/RhineArchiveItem.hpp
         src/verify/VerificationServer.hpp
@@ -618,6 +615,7 @@ install(FILES
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/libass-ISC.txt"
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/FFmpeg-LGPL-2.1-n6.1.1.txt"
         "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/mpv-Copyright-0.42.0.txt"
+        "${CMAKE_SOURCE_DIR}/LICENSES/THIRD_PARTY/RUST_CRATES.txt"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/licenses/lumacinema/third-party")
 
 # C++ Unit Tests (CTest)
@@ -808,6 +806,22 @@ if(BUILD_TESTING)
         target_link_options(luma_frame_pacer_benchmark PRIVATE ${LUMA_SANITIZER_FLAGS})
     endif()
     add_test(NAME luma_frame_pacer_benchmark COMMAND luma_frame_pacer_benchmark)
+
+    add_executable(luma_startup_tests
+        tests/startup_tests.cpp
+        src/core/AppFonts.hpp
+    )
+    target_include_directories(luma_startup_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(luma_startup_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Network)
+    target_compile_options(luma_startup_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
+    if(LUMA_SANITIZER_FLAGS)
+        target_link_options(luma_startup_tests PRIVATE ${LUMA_SANITIZER_FLAGS})
+    endif()
+    add_test(NAME luma_startup_tests
+             COMMAND luma_startup_tests $<TARGET_FILE:luma-cinema>)
+    set_tests_properties(luma_startup_tests PROPERTIES
+                         TIMEOUT 60
+                         ENVIRONMENT "QT_QPA_PLATFORM=offscreen;LIBGL_ALWAYS_SOFTWARE=1;QSG_RHI_BACKEND=opengl")
 
     set(LUMA_REQUIRE_QML_TESTS_DEFAULT OFF)
     if(DEFINED ENV{CI} AND NOT "$ENV{CI}" STREQUAL "" AND NOT "$ENV{CI}" STREQUAL "0" AND NOT "$ENV{CI}" STREQUAL "false")

@@ -241,6 +241,7 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(double seekTarget READ seekTarget NOTIFY seekPendingChanged)
     Q_PROPERTY(bool isRemoteMedia READ isRemoteMedia NOTIFY mediaStateChanged)
     Q_PROPERTY(QString lastError READ lastError NOTIFY errorOccurred)
+    Q_PROPERTY(QString lowVramWarning READ lowVramWarning NOTIFY lowVramWarningChanged)
 
 public:
     LUMA_QML_SINGLETON_INSTANCE(MpvPlayerController)
@@ -292,6 +293,7 @@ public:
     }
     void setEmbeddedBackendKind(int kind) { m_embeddedBackendKind.store(kind, std::memory_order_release); }
     bool directHdrActive() const { return m_directHdrActive; }
+    QString lowVramWarning() const { return m_lowVramWarning; }
     bool hwdecEnabled() const { return m_hwdecEnabled; }
     QString endAction() const { return m_endAction; }
     QString screenshotMode() const { return m_screenshotMode; }
@@ -635,6 +637,7 @@ signals:
     void lyricsChanged();
     void currentLyricIndexChanged();
     void errorOccurred(const QString &msg);
+    void lowVramWarningChanged();
     void hdrSplashTriggered(const QString &formatTag);
     void progressSnapshot(const QString &path, const QString &title, double position, double duration, int sourceId);
     void playbackFinished(const QString &path, double position, double duration, int sourceId);
@@ -689,6 +692,7 @@ private:
     void refreshTracksAndChapters();
     void refreshVideoRect();
     void applyHwDecRouting(const QString &codec);
+    void reportLowVramWarning(const QString &msg);
     void loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume = false, std::optional<bool> paused = {});
     bool resolveSessionStream(const PlaybackSession::Request &req, bool directHdr);
     void stopDirectPlayback(bool waitSynchronously = false);
@@ -788,6 +792,7 @@ private:
     QString m_replayGainMode = QStringLiteral("no");
     double m_speed = 1.0;
     bool m_directHdrActive = false;
+    QString m_lowVramWarning;
     bool m_suppressDirectReturn = false;
     bool m_hwdecEnabled = true;
     QString m_endAction = QStringLiteral("pause");

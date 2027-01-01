@@ -357,6 +357,7 @@ AudioRoutePlan AudioOutputArbiter::activateRoute(const StreamAudioSpec &stream) 
 
 void AudioOutputArbiter::notifyPlaybackState(bool playing) {
     m_meterTap.setPlaybackActive(playing);
+    m_camilla.setPlaybackActive(playing);
     if (m_lastPlan.requiresAlsaReservation) {
         m_reserver.notifyPlaybackState(playing);
     }
@@ -364,6 +365,7 @@ void AudioOutputArbiter::notifyPlaybackState(bool playing) {
 
 void AudioOutputArbiter::releaseExclusiveResources() {
     m_meterTap.setPlaybackActive(false);
+    m_camilla.setPlaybackActive(false);
     m_camilla.stop(true);
     m_reserver.releaseNow();
 }

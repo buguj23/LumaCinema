@@ -8,9 +8,10 @@ void VulkanRingLifecycle::setMaxFramesInFlight(int frames) {
     m_maxFramesInFlight = std::max(kDefaultMaxFramesInFlight, frames);
 }
 
-void VulkanRingLifecycle::resetForInitialize() {
+void VulkanRingLifecycle::resetForInitialize(int activeSlotCount) {
     m_ready = true;
     m_deviceLost = false;
+    m_activeSlotCount = std::clamp(activeSlotCount, 1, kSlotCount);
     m_nextCandidateIndex = 0;
     m_activePresentedSlot = -1;
     m_latestCommittedSlot = -1;
@@ -25,9 +26,10 @@ void VulkanRingLifecycle::resetForInitialize() {
     m_frameFences.fill(FrameFenceState{});
 }
 
-void VulkanRingLifecycle::resetSlotsForResize() {
+void VulkanRingLifecycle::resetSlotsForResize(int activeSlotCount) {
     if (m_deviceLost) return;
     // vkDeviceWaitIdle retired all previous GPU frame reads; preserve monotonic counters.
+    m_activeSlotCount = std::clamp(activeSlotCount, 1, kSlotCount);
     m_retiredFrameSeq = std::max(m_retiredFrameSeq, m_endedFrameSeq);
     m_maxSubmittedFenceSeq = std::max(m_maxSubmittedFenceSeq, m_endedFrameSeq);
     m_untrackedPresentedSeq = 0;
@@ -100,10 +102,13 @@ bool VulkanRingLifecycle::pollFrameReadFences() {
 }
 
 bool VulkanRingLifecycle::isSlotReadRetired(int slotIndex) const {
-    if (slotIndex < 0 || slotIndex >= kSlotCount) return false;
+    if (slotIndex < 0 || slotIndex >= m_activeSlotCount) return false;
     const auto &slot = m_slots[static_cast<size_t>(slotIndex)];
     if (slot.lastPresentedFrameSeq == 0) {
         return true;
+    }
+    if (m_activeSlotCount == 1) {
+        return m_retiredFrameSeq >= slot.lastPresentedFrameSeq;
     }
     const uint64_t requiredEndedSeq = slot.lastPresentedFrameSeq
                                       + static_cast<uint64_t>(m_maxFramesInFlight);
@@ -112,7 +117,7 @@ bool VulkanRingLifecycle::isSlotReadRetired(int slotIndex) const {
 }
 
 uint64_t VulkanRingLifecycle::slotLastPresentedFrameSeq(int slotIndex) const {
-    if (slotIndex < 0 || slotIndex >= kSlotCount) return 0;
+    if (slotIndex < 0 || slotIndex >= m_activeSlotCount) return 0;
     return m_slots[static_cast<size_t>(slotIndex)].lastPresentedFrameSeq;
 }
 
@@ -134,22 +139,26 @@ RingAcquireStatus VulkanRingLifecycle::acquireWriteSlot(int *slotIndexOut,
     bool sawUnsignaledReadFence = false;
     bool sawProducerTimeout = false;
 
-    for (int attempt = 0; attempt < kSlotCount; ++attempt) {
-        const int idx = (m_nextCandidateIndex + attempt) % kSlotCount;
+    for (int attempt = 0; attempt < m_activeSlotCount; ++attempt) {
+        const int idx = (m_nextCandidateIndex + attempt) % m_activeSlotCount;
         auto &slot = m_slots[static_cast<size_t>(idx)];
 
-        // NEVER overwrite a slot currently being written, actively presented on Qt's
-        // scene graph, or holding the latest committed frame.
-        if (slot.writeInProgress || idx == m_activePresentedSlot || idx == m_latestCommittedSlot) {
+        // NEVER overwrite a slot currently being written. With >= 2 slots, also never
+        // overwrite the actively presented or latest committed slot; in single-slot
+        // low-VRAM degradation mode, reuse is strictly gated by full GPU read+producer retirement.
+        if (slot.writeInProgress
+            || (m_activeSlotCount > 1 && (idx == m_activePresentedSlot || idx == m_latestCommittedSlot))) {
             continue;
         }
 
-        // Enforce BOTH Qt swapchain frames-in-flight retirement AND GPU post-render fence proof.
+        // Enforce BOTH Qt swapchain frames-in-flight retirement (for >= 2 slots) AND GPU post-render fence proof.
         if (slot.lastPresentedFrameSeq > 0) {
-            const uint64_t requiredEndedSeq = slot.lastPresentedFrameSeq
-                                              + static_cast<uint64_t>(m_maxFramesInFlight);
-            if (m_endedFrameSeq < requiredEndedSeq) {
-                continue;
+            if (m_activeSlotCount > 1) {
+                const uint64_t requiredEndedSeq = slot.lastPresentedFrameSeq
+                                                  + static_cast<uint64_t>(m_maxFramesInFlight);
+                if (m_endedFrameSeq < requiredEndedSeq) {
+                    continue;
+                }
             }
             if (m_retiredFrameSeq < slot.lastPresentedFrameSeq) {
                 sawUnsignaledReadFence = true;
@@ -172,7 +181,7 @@ RingAcquireStatus VulkanRingLifecycle::acquireWriteSlot(int *slotIndexOut,
         }
 
         slot.writeInProgress = true;
-        m_nextCandidateIndex = (idx + 1) % kSlotCount;
+        m_nextCandidateIndex = (idx + 1) % m_activeSlotCount;
         m_consecutiveBusyCount = 0;
         m_retryPendingOnFrameEnd = false;
         if (slotIndexOut) *slotIndexOut = idx;
@@ -191,12 +200,12 @@ RingAcquireStatus VulkanRingLifecycle::acquireWriteSlot(int *slotIndexOut,
 }
 
 void VulkanRingLifecycle::abortWriteSlot(int slotIndex) {
-    if (slotIndex < 0 || slotIndex >= kSlotCount) return;
+    if (slotIndex < 0 || slotIndex >= m_activeSlotCount) return;
     m_slots[static_cast<size_t>(slotIndex)].writeInProgress = false;
 }
 
 bool VulkanRingLifecycle::commitWriteSlot(int slotIndex) {
-    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= kSlotCount) {
+    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return false;
     }
     auto &slot = m_slots[static_cast<size_t>(slotIndex)];
@@ -207,7 +216,7 @@ bool VulkanRingLifecycle::commitWriteSlot(int slotIndex) {
 }
 
 void VulkanRingLifecycle::markSlotPresented(int slotIndex) {
-    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= kSlotCount) {
+    if (m_deviceLost || !m_ready || slotIndex < 0 || slotIndex >= m_activeSlotCount) {
         return;
     }
     m_activePresentedSlot = slotIndex;
@@ -217,9 +226,10 @@ void VulkanRingLifecycle::markSlotPresented(int slotIndex) {
 
 bool VulkanRingLifecycle::hasAcquirableSlot() {
     if (m_deviceLost || !m_ready) return false;
-    for (int idx = 0; idx < kSlotCount; ++idx) {
+    for (int idx = 0; idx < m_activeSlotCount; ++idx) {
         const auto &slot = m_slots[static_cast<size_t>(idx)];
-        if (slot.writeInProgress || idx == m_activePresentedSlot || idx == m_latestCommittedSlot) {
+        if (slot.writeInProgress
+            || (m_activeSlotCount > 1 && (idx == m_activePresentedSlot || idx == m_latestCommittedSlot))) {
             continue;
         }
         if (!isSlotReadRetired(idx)) {
@@ -269,7 +279,7 @@ RingFrameEndResult VulkanRingLifecycle::onFrameEnded() {
 
     // Pin whichever slot Qt's swapchain render pass just sampled (even on paused/UI-only frames).
     const int presentedSlot = (m_activePresentedSlot >= 0) ? m_activePresentedSlot : m_latestCommittedSlot;
-    if (presentedSlot >= 0 && presentedSlot < kSlotCount) {
+    if (presentedSlot >= 0 && presentedSlot < m_activeSlotCount) {
         m_slots[static_cast<size_t>(presentedSlot)].lastPresentedFrameSeq = m_endedFrameSeq;
         if (m_ops.submitFrameReadFence) {
             int freeIdx = -1;
@@ -354,7 +364,7 @@ void VulkanRingLifecycle::latchDeviceLost(const QString &reason) {
 
 RingTelemetry VulkanRingLifecycle::telemetry() const {
     RingTelemetry t;
-    t.ringSlotCount = (m_ready && !m_deviceLost) ? kSlotCount : 0;
+    t.ringSlotCount = (m_ready && !m_deviceLost) ? m_activeSlotCount : 0;
     t.maxFramesInFlight = m_maxFramesInFlight;
     t.busyBackpressureCount = m_busyBackpressureCount;
     t.fenceTimeoutCount = m_fenceTimeoutCount;

@@ -35,6 +35,7 @@ struct CamillaPipeWireRoute::Impl {
         pw_link *proxy = nullptr;
         spa_hook listener{};
         pw_link_state state = PW_LINK_STATE_INIT;
+        Impl *owner = nullptr;
     };
     pw_thread_loop *loop = nullptr;
     pw_context *context = nullptr;
@@ -59,6 +60,16 @@ struct CamillaPipeWireRoute::Impl {
     uint32_t channels = 2;
     bool linked = false;
     bool everReady = false;
+    bool stopping = false;
+    bool changeNotified = false;
+    std::function<void()> onChanged;
+
+    void notifyChanged() {
+        if (stopping || !onChanged || changeNotified) return;
+        if (!everReady && state.error.isEmpty()) return;
+        changeNotified = true;
+        onChanged();
+    }
 
     static uint32_t integer(const spa_dict *props, const char *key) {
         const char *value = spa_dict_lookup(props, key);
@@ -73,6 +84,7 @@ struct CamillaPipeWireRoute::Impl {
         if (!props || !self->state.error.isEmpty()) return;
         if (self->nodes.size() + self->ports.size() + self->links.size() >= 8192) {
             self->state.error = QStringLiteral("PipeWire topology exceeds route budget");
+            self->notifyChanged();
             return;
         }
         if (strcmp(type, PW_TYPE_INTERFACE_Node) == 0) {
@@ -80,6 +92,7 @@ struct CamillaPipeWireRoute::Impl {
             self->nodes.emplace(id, Node{id, string(props, PW_KEY_NODE_NAME),
                                         string(props, PW_KEY_MEDIA_CLASS),
                                         priority == SPA_ID_INVALID ? 0 : static_cast<int>(priority)});
+            self->notifyChanged();
         } else if (strcmp(type, PW_TYPE_INTERFACE_Port) == 0) {
             self->ports.emplace(id, Port{id, integer(props, PW_KEY_NODE_ID), integer(props, PW_KEY_PORT_ID),
                                          string(props, PW_KEY_PORT_DIRECTION) == QStringLiteral("out")});
@@ -87,6 +100,7 @@ struct CamillaPipeWireRoute::Impl {
             auto link = std::make_unique<Link>();
             link->output = integer(props, PW_KEY_LINK_OUTPUT_PORT);
             link->input = integer(props, PW_KEY_LINK_INPUT_PORT);
+            link->owner = self;
             link->proxy = static_cast<pw_link *>(pw_registry_bind(self->registry, id, type,
                                                std::min(version, uint32_t(PW_VERSION_LINK)), 0));
             if (!link->proxy) return;
@@ -94,12 +108,17 @@ struct CamillaPipeWireRoute::Impl {
                 pw_link_events result{};
                 result.version = PW_VERSION_LINK_EVENTS;
                 result.info = [](void *opaque, const pw_link_info *info) {
-                    static_cast<Link *>(opaque)->state = info->state;
+                    auto *l = static_cast<Link *>(opaque);
+                    if (l->state != info->state) {
+                        l->state = info->state;
+                        if (l->owner) l->owner->notifyChanged();
+                    }
                 };
                 return result;
             }();
             pw_link_add_listener(link->proxy, &link->listener, &events, link.get());
             self->links.emplace(id, std::move(link));
+            self->notifyChanged();
         } else if (strcmp(type, PW_TYPE_INTERFACE_Metadata) == 0 && !self->metadata
                    && string(props, PW_KEY_METADATA_NAME) == QStringLiteral("default")) {
             self->metadata = static_cast<pw_metadata *>(pw_registry_bind(self->registry, id, type,
@@ -111,9 +130,14 @@ struct CamillaPipeWireRoute::Impl {
                 result.property = [](void *opaque, uint32_t subject, const char *key,
                                      const char *, const char *value) -> int {
                     if (subject == PW_ID_CORE && key && strcmp(key, "default.audio.sink") == 0) {
-                        static_cast<Impl *>(opaque)->defaultSink = value
+                        auto *impl = static_cast<Impl *>(opaque);
+                        const QString nextSink = value
                             ? QJsonDocument::fromJson(value).object().value(QStringLiteral("name")).toString()
                             : QString();
+                        if (impl->defaultSink != nextSink) {
+                            impl->defaultSink = nextSink;
+                            impl->notifyChanged();
+                        }
                     }
                     return 0;
                 };
@@ -124,13 +148,17 @@ struct CamillaPipeWireRoute::Impl {
     }
     static void removed(void *data, uint32_t id) {
         auto *self = static_cast<Impl *>(data);
-        self->nodes.erase(id);
-        self->ports.erase(id);
+        bool changed = self->nodes.erase(id) > 0;
+        changed = (self->ports.erase(id) > 0) || changed;
         auto link = self->links.find(id);
         if (link != self->links.end()) {
             spa_hook_remove(&link->second->listener);
             pw_proxy_destroy(reinterpret_cast<pw_proxy *>(link->second->proxy));
             self->links.erase(link);
+            changed = true;
+        }
+        if (changed) {
+            self->notifyChanged();
         }
     }
     const Node *findNode(const QString &name) const {
@@ -231,11 +259,21 @@ struct CamillaPipeWireRoute::Impl {
 CamillaPipeWireRoute::CamillaPipeWireRoute() = default;
 CamillaPipeWireRoute::~CamillaPipeWireRoute() { stop(); }
 
+void CamillaPipeWireRoute::setChangeCallback(std::function<void()> callback) {
+    m_changeCallback = std::move(callback);
+    if (m_impl && m_impl->loop) {
+        pw_thread_loop_lock(m_impl->loop);
+        m_impl->onChanged = m_changeCallback;
+        pw_thread_loop_unlock(m_impl->loop);
+    }
+}
+
 bool CamillaPipeWireRoute::start(uint32_t channels, uint32_t sampleRate, const QString &target,
                                 const QString &captureName, const QString &playbackName) {
     stop();
     m_impl = std::make_unique<Impl>();
     auto &self = *m_impl;
+    self.onChanged = m_changeCallback;
     self.channels = std::clamp(channels, 1u, 8u);
     self.captureName = captureName;
     self.playbackName = playbackName;
@@ -257,8 +295,11 @@ bool CamillaPipeWireRoute::start(uint32_t channels, uint32_t sampleRate, const Q
         pw_core_events events{};
         events.version = PW_VERSION_CORE_EVENTS;
         events.error = [](void *data, uint32_t id, int, int result, const char *) {
-            if (id == PW_ID_CORE && result < 0)
-                static_cast<Impl *>(data)->state.error = QStringLiteral("PipeWire DSP connection failed (%1)").arg(result);
+            if (id == PW_ID_CORE && result < 0) {
+                auto *impl = static_cast<Impl *>(data);
+                impl->state.error = QStringLiteral("PipeWire DSP connection failed (%1)").arg(result);
+                impl->notifyChanged();
+            }
         };
         return events;
     }();
@@ -294,6 +335,7 @@ bool CamillaPipeWireRoute::start(uint32_t channels, uint32_t sampleRate, const Q
             auto *self = static_cast<Impl *>(data);
             self->module = nullptr;
             self->state.error = QStringLiteral("PipeWire DSP virtual devices were removed");
+            self->notifyChanged();
         };
         return events;
     }();
@@ -304,6 +346,7 @@ bool CamillaPipeWireRoute::start(uint32_t channels, uint32_t sampleRate, const Q
 CamillaRouteState CamillaPipeWireRoute::poll() {
     if (!m_impl || !m_impl->loop) return {};
     pw_thread_loop_lock(m_impl->loop);
+    m_impl->changeNotified = false;
     m_impl->update();
     const auto result = m_impl->state;
     pw_thread_loop_unlock(m_impl->loop);
@@ -313,7 +356,12 @@ CamillaRouteState CamillaPipeWireRoute::poll() {
 void CamillaPipeWireRoute::stop() {
     if (!m_impl) return;
     auto &self = *m_impl;
-    if (self.loop) pw_thread_loop_stop(self.loop);
+    if (self.loop) {
+        pw_thread_loop_lock(self.loop);
+        self.stopping = true;
+        pw_thread_loop_unlock(self.loop);
+        pw_thread_loop_stop(self.loop);
+    }
     for (auto *proxy : self.ownedLinks) pw_proxy_destroy(proxy);
     for (const auto &[id, link] : self.links) {
         spa_hook_remove(&link->listener);

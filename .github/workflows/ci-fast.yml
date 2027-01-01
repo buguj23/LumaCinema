@@ -45,6 +45,8 @@ jobs:
         run: cargo test streaming_cache_reuses_payload_storage -- --nocapture
       - name: Verify portable bundled-sqlite feature compiles
         run: cargo check --features bundled-sqlite --bin luma-hub
+      - name: Verify Rust third-party license notices match hub/Cargo.lock
+        run: python3 ../packaging/ci/generate-rust-notices.py --check
       - name: Verify declared Rust MSRV (Cargo.lock metadata + cargo check --locked)
         run: |
           MSRV="$(python3 - <<'PY'
@@ -390,12 +392,20 @@ jobs:
         run: python3 tests/test_e2e_images.py
       - name: 2x upscale shader pixel-regression & compile-error gate unit tests
         run: python3 tests/test_upscale_shader_regression.py
+      - name: Native HDR HIL verification mode unit tests
+        run: python3 tests/test_hil_native_hdr_checks.py
       - name: Vector icon geometry compiler regression tests
         run: python3 tests/test_vector_icons.py
       - name: PipeWire snapshot and update decoder regression tests
         run: python3 tests/test_pipewire_snapshot.py
       - name: Package compliance verification script unit tests
         run: python3 tests/test_package_compliance.py
+      - name: Rust third-party notice generator & Cargo.lock freshness tests
+        run: |
+          python3 packaging/ci/generate-rust-notices.py --check-lockfile-only
+          python3 tests/test_rust_notices.py
+      - name: AppImage library provenance & source archive unit tests
+        run: python3 tests/test_appimage_provenance.py
       - name: Real mpv property observation, pause, seek and reconnect
         run: python3 tests/test_mpv_observation.py
       - name: Qt SDK source record & LD_LIBRARY_PATH override tests
@@ -403,7 +413,7 @@ jobs:
       - name: Site, docs & packaging parity verification
         run: python3 tests/test_site_docs_parity.py
       - name: Python & VapourSynth syntax check
-        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
+        run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py packaging/appimage/*.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \

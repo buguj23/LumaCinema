@@ -4,6 +4,7 @@
 #include <QSize>
 #include <QString>
 #include <QVariantMap>
+#include <algorithm>
 #include <cstdint>
 
 namespace luma {
@@ -46,6 +47,30 @@ inline QString interopSyncModeToString(InteropSyncMode mode) {
     return QStringLiteral("none");
 }
 
+inline int computeSurfaceFboCopiesPerFrame(bool useSwFallback,
+                                           bool directSceneGraphNode,
+                                           int activeOffscreenOverlayPasses = 0) {
+    const int baseCopies = (useSwFallback || !directSceneGraphNode) ? 1 : 0;
+    return baseCopies + std::max(0, activeOffscreenOverlayPasses);
+}
+
+inline bool computeSurfaceZeroGlFinishStall(InteropSyncMode syncMode,
+                                            bool useSwFallback,
+                                            bool usedGlFinishFallback = false) {
+    if (usedGlFinishFallback) return false;
+    switch (syncMode) {
+    case InteropSyncMode::ExternalSemaphoreFd:
+    case InteropSyncMode::DmabufSyncFile:
+    case InteropSyncMode::GlFenceRing:
+    case InteropSyncMode::SharedVulkanQueue:
+    case InteropSyncMode::SharedOpenGlContext:
+        return true;
+    case InteropSyncMode::None:
+        return useSwFallback;
+    }
+    return false;
+}
+
 // Post-processing parameters fused directly into VideoViewportItem's QSGMaterialShader
 // (eliminates QML ShaderEffectSource + ShaderEffect offscreen FBO copy!).
 struct VideoPostParams {
@@ -83,6 +108,7 @@ struct SurfaceHostStats {
     uint64_t deviceLostCount = 0;
     uint64_t retiredFrameSeq = 0;
     QString fallbackReason;
+    QString lowVramWarning;
 };
 
 // Abstract presentation host decoupling video decoding/rendering from Qt QML & windowing.

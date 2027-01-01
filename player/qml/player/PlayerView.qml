@@ -13,7 +13,9 @@ Item {
     // Unified drawer state: "" | "hdr" | "subtitle" | "audio" | "info" | "channels" | "queue"
     property string activeDrawer: ""
     property bool showStatsOverlay: false
-    onShowStatsOverlayChanged: Player.setStatsOverlayActive(showStatsOverlay)
+    readonly property bool statsOverlayActive: showStatsOverlay && foreground && windowActive
+    onStatsOverlayActiveChanged: Player.setStatsOverlayActive(statsOverlayActive)
+    Component.onDestruction: Player.setStatsOverlayActive(false)
     property bool chromeVisible: true
     property bool topBarHovered: false
     readonly property bool moreMenuOpen: controlBar.moreMenuOpen
@@ -51,8 +53,11 @@ Item {
         }
     }
 
-    readonly property bool windowActive: Window.active
+    readonly property bool windowActive: playerRoot.Window.active
     onWindowActiveChanged: {
+        if (windowActive && playerRoot.foreground && Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly) {
+            playerRoot.pausedClockTick += 1
+        }
         if (!windowActive && !windowHover.hovered && !playerRoot.chromePinned) {
             playerRoot.chromeVisible = false
         }
@@ -100,7 +105,7 @@ Item {
         id: pausedClockTimer
         interval: 15000
         repeat: true
-        running: playerRoot.foreground && Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly
+        running: playerRoot.foreground && playerRoot.windowActive && Player.hasMedia && Player.paused && !Player.isLiveStream && !Player.isAudioOnly
         onTriggered: playerRoot.pausedClockTick += 1
     }
 
@@ -555,7 +560,7 @@ Item {
         clip: true
 
         // LAZY Route B VideoViewportItem Loader: direct QSGImageNode / fused QSGMaterialShader
-        // over 2-slot VulkanRingInterop (0 glFinish stalls, 0 intermediate QQuickRhiItem/ShaderEffectSource FBOs!)
+        // over 3-slot VulkanRingInterop (0 glFinish stalls, 0 intermediate QQuickRhiItem/ShaderEffectSource FBOs!)
         Loader {
             id: videoLoader
             anchors.fill: parent
