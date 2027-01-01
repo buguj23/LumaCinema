@@ -16,6 +16,7 @@
 #include <QVariantMap>
 #include <algorithm>
 #include <cmath>
+#include <functional>
 #include <memory>
 
 class QLocalSocket;
@@ -519,6 +520,7 @@ public:
 
     bool launch(const DirectHdrLaunchParams &params, QString *errorOut = nullptr);
     void stop(bool waitSynchronously = false);
+    static void clearMpvProbeCache();
     void pushShaderOptsAsync(const QString &shaderOpts);
     void sendCommandAsync(const QJsonArray &command);
     void setPausedAsync(bool pause);
@@ -527,6 +529,13 @@ public:
     void setVolumeAsync(double vol);
     void setMutedAsync(bool mute);
     void setSpeedAsync(double spd);
+
+    // Lightweight deterministic test hooks for unit tests
+    using MpvProbeFn = std::function<QString(QString *diagOut, MpvVersion *verOut)>;
+    static void setMpvProbeFnForTest(MpvProbeFn fn);
+    static void setNegativeMpvProbeTtlMsForTest(qint64 ttlMs);
+    static QString findWorkingMpvBinaryForTest(QString *diagOut = nullptr, MpvVersion *versionOut = nullptr);
+    void attachProcessForTest(QProcess *proc);
 
 signals:
     void activeChanged(bool active);
@@ -538,8 +547,12 @@ signals:
     void fallbackToEmbeddedRequested(const QString &reason);
 
 private:
-    static void prewarmMpvBinaryAsync();
     static QString findWorkingMpvBinary(QString *diagOut = nullptr, MpvVersion *versionOut = nullptr);
+    bool finishLaunchWithMpv(uint64_t gen,
+                             const DirectHdrLaunchParams &p,
+                             const QString &mpvBin,
+                             MpvVersion mpvVer,
+                             QString *errorOut = nullptr);
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void ensureIpcConnected();

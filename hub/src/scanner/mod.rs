@@ -456,6 +456,13 @@ fn scan_directory_with_limits_and_subtitle_stats(
     let mut pending_jobs_deferred = 0usize;
     let mut indexed = 0usize;
     let mut sync_batches = 0usize;
+    let mut flushed_audio_hashes: HashSet<u64> = HashSet::new();
+    let hash_path_str = |s: &str| -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish()
+    };
     #[cfg(unix)]
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
     #[cfg(not(unix))]
@@ -466,6 +473,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                        needs_thumb_set: &mut HashSet<String>,
                        claimed_backing_paths: &HashSet<PathBuf>,
                        seen_virtual_paths: &mut HashSet<String>,
+                       flushed_audio_hashes: Option<&mut HashSet<u64>>,
                        dir_cache: &mut HashMap<PathBuf, HashSet<String>>,
                        pending_subtitle_updates: &mut Vec<SubtitleBatchUpdate>,
                        subtitle_stats: &mut SubtitleIndexStats,
@@ -502,6 +510,14 @@ fn scan_directory_with_limits_and_subtitle_stats(
         for item in chunk.iter() {
             if !item.backing_path.is_empty() {
                 seen_virtual_paths.insert(item.path.clone());
+            }
+        }
+        if let Some(audio_hashes) = flushed_audio_hashes {
+            for item in chunk.iter() {
+                if item.backing_path.is_empty() && NON_THUMB_EXTS.contains(&item.container.as_str())
+                {
+                    audio_hashes.insert(hash_path_str(&item.path));
+                }
             }
         }
         let upserted = db
@@ -755,6 +771,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                     &mut needs_thumb_set,
                     &claimed_backing_paths,
                     &mut seen_virtual_paths,
+                    Some(&mut flushed_audio_hashes),
                     &mut dir_cache,
                     &mut pending_subtitle_updates,
                     &mut subtitle_stats,
@@ -874,6 +891,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                 &mut needs_thumb_set,
                 &claimed_backing_paths,
                 &mut seen_virtual_paths,
+                Some(&mut flushed_audio_hashes),
                 &mut dir_cache,
                 &mut pending_subtitle_updates,
                 &mut subtitle_stats,
@@ -890,6 +908,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
         &mut needs_thumb_set,
         &claimed_backing_paths,
         &mut seen_virtual_paths,
+        None,
         &mut dir_cache,
         &mut pending_subtitle_updates,
         &mut subtitle_stats,
@@ -905,16 +924,26 @@ fn scan_directory_with_limits_and_subtitle_stats(
     }
 
     // Deduplicate backing audio images claimed by valid CUE sheets even if the backing file was
-    // flushed in an earlier chunk before its CUE sheet was walked.
+    // flushed in an earlier chunk or indexed in a prior scan before its CUE sheet was added.
+    let mut pruned_claimed = 0usize;
     if !claimed_backing_paths.is_empty() {
-        let claimed_strs: Vec<String> = claimed_backing_paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
-        let removed_claimed = db
-            .delete_claimed_backing_media(&claimed_strs)
+        let mut flushed_this_scan: Vec<String> = Vec::new();
+        let mut pre_existing_only: Vec<String> = Vec::new();
+        for p in &claimed_backing_paths {
+            let s = p.to_string_lossy().to_string();
+            if flushed_audio_hashes.contains(&hash_path_str(&s)) {
+                flushed_this_scan.push(s);
+            } else {
+                pre_existing_only.push(s);
+            }
+        }
+        let removed_from_this_scan = db
+            .delete_claimed_backing_media(&flushed_this_scan)
             .map_err(ScanError::Db)?;
-        indexed = indexed.saturating_sub(removed_claimed);
+        indexed = indexed.saturating_sub(removed_from_this_scan);
+        pruned_claimed = db
+            .delete_claimed_backing_media(&pre_existing_only)
+            .map_err(ScanError::Db)?;
         pending_jobs.retain(|job| {
             if claimed_backing_paths.contains(&job.path) {
                 return false;
@@ -939,12 +968,13 @@ fn scan_directory_with_limits_and_subtitle_stats(
     // Only prune ghost records when the whole subtree walk was complete; permission/IO errors
     // or depth-limit truncation must never be interpreted as deletion of existing media.
     let mut traversal_complete = traversal_errors.is_empty() && !depth_limited;
-    let pruned = if traversal_complete {
+    let pruned_ghosts = if traversal_complete {
         db.prune_ghost_media_under_folder(&root_str, &seen_virtual_paths, indexed)
             .map_err(ScanError::Db)?
     } else {
         0
     };
+    let pruned = pruned_claimed + pruned_ghosts;
     if traversal_complete && indexed == 0 && pruned == 0 {
         let existing_count = db
             .count_media_under_folder(&root_str)
@@ -4513,6 +4543,71 @@ FILE "Album.flac" WAVE
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].path, standalone.to_string_lossy());
         assert!(items[0].backing_path.is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scan_directory_cue_rescan_prunes_claimed_backing_and_delete_cleans_linked_tracks() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "luma_cue_rescan_delete_{}_{nanos}",
+            std::process::id()
+        ));
+        let album_dir = base.join("Album");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&album_dir).unwrap();
+
+        let flac_path = album_dir.join("Album.flac");
+        std::fs::write(&flac_path, b"fLaC00000000").unwrap();
+
+        let db_path = base.join("library.db");
+        let db = LibraryDb::open(&db_path).unwrap();
+
+        // 1. Initial scan without .cue indexes standalone Album.flac
+        let r1 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r1.indexed, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Adding Album.cue and rescanning prunes stale standalone Album.flac and indexes tracks
+        let cue_path = album_dir.join("Album.cue");
+        std::fs::write(
+            &cue_path,
+            "TITLE \"Rescan Test\"\nFILE \"Album.flac\" WAVE\n  TRACK 01 AUDIO\n    TITLE \"One\"\n    INDEX 01 00:00:00\n  TRACK 02 AUDIO\n    TITLE \"Two\"\n    INDEX 01 02:00:00\n",
+        )
+        .unwrap();
+        let r2 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r2.indexed, 2);
+        assert_eq!(r2.pruned, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 2);
+
+        // 3. delete_media on the backing FLAC path removes all linked virtual CUE tracks
+        db.delete_media("").unwrap();
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 2);
+        db.delete_media(&flac_path.to_string_lossy()).unwrap();
+        assert_eq!(db.list_media(None, None, None, 50, 0).unwrap().len(), 0);
+
+        // 4. Removing Album.cue and rescanning restores standalone Album.flac
+        std::fs::remove_file(&cue_path).unwrap();
+        let r3 = scan_directory(&db, &album_dir, &thumb_dir).unwrap();
+        assert_eq!(r3.indexed, 1);
+        assert!(
+            db.get_media_by_path(&flac_path.to_string_lossy())
+                .unwrap()
+                .is_some()
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -706,6 +706,42 @@ void testMidQueueShuffleEofTraversal() {
     ctrl.stop();
 }
 
+void testDeferredVapourSynthProbeAndNvofCache() {
+    MpvPlayerController::clearNvofPluginPathCacheForTest();
+    PipeWireController pw(nullptr);
+    VulkanTelemetry vk(nullptr);
+    MpvPlayerController ctrl(&vk, &pw, nullptr, nullptr);
+
+    expect(ctrl.vapourSynthProbeStateForTest() == 0,
+           "MpvPlayerController construction does not eagerly trigger VapourSynth mpv/python3 probes");
+
+    // Calling resolveNvofPluginPath repeatedly only performs one filesystem scan
+    const QString firstPath = MpvPlayerController::resolveNvofPluginPathForTest();
+    const int scansAfterFirst = MpvPlayerController::nvofResolveScanCountForTest();
+    const QString secondPath = MpvPlayerController::resolveNvofPluginPathForTest();
+    const QString thirdPath = MpvPlayerController::resolveNvofPluginPathForTest();
+    expect(firstPath == secondPath && secondPath == thirdPath
+               && scansAfterFirst == 1
+               && MpvPlayerController::nvofResolveScanCountForTest() == 1,
+           "MpvPlayerController::resolveNvofPluginPath() caches result and scans filesystem once");
+
+    // Non-VapourSynth interpolation modes must NOT trigger probing
+    ctrl.setInterpolationMode(QStringLiteral("off"));
+    ctrl.setInterpolationMode(QStringLiteral("oversample"));
+    expect(ctrl.vapourSynthProbeStateForTest() == 0,
+           "Setting interpolation mode to 'off' or 'oversample' keeps VapourSynth probe deferred");
+
+    // Requesting a VapourSynth interpolation mode triggers the lazy probe and transitions state out of Idle
+    ctrl.setInterpolationMode(QStringLiteral("mvtools"));
+    expect(waitForCondition([&]() { return ctrl.vapourSynthProbeStateForTest() == 2; }, 5000),
+           "Requesting VapourSynth interpolation lazily runs probe once and reaches Done state");
+
+    // Repeated ensureVapourSynthProbed() calls remain idempotent (Done)
+    ctrl.ensureVapourSynthProbed();
+    expect(ctrl.vapourSynthProbeStateForTest() == 2,
+           "Repeated ensureVapourSynthProbed() calls do not re-trigger completed probe");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -718,6 +754,7 @@ int main(int argc, char **argv) {
     testSingleFileLoadClearsOldQueue();
     testNativeSdrIccAndDebandContract();
     testMidQueueShuffleEofTraversal();
+    testDeferredVapourSynthProbeAndNvofCache();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

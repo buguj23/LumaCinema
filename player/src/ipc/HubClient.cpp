@@ -1226,6 +1226,84 @@ void HubClient::patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool fa
     }
 }
 
+void HubClient::patchFavoritesInPlace(const QStringList &paths, bool favorite) {
+    if (paths.isEmpty()) return;
+
+    if (!favorite) {
+        const QSet<QString> pathSet(paths.begin(), paths.end());
+        bool mutated = false;
+        for (int i = m_favoriteItems.size() - 1; i >= 0; --i) {
+            const QString itemPath = m_favoriteItems[i].toMap().value(QStringLiteral("path")).toString();
+            if (pathSet.contains(itemPath)) {
+                m_favoriteItems.removeAt(i);
+                mutated = true;
+            }
+        }
+        if (mutated) {
+            m_favoritesRequest.invalidate();
+            emit favoritesChanged();
+        }
+        return;
+    }
+
+    QSet<QString> existingPaths;
+    existingPaths.reserve(m_favoriteItems.size());
+    for (const QVariant &v : m_favoriteItems) {
+        const QString p = v.toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty()) existingPaths.insert(p);
+    }
+
+    auto findCachedItem = [this](const QString &path, QVariantMap &out) -> bool {
+        const auto libIt = m_libraryPathIndex.constFind(path);
+        if (libIt != m_libraryPathIndex.constEnd()) {
+            const int idx = libIt.value();
+            if (idx >= 0 && idx < m_libraryItems.size()) {
+                out = m_libraryItems[idx].toMap();
+                return true;
+            }
+        }
+        for (const QVariant &v : m_allLibraryItems) {
+            const QVariantMap item = v.toMap();
+            if (item.value(QStringLiteral("path")).toString() == path) {
+                out = item;
+                return true;
+            }
+        }
+        for (const QVariant &v : m_historyItems) {
+            const QVariantMap item = v.toMap();
+            if (item.value(QStringLiteral("path")).toString() == path) {
+                out = item;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    bool mutated = false;
+    bool cacheMiss = false;
+    for (int i = static_cast<int>(paths.size()) - 1; i >= 0; --i) {
+        const QString &p = paths[i];
+        if (p.isEmpty() || existingPaths.contains(p)) continue;
+        QVariantMap cached;
+        if (findCachedItem(p, cached)) {
+            cached[QStringLiteral("isFavorite")] = true;
+            m_favoriteItems.prepend(cached);
+            existingPaths.insert(p);
+            mutated = true;
+        } else {
+            cacheMiss = true;
+        }
+    }
+
+    if (mutated) {
+        m_favoritesRequest.invalidate();
+        emit favoritesChanged();
+    }
+    if (cacheMiss) {
+        refreshFavorites();
+    }
+}
+
 void HubClient::toggleFavorite(const QString &path, int sourceId) {
     if (path.isEmpty()) return;
     callRpcAsync(QStringLiteral("favorites.toggle"),
@@ -1255,7 +1333,7 @@ void HubClient::toggleFavorite(const QString &path, int sourceId) {
                              emit libraryChanged();
                          }
                          patchHistoryFavoritesInPlace({path}, fav);
-                         refreshFavorites();
+                         patchFavoritesInPlace({path}, fav);
                      } else {
                          emit toastMessage(QStringLiteral("收藏操作失败：luma-hub 未连接"), true);
                      }
@@ -1319,7 +1397,7 @@ void HubClient::setFavoriteBatch(const QStringList &paths, bool favorite, int so
                              emit libraryChanged();
                          }
                          patchHistoryFavoritesInPlace(pathSet, favorite);
-                         refreshFavorites();
+                         patchFavoritesInPlace(paths, favorite);
                      } else {
                          emit toastMessage(QStringLiteral("批量收藏操作失败：luma-hub 未连接"), true);
                      }
@@ -1537,10 +1615,66 @@ void HubClient::updateTicket(int id, const QVariantMap &patch) {
         }
     }
     params[QStringLiteral("id")] = id;
-    callRpcAsync(QStringLiteral("tickets.update"), params, 8000, [this, id](bool ok, const QVariantMap &res) {
+    callRpcAsync(QStringLiteral("tickets.update"), params, 8000, [this, id, patch](bool ok, const QVariantMap &res) {
         const bool updated = ok && res.value(QStringLiteral("ok")).toBool();
         if (updated) {
-            refreshTickets();
+            bool mutated = false;
+            for (int i = 0; i < m_tickets.size(); ++i) {
+                QVariantMap ticket = m_tickets[i].toMap();
+                if (ticket.value(QStringLiteral("id")).toInt() != id) continue;
+
+                if (patch.contains(QStringLiteral("title"))) {
+                    const QString t = patch.value(QStringLiteral("title")).toString().trimmed();
+                    if (!t.isEmpty()) {
+                        ticket[QStringLiteral("title")] = t;
+                    }
+                }
+                if (patch.contains(QStringLiteral("note"))) {
+                    ticket[QStringLiteral("note")] = patch.value(QStringLiteral("note")).toString();
+                }
+                if (patch.contains(QStringLiteral("rating"))) {
+                    ticket[QStringLiteral("rating")] = std::clamp(patch.value(QStringLiteral("rating")).toInt(), 1, 5);
+                }
+                if (patch.contains(QStringLiteral("materialTheme"))) {
+                    const QString m = patch.value(QStringLiteral("materialTheme")).toString().trimmed();
+                    QString normalized = QStringLiteral("classic");
+                    if (m == QStringLiteral("classic") || m == QStringLiteral("swiss")
+                        || m == QStringLiteral("film") || m == QStringLiteral("hanken")
+                        || m == QStringLiteral("holo") || m == QStringLiteral("velvet")) {
+                        normalized = m;
+                    } else if (m == QStringLiteral("obsidian")) {
+                        normalized = QStringLiteral("velvet");
+                    }
+                    ticket[QStringLiteral("materialTheme")] = normalized;
+                }
+                if (patch.contains(QStringLiteral("stillPath"))) {
+                    const QString sp = patch.value(QStringLiteral("stillPath")).toString().trimmed();
+                    if (!sp.isEmpty()) {
+                        ticket[QStringLiteral("stillPath")] = sp;
+                    }
+                }
+                if (patch.contains(QStringLiteral("stillTimestampSec"))) {
+                    const double ts = patch.value(QStringLiteral("stillTimestampSec")).toDouble();
+                    if (std::isfinite(ts) && ts >= 0.0) {
+                        ticket[QStringLiteral("stillTimestampSec")] = ts;
+                    }
+                }
+                QString accent = res.value(QStringLiteral("accentColor")).toString().trimmed();
+                if (accent.isEmpty() && patch.contains(QStringLiteral("accentColor"))) {
+                    accent = patch.value(QStringLiteral("accentColor")).toString().trimmed();
+                }
+                if (!accent.isEmpty()) {
+                    ticket[QStringLiteral("accentColor")] = accent;
+                }
+
+                m_tickets[i] = ticket;
+                mutated = true;
+                break;
+            }
+            if (mutated) {
+                m_ticketsRequest.invalidate();
+                emit ticketsChanged();
+            }
             emit toastMessage(QStringLiteral("票根信息已更新"), false);
         } else {
             emit toastMessage(QStringLiteral("更新票根失败：luma-hub 未连接"), true);
@@ -1721,12 +1855,117 @@ void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
     QVariantMap params;
     params[QStringLiteral("path")] = cleanPath;
     params[QStringLiteral("timestamp")] = timestampSec;
-    callRpcAsync(QStringLiteral("media.capture_still"), params, 15000, [this](bool ok, const QVariantMap &res) {
+    callRpcAsync(QStringLiteral("media.capture_still"), params, 15000, [this, cleanPath](bool ok, const QVariantMap &res) {
         if (ok && res.value(QStringLiteral("ok")).toBool()) {
-            refreshCurrentLibrary();
-            refreshHistory();
-            refreshFavorites();
-            refreshTickets();
+            const QString stillPath = res.value(QStringLiteral("stillPath")).toString().trimmed();
+            const QString accentColor = res.value(QStringLiteral("accentColor")).toString().trimmed();
+
+            auto applyMediaArtwork = [&](QVariantMap &item) -> bool {
+                bool changed = false;
+                if (!stillPath.isEmpty()) {
+                    if (item.value(QStringLiteral("posterPath")).toString() != stillPath) {
+                        item[QStringLiteral("posterPath")] = stillPath;
+                        changed = true;
+                    }
+                    if (item.value(QStringLiteral("backdropPath")).toString() != stillPath) {
+                        item[QStringLiteral("backdropPath")] = stillPath;
+                        changed = true;
+                    }
+                }
+                if (!accentColor.isEmpty() && item.value(QStringLiteral("accentColor")).toString() != accentColor) {
+                    item[QStringLiteral("accentColor")] = accentColor;
+                    changed = true;
+                }
+                return changed;
+            };
+
+            bool libMutated = false;
+            const auto libIt = m_libraryPathIndex.constFind(cleanPath);
+            if (libIt != m_libraryPathIndex.constEnd()) {
+                const int idx = libIt.value();
+                if (idx >= 0 && idx < m_libraryItems.size()) {
+                    QVariantMap item = m_libraryItems[idx].toMap();
+                    if (applyMediaArtwork(item)) {
+                        m_libraryItems[idx] = item;
+                        libMutated = true;
+                    }
+                }
+            }
+            int modelUpdated = 0;
+            if (m_libraryModel && (!stillPath.isEmpty() || !accentColor.isEmpty())) {
+                QVariantMap patch;
+                patch[QStringLiteral("path")] = cleanPath;
+                if (!stillPath.isEmpty()) {
+                    patch[QStringLiteral("posterPath")] = stillPath;
+                    patch[QStringLiteral("backdropPath")] = stillPath;
+                }
+                if (!accentColor.isEmpty()) {
+                    patch[QStringLiteral("accentColor")] = accentColor;
+                }
+                modelUpdated = m_libraryModel->patchArtworkBatch(QVariantList{patch});
+            }
+            if (libMutated || modelUpdated > 0) {
+                emit libraryChanged();
+            }
+
+            bool allMutated = false;
+            for (int i = 0; i < m_allLibraryItems.size(); ++i) {
+                QVariantMap item = m_allLibraryItems[i].toMap();
+                if (item.value(QStringLiteral("path")).toString() == cleanPath && applyMediaArtwork(item)) {
+                    m_allLibraryItems[i] = item;
+                    allMutated = true;
+                }
+            }
+            if (allMutated) {
+                emit allLibraryChanged();
+            }
+
+            bool histMutated = false;
+            for (int i = 0; i < m_historyItems.size(); ++i) {
+                QVariantMap item = m_historyItems[i].toMap();
+                if (item.value(QStringLiteral("path")).toString() == cleanPath && applyMediaArtwork(item)) {
+                    m_historyItems[i] = item;
+                    histMutated = true;
+                }
+            }
+            if (histMutated) {
+                emit historyChanged();
+            }
+
+            bool favMutated = false;
+            for (int i = 0; i < m_favoriteItems.size(); ++i) {
+                QVariantMap item = m_favoriteItems[i].toMap();
+                if (item.value(QStringLiteral("path")).toString() == cleanPath && applyMediaArtwork(item)) {
+                    m_favoriteItems[i] = item;
+                    favMutated = true;
+                }
+            }
+            if (favMutated) {
+                emit favoritesChanged();
+            }
+
+            bool ticketsMutated = false;
+            for (int i = 0; i < m_tickets.size(); ++i) {
+                QVariantMap ticket = m_tickets[i].toMap();
+                if (ticket.value(QStringLiteral("path")).toString() != cleanPath) continue;
+                bool touched = false;
+                if (!stillPath.isEmpty() && ticket.value(QStringLiteral("stillPath")).toString().trimmed().isEmpty()) {
+                    ticket[QStringLiteral("stillPath")] = stillPath;
+                    touched = true;
+                }
+                if (!accentColor.isEmpty() && ticket.value(QStringLiteral("accentColor")).toString().trimmed().isEmpty()) {
+                    ticket[QStringLiteral("accentColor")] = accentColor;
+                    touched = true;
+                }
+                if (touched) {
+                    m_tickets[i] = ticket;
+                    ticketsMutated = true;
+                }
+            }
+            if (ticketsMutated) {
+                emit ticketsChanged();
+            }
+
             emit toastMessage(QStringLiteral("已截取当前高清静帧设为影片展示封面"), false);
         } else {
             emit toastMessage(QStringLiteral("截取封面静帧失败：仅支持本地视频文件"), true);
@@ -1735,9 +1974,19 @@ void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
 }
 
 void HubClient::deleteTicket(int id) {
-    callRpcAsync(QStringLiteral("tickets.delete"), {{QStringLiteral("id"), id}}, 5000, [this](bool ok, const QVariantMap &) {
+    callRpcAsync(QStringLiteral("tickets.delete"), {{QStringLiteral("id"), id}}, 5000, [this, id](bool ok, const QVariantMap &) {
         if (ok) {
-            refreshTickets();
+            bool mutated = false;
+            for (int i = m_tickets.size() - 1; i >= 0; --i) {
+                if (m_tickets[i].toMap().value(QStringLiteral("id")).toInt() == id) {
+                    m_tickets.removeAt(i);
+                    mutated = true;
+                }
+            }
+            if (mutated) {
+                m_ticketsRequest.invalidate();
+                emit ticketsChanged();
+            }
         }
     });
 }
@@ -2393,9 +2642,19 @@ void HubClient::refreshScrapbook(const QString &mediaPathFilter) {
 
 void HubClient::deleteScrapbookFrame(int id) {
     if (id <= 0) return;
-    callRpcAsync(QStringLiteral("scrapbook.delete"), {{QStringLiteral("id"), id}}, 5000, [this](bool ok, const QVariantMap &) {
+    callRpcAsync(QStringLiteral("scrapbook.delete"), {{QStringLiteral("id"), id}}, 5000, [this, id](bool ok, const QVariantMap &) {
         if (ok) {
-            refreshScrapbook();
+            bool mutated = false;
+            for (int i = m_scrapbookFrames.size() - 1; i >= 0; --i) {
+                if (m_scrapbookFrames[i].toMap().value(QStringLiteral("id")).toInt() == id) {
+                    m_scrapbookFrames.removeAt(i);
+                    mutated = true;
+                }
+            }
+            if (mutated) {
+                m_scrapbookRequest.invalidate();
+                emit scrapbookChanged();
+            }
             emit toastMessage(QStringLiteral("已从分镜本移除该静帧"), false);
         }
     });

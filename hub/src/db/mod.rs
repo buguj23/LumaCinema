@@ -70,6 +70,29 @@ pub struct MediaItem {
     pub mtime_sec: i64,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AccentCandidate {
+    pub id: i64,
+    pub path: String,
+    pub accent_color: String,
+}
+
+#[cfg(test)]
+thread_local! {
+    static MAP_MEDIA_ROW_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_map_media_row_calls() {
+    MAP_MEDIA_ROW_CALLS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+pub(crate) fn map_media_row_calls() -> usize {
+    MAP_MEDIA_ROW_CALLS.with(std::cell::Cell::get)
+}
+
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaSummary {
@@ -1059,6 +1082,9 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_media_rating_order ON media_items(is_extra ASC, rating DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_media_size_order ON media_items(is_extra ASC, size_bytes DESC, id DESC);
             CREATE INDEX IF NOT EXISTS idx_media_duration_order ON media_items(is_extra ASC, duration_sec DESC, id DESC);
+            CREATE INDEX IF NOT EXISTS idx_media_accent_candidates
+                ON media_items(is_extra ASC, id DESC, accent_color, path, folder_root)
+                WHERE folder_root != '__remote__' AND accent_color != '';
             "#,
         )?;
 
@@ -1302,6 +1328,8 @@ impl LibraryDb {
     }
 
     fn map_media_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<MediaItem> {
+        #[cfg(test)]
+        MAP_MEDIA_ROW_CALLS.with(|c| c.set(c.get() + 1));
         let badges_str: String = row.get(6)?;
         let badges: Vec<String> = serde_json::from_str(&badges_str).unwrap_or_default();
         let resume_sec: f64 = row.get(8)?;
@@ -1802,9 +1830,14 @@ impl LibraryDb {
             return Ok((0, 0));
         }
 
+        let claimed_backing: HashSet<&str> = items
+            .iter()
+            .filter(|i| !i.backing_path.is_empty())
+            .map(|i| i.backing_path.as_str())
+            .collect();
         let mut stale_items: Vec<(i64, String, String)> = Vec::new();
         for (id, path, updated_at) in unseen_candidates {
-            if !path_exists(Path::new(&path)) {
+            if claimed_backing.contains(path.as_str()) || !path_exists(Path::new(&path)) {
                 stale_items.push((id, path, updated_at));
             }
         }
@@ -2486,6 +2519,7 @@ impl LibraryDb {
 
     /// Scans ALL local media items with a valid `accent_color` (no 1000-row cap!)
     /// so perceptual Oklab color similarity NEVER misses exact matches in large libraries.
+    #[allow(dead_code)]
     pub fn list_media_with_accent(&self) -> rusqlite::Result<Vec<MediaItem>> {
         let conn = self.lock_reader();
         let sql = format!(
@@ -2497,6 +2531,91 @@ impl LibraryDb {
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map([], Self::map_media_row)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
+    }
+
+    /// Streams narrow `(id, path, accent_color)` tuples for local accented items
+    /// directly from `idx_media_accent_candidates` in `is_extra ASC, id DESC` order
+    /// without hydrating wide rows or parsing JSON columns.
+    pub fn for_each_accent_candidate<F>(&self, mut visit: F) -> rusqlite::Result<()>
+    where
+        F: FnMut(i64, &str, &str),
+    {
+        let conn = self.lock_reader();
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, path, accent_color \
+             FROM media_items \
+             WHERE folder_root != '__remote__' AND accent_color != '' AND accent_color LIKE '#______%' \
+             ORDER BY is_extra ASC, id DESC",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let path = row.get_ref(1)?.as_str().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let accent = row.get_ref(2)?.as_str().map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            visit(id, path, accent);
+        }
+        Ok(())
+    }
+
+    /// Narrow projection of local accented items (`id`, `path`, `accent_color`)
+    /// avoiding `map_media_row` and its JSON parses on discarded rows.
+    #[allow(dead_code)]
+    pub fn list_accent_candidates(&self) -> rusqlite::Result<Vec<AccentCandidate>> {
+        let mut out = Vec::new();
+        self.for_each_accent_candidate(|id, path, accent_color| {
+            out.push(AccentCandidate {
+                id,
+                path: path.to_string(),
+                accent_color: accent_color.to_string(),
+            });
+        })?;
+        Ok(out)
+    }
+
+    /// Hydrates full `MediaItem` records for the given primary-key `ids` via `map_media_row`
+    /// and restores the exact order of `ids`.
+    pub fn hydrate_media_by_ids(&self, ids: &[i64]) -> rusqlite::Result<Vec<MediaItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock_reader();
+        let mut by_id: HashMap<i64, MediaItem> = HashMap::with_capacity(ids.len());
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {MEDIA_SELECT_COLUMNS} \
+                 FROM media_items m \
+                 WHERE m.id IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter()),
+                Self::map_media_row,
+            )?;
+            for item in rows {
+                let item = item?;
+                by_id.insert(item.id, item);
+            }
+        }
+        let mut ordered = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(item) = by_id.remove(id) {
+                ordered.push(item);
+            }
+        }
+        Ok(ordered)
     }
 
     pub fn get_media_accent_by_path(&self, path: &str) -> Option<String> {
@@ -2565,8 +2684,14 @@ impl LibraryDb {
 
     pub fn delete_media(&self, path: &str) -> rusqlite::Result<()> {
         let clean = redact_url_credentials(path);
+        if clean.is_empty() {
+            return Ok(());
+        }
         let conn = self.lock_conn();
-        conn.execute("DELETE FROM media_items WHERE path = ?1", params![&clean])?;
+        conn.execute(
+            "DELETE FROM media_items WHERE path = ?1 OR backing_path = ?1",
+            params![&clean],
+        )?;
         self.refresh_cached_item_count_with(&conn);
         Ok(())
     }
@@ -7113,6 +7238,120 @@ mod tests {
         assert_eq!(item.clip_start_sec, 0.0);
         assert_eq!(item.clip_end_sec, 0.0);
         assert!(item.backing_path.is_empty());
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn accent_candidates_uses_covering_index_without_hydrating_rows() {
+        let nanos = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "luma_accent_covering_idx_{}_{nanos}.db",
+            std::process::id()
+        ));
+        let db = LibraryDb::open(&path).unwrap();
+
+        let mut items = Vec::new();
+        for i in 0..20 {
+            items.push(MediaItem {
+                path: format!("/films/movie_{i:02}.mkv"),
+                title: format!("Movie {i:02}"),
+                container: "mkv".into(),
+                badges: vec!["4K".into(), "HDR".into()],
+                genres: vec!["Drama".into(), "Sci-Fi".into()],
+                actors: vec!["Actor A".into(), "Actor B".into()],
+                folder_root: "/films".into(),
+                is_extra: i % 5 == 0,
+                accent_color: if i == 19 {
+                    "".into()
+                } else {
+                    format!("#{:02x}{:02x}{:02x}", (i * 11) % 255, (i * 23) % 255, 0x80)
+                },
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder("/films", &items).unwrap();
+        // Remote accented row should be excluded from local accent candidates
+        db.batch_sync_folder(
+            "__remote__",
+            &[MediaItem {
+                path: "http://remote.local/film.mkv".into(),
+                title: "Remote Film".into(),
+                container: "mkv".into(),
+                folder_root: "__remote__".into(),
+                accent_color: "#d4a853".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+        // Confirm SQLite uses the covering partial index with no temp B-tree sort.
+        {
+            let conn = db.lock_reader();
+            let mut stmt = conn
+                .prepare(
+                    "EXPLAIN QUERY PLAN \
+                     SELECT id, path, accent_color \
+                     FROM media_items \
+                     WHERE folder_root != '__remote__' AND accent_color != '' AND accent_color LIKE '#______%' \
+                     ORDER BY is_extra ASC, id DESC",
+                )
+                .unwrap();
+            let plans: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            let joined = plans.join(" | ");
+            assert!(
+                joined.contains("COVERING INDEX idx_media_accent_candidates"),
+                "expected covering index scan, got: {joined}"
+            );
+            assert!(
+                !joined.contains("USE TEMP B-TREE"),
+                "expected no temp B-tree sort, got: {joined}"
+            );
+        }
+
+        reset_map_media_row_calls();
+        let candidates = db.list_accent_candidates().unwrap();
+        assert_eq!(candidates.len(), 19);
+        assert_eq!(
+            map_media_row_calls(),
+            0,
+            "narrow accent candidate scan must never invoke map_media_row"
+        );
+        assert!(
+            !candidates
+                .iter()
+                .any(|c| c.path == "http://remote.local/film.mkv")
+        );
+
+        let full = db.list_media_with_accent().unwrap();
+        let full_ids: Vec<i64> = full.iter().map(|m| m.id).collect();
+        let cand_ids: Vec<i64> = candidates.iter().map(|c| c.id).collect();
+        assert_eq!(
+            cand_ids, full_ids,
+            "narrow scan must preserve exact is_extra ASC, id DESC order"
+        );
+
+        // Hydrate a custom out-of-order subset and verify exact order restoration & minimal hydration
+        let wanted = vec![candidates[10].id, candidates[2].id, candidates[17].id];
+        reset_map_media_row_calls();
+        let hydrated = db.hydrate_media_by_ids(&wanted).unwrap();
+        assert_eq!(
+            map_media_row_calls(),
+            wanted.len(),
+            "hydrate_media_by_ids must only map the requested IDs"
+        );
+        let hydrated_ids: Vec<i64> = hydrated.iter().map(|m| m.id).collect();
+        assert_eq!(hydrated_ids, wanted);
+        assert_eq!(hydrated[0].genres, vec!["Drama", "Sci-Fi"]);
+        assert_eq!(hydrated[0].actors, vec!["Actor A", "Actor B"]);
 
         drop(db);
         cleanup_db(&path);

@@ -1015,6 +1015,18 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches single source of truth version
+        env:
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          VER="$(awk '!found && /^project\(LumaCinema VERSION [0-9][0-9.]*/ { sub(/^project\(LumaCinema VERSION /, ""); sub(/[^0-9.].*/, ""); print; found=1 }' CMakeLists.txt)"
+          test -n "${VER}"
+          if [[ "${TAG_NAME}" != "v${VER}" ]]; then
+            echo "[ERROR] Release tag ${TAG_NAME} does not match CMakeLists.txt VERSION v${VER}" >&2
+            exit 1
+          fi
+          python3 tests/test_site_docs_parity.py
       - name: Download native package artifacts
         uses: actions/download-artifact@v4
         with:
@@ -1061,6 +1073,7 @@ jobs:
           TAG_NAME: ${{ github.ref_name }}
         run: |
           sha256sum LumaCinema-x86_64.flatpak flatpak-build-revisions.txt > SHA256SUMS-flatpak
+          sha256sum -c SHA256SUMS-flatpak
           gh release upload "$TAG_NAME" LumaCinema-x86_64.flatpak flatpak-build-revisions.txt SHA256SUMS-flatpak --clobber
 
   release-appimage:
@@ -1085,5 +1098,6 @@ jobs:
           test -s "$appimage"
           test -s "$media_source"
           sha256sum "$appimage" "$media_source" > SHA256SUMS-appimage
+          sha256sum -c SHA256SUMS-appimage
           gh release upload "$TAG_NAME" "$media_source" SHA256SUMS-appimage --clobber
           gh release upload "$TAG_NAME" "$appimage" --clobber

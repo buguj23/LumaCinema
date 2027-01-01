@@ -562,6 +562,7 @@ public:
     Q_INVOKABLE void setSourcePrimariesOverride(const QString &prim);
     Q_INVOKABLE void setShaderPreset(const QString &preset);
     Q_INVOKABLE void setInterpolationMode(const QString &mode);
+    Q_INVOKABLE void ensureVapourSynthProbed();
     Q_INVOKABLE void setHdrAnalysisMode(int mode);
     Q_INVOKABLE void setAbSplitEnabled(bool enabled);
     Q_INVOKABLE void setAbSplitPos(double pos);
@@ -603,6 +604,10 @@ public:
     static int scoreSubtitleLanguage(const QString &filename);
     static QStringList discoverExternalSubtitles(const QString &mediaPath);
     static bool isSafeShaderFilename(const QString &name);
+    static QString resolveNvofPluginPathForTest() { return resolveNvofPluginPath(); }
+    static int nvofResolveScanCountForTest();
+    static void clearNvofPluginPathCacheForTest();
+    int vapourSynthProbeStateForTest() const { return m_vsProbeState ? m_vsProbeState->load(std::memory_order_acquire) : 0; }
 
     // Instrumentation
     void setRenderContextReady(bool ready);
@@ -827,6 +832,7 @@ private:
     bool m_mvtoolsAvailable = false;
     bool m_rifeAvailable = false;
     bool m_nvofAvailable = false;
+    std::shared_ptr<std::atomic<int>> m_vsProbeState = std::make_shared<std::atomic<int>>(0); // 0=Idle, 1=InFlight, 2=Done
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

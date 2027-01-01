@@ -702,6 +702,8 @@ if(BUILD_TESTING)
         tests/unit_tests.cpp
         src/core/DisplayColorProbe.hpp
         src/core/DisplayColorProbe.cpp
+        src/backend/DirectHdrLauncher.hpp
+        src/backend/DirectHdrLauncher.cpp
         src/ipc/HubClient.hpp
         src/ipc/HubClient.cpp
         src/ipc/HubClientLibrary.cpp

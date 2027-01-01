@@ -182,6 +182,7 @@ public:
     void applyRouteStateForTest(const CamillaRouteState &route);
     void notifyRouteTopologyChangedForTest(const CamillaRouteState &route);
     void connectWsToPortForTest(quint16 port);
+    void attachStoppingProcessForTest(QProcess *proc, const QString &configPath = QString());
 
 signals:
     void statusChanged(const luma::CamillaDspStatus &status);

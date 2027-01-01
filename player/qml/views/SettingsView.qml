@@ -32,15 +32,25 @@ Item {
         if (activeSection === "audio" || showAudio) {
             PipeWire.ensureAudioSubsystemInitialized()
         }
+        if (activeSection === "playback" || showPlayback || activeSection === "library" || showHardware) {
+            Player.ensureVapourSynthProbed()
+        }
     }
 
     onActiveSectionChanged: {
+        if (activeSection === "playback") {
+            Player.ensureVapourSynthProbed()
+        }
         if (activeSection === "library") {
             Vulkan.ensureInitialized()
+            Player.ensureVapourSynthProbed()
             Hub.refreshCacheStats()
         }
         if (activeSection === "audio") PipeWire.ensureAudioSubsystemInitialized()
         if (activeSection === "ai") Hub.refreshMcpInfo()
+    }
+    onShowPlaybackChanged: {
+        if (showPlayback) Player.ensureVapourSynthProbed()
     }
     onShowAudioChanged: {
         if (showAudio) PipeWire.ensureAudioSubsystemInitialized()
@@ -48,6 +58,7 @@ Item {
     onShowHardwareChanged: {
         if (showHardware) {
             Vulkan.ensureInitialized()
+            Player.ensureVapourSynthProbed()
             Hub.refreshCacheStats()
         }
     }
@@ -78,7 +89,7 @@ Item {
     readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
     readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile native libplacebo ffmpeg 实验引擎诊断")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
-    readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night")
+    readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night camilla camilladsp dsp 分频 crossover linkwitz butterworth 抖动 噪声整形 dither lipshitz shibata")
     readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码 wayland 片库 目录 缓存 清理 符号链接 symlink cache")
     readonly property bool showAi: (activeSection === "ai" || searching) && matches("ai mcp token 接口 助手 只读 curl")
     readonly property bool showAbout: (activeSection === "about" || searching) && matches("关于 版本 重置 恢复默认 about version reset")
@@ -1756,6 +1767,231 @@ Item {
                                 anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
                                 checked: PipeWire.soxrEnabled
                                 onToggled: function(v) { PipeWire.soxrEnabled = v; Hub.setSetting("soxr", v ? "1" : "0") }
+                            }
+                        }
+
+                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+
+                        // CamillaDSP Managed Sidecar + Active Crossover + Noise-Shaping Dither
+                        Item {
+                            width: parent.width
+                            height: Math.max(64, auCamillaCol.implicitHeight + 24)
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 76)
+                                spacing: 12
+                                Rectangle {
+                                    width: 34; height: 34; radius: 17
+                                    color: Theme.bgSunken
+                                    border.width: 1; border.color: Theme.cardRim
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    VectorIcon { anchors.centerIn: parent; name: "cpu"; size: 16; color: Theme.ink2 }
+                                }
+                                Column {
+                                    id: auCamillaCol
+                                    width: parent.width - 46
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Text {
+                                        text: "CamillaDSP 托管音频引擎" + (PipeWire.camillaDspVersion && PipeWire.camillaDspVersion.length > 0 ? (" (" + PipeWire.camillaDspVersion + ")") : "")
+                                        color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap
+                                    }
+                                    Text {
+                                        text: PipeWire.camillaDspAvailable
+                                              ? (PipeWire.camillaDspActive
+                                                 ? ("已激活 · 组延迟约 " + Math.round(PipeWire.camillaDspLatencyMs) + " ms（位完美 / 直通模式下自动旁路）")
+                                                 : "已检测到 CamillaDSP；启用后由外部托管进程处理主动分频与噪声整形抖动")
+                                              : "未检测到 camilladsp 可执行文件；当前保持内置 lavfi DSP 回退"
+                                        color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
+                                    }
+                                }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                enabled: PipeWire.camillaDspAvailable || PipeWire.camillaDspEnabled
+                                opacity: enabled ? 1.0 : 0.45
+                                checked: PipeWire.camillaDspEnabled
+                                onToggled: function(v) {
+                                    PipeWire.camillaDspEnabled = v
+                                    Hub.setSetting("camillaDspEnabled", v ? "1" : "0")
+                                }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width
+                            height: Math.max(64, auXoverCol.implicitHeight + 24)
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 76)
+                                spacing: 12
+                                Rectangle {
+                                    width: 34; height: 34; radius: 17
+                                    color: Theme.bgSunken
+                                    border.width: 1; border.color: Theme.cardRim
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    VectorIcon { anchors.centerIn: parent; name: "sliders"; size: 16; color: Theme.ink2 }
+                                }
+                                Column {
+                                    id: auXoverCol
+                                    width: parent.width - 46
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Text { text: "CamillaDSP 主动分频 (Active Crossover)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                    Text { text: "将立体声拆分至 2-way 低/高音多通道输出（需配合多声道 DAC 路由）"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: PipeWire.camillaCrossoverEnabled
+                                onToggled: function(v) {
+                                    PipeWire.camillaCrossoverEnabled = v
+                                    Hub.setSetting("camillaCrossoverEnabled", v ? "1" : "0")
+                                }
+                            }
+                        }
+
+                        Column {
+                            visible: PipeWire.camillaCrossoverEnabled
+                            width: parent.width
+                            spacing: 10
+                            Row {
+                                width: parent.width
+                                spacing: 12
+                                Text { text: "分频拓扑"; color: Theme.ink2; font.pixelSize: 12; width: 72; anchors.verticalCenter: parent.verticalCenter }
+                                SegmentedControl {
+                                    width: Math.min(260, Math.max(160, parent.width - 84))
+                                    onDarkSurface: false
+                                    currentValue: PipeWire.camillaCrossoverFamily
+                                    options: [
+                                        { value: "linkwitz-riley", label: "Linkwitz-Riley" },
+                                        { value: "butterworth", label: "Butterworth" }
+                                    ]
+                                    onSelected: function(v) {
+                                        PipeWire.camillaCrossoverFamily = String(v)
+                                        Hub.setSetting("camillaCrossoverFamily", String(v))
+                                    }
+                                }
+                            }
+                            Row {
+                                width: parent.width
+                                spacing: 12
+                                Text { text: "滤波器阶数"; color: Theme.ink2; font.pixelSize: 12; width: 72; anchors.verticalCenter: parent.verticalCenter }
+                                SegmentedControl {
+                                    width: Math.min(260, Math.max(160, parent.width - 84))
+                                    onDarkSurface: false
+                                    currentValue: PipeWire.camillaCrossoverOrder
+                                    options: [
+                                        { value: 2, label: "2阶" },
+                                        { value: 4, label: "4阶" },
+                                        { value: 6, label: "6阶" },
+                                        { value: 8, label: "8阶" }
+                                    ]
+                                    onSelected: function(v) {
+                                        var orderVal = Number(v)
+                                        PipeWire.camillaCrossoverOrder = orderVal
+                                        Hub.setSetting("camillaCrossoverOrder", String(orderVal))
+                                    }
+                                }
+                            }
+                            Row {
+                                width: parent.width
+                                spacing: 12
+                                Text { text: "分频点"; color: Theme.ink2; font.pixelSize: 12; width: 72; anchors.verticalCenter: parent.verticalCenter }
+                                SegmentedControl {
+                                    width: Math.min(280, Math.max(180, parent.width - 84))
+                                    onDarkSurface: false
+                                    currentValue: Math.round(PipeWire.camillaCrossoverFreqHz)
+                                    options: [
+                                        { value: 60, label: "60 Hz" },
+                                        { value: 80, label: "80 Hz" },
+                                        { value: 100, label: "100 Hz" },
+                                        { value: 120, label: "120 Hz" }
+                                    ]
+                                    onSelected: function(v) {
+                                        var freqVal = Number(v)
+                                        PipeWire.camillaCrossoverFreqHz = freqVal
+                                        Hub.setSetting("camillaCrossoverFreqHz", String(freqVal))
+                                    }
+                                }
+                            }
+                        }
+
+                        Item {
+                            width: parent.width
+                            height: Math.max(64, auDitherCol.implicitHeight + 24)
+                            Row {
+                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
+                                width: Math.max(120, parent.width - 76)
+                                spacing: 12
+                                Rectangle {
+                                    width: 34; height: 34; radius: 17
+                                    color: Theme.bgSunken
+                                    border.width: 1; border.color: Theme.cardRim
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    VectorIcon { anchors.centerIn: parent; name: "sparkles"; size: 16; color: Theme.ink2 }
+                                }
+                                Column {
+                                    id: auDitherCol
+                                    width: parent.width - 46
+                                    anchors.verticalCenter: parent.verticalCenter
+                                    spacing: 2
+                                    Text { text: "CamillaDSP 噪声整形抖动 (Noise-Shaping Dither)"; color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width; wrapMode: Text.Wrap }
+                                    Text { text: "在输出量化前施加心理声学噪声整形抖动，降低 16/24-bit 截断失真"; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
+                                }
+                            }
+                            ToggleSwitch {
+                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
+                                checked: PipeWire.camillaDitherEnabled
+                                onToggled: function(v) {
+                                    PipeWire.camillaDitherEnabled = v
+                                    Hub.setSetting("camillaDitherEnabled", v ? "1" : "0")
+                                }
+                            }
+                        }
+
+                        Column {
+                            visible: PipeWire.camillaDitherEnabled
+                            width: parent.width
+                            spacing: 10
+                            Row {
+                                width: parent.width
+                                spacing: 12
+                                Text { text: "整形算法"; color: Theme.ink2; font.pixelSize: 12; width: 72; anchors.verticalCenter: parent.verticalCenter }
+                                SegmentedControl {
+                                    width: Math.min(340, Math.max(200, parent.width - 84))
+                                    onDarkSurface: false
+                                    currentValue: PipeWire.camillaDitherType
+                                    options: [
+                                        { value: "lipshitz", label: "Lipshitz" },
+                                        { value: "shibata", label: "Shibata" },
+                                        { value: "highpass", label: "Highpass" },
+                                        { value: "flat", label: "Flat" }
+                                    ]
+                                    onSelected: function(v) {
+                                        PipeWire.camillaDitherType = String(v)
+                                        Hub.setSetting("camillaDitherType", String(v))
+                                    }
+                                }
+                            }
+                            Row {
+                                width: parent.width
+                                spacing: 12
+                                Text { text: "目标位深"; color: Theme.ink2; font.pixelSize: 12; width: 72; anchors.verticalCenter: parent.verticalCenter }
+                                SegmentedControl {
+                                    width: Math.min(200, Math.max(140, parent.width - 84))
+                                    onDarkSurface: false
+                                    currentValue: PipeWire.camillaDitherBits
+                                    options: [
+                                        { value: 16, label: "16-bit" },
+                                        { value: 24, label: "24-bit" }
+                                    ]
+                                    onSelected: function(v) {
+                                        var bitsVal = Number(v)
+                                        PipeWire.camillaDitherBits = bitsVal
+                                        Hub.setSetting("camillaDitherBits", String(bitsVal))
+                                    }
+                                }
                             }
                         }
                     }

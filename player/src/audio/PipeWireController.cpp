@@ -63,6 +63,42 @@ SpatialMode parseSpatialProfile(const QString &profile) {
     return SpatialMode::Stereo;
 }
 
+QString normalizeCrossoverFamily(const QString &raw) {
+    const QString s = raw.trimmed().toLower();
+    if (s == QStringLiteral("butterworth") || s == QStringLiteral("bw")) {
+        return QStringLiteral("butterworth");
+    }
+    return QStringLiteral("linkwitz-riley");
+}
+
+CrossoverFilterFamily parseCrossoverFamily(const QString &raw) {
+    return normalizeCrossoverFamily(raw) == QStringLiteral("butterworth")
+        ? CrossoverFilterFamily::Butterworth
+        : CrossoverFilterFamily::LinkwitzRiley;
+}
+
+QString normalizeDitherType(const QString &raw) {
+    const QString s = raw.trimmed().toLower();
+    if (s == QStringLiteral("flat")) return QStringLiteral("flat");
+    if (s == QStringLiteral("highpass")) return QStringLiteral("highpass");
+    if (s == QStringLiteral("shibata")) return QStringLiteral("shibata");
+    if (s == QStringLiteral("shibata-low")) return QStringLiteral("shibata-low");
+    if (s == QStringLiteral("fweighted")) return QStringLiteral("fweighted");
+    if (s == QStringLiteral("none")) return QStringLiteral("none");
+    return QStringLiteral("lipshitz");
+}
+
+DitherType parseDitherType(const QString &raw) {
+    const QString s = normalizeDitherType(raw);
+    if (s == QStringLiteral("flat")) return DitherType::Flat;
+    if (s == QStringLiteral("highpass")) return DitherType::Highpass;
+    if (s == QStringLiteral("shibata")) return DitherType::Shibata;
+    if (s == QStringLiteral("shibata-low")) return DitherType::ShibataLow;
+    if (s == QStringLiteral("fweighted")) return DitherType::Fweighted;
+    if (s == QStringLiteral("none")) return DitherType::None;
+    return DitherType::Lipshitz;
+}
+
 } // namespace
 
 struct PipeWireController::ProbeWorkerState {
@@ -548,6 +584,15 @@ void PipeWireController::publishDspSnapshot() {
     cfg->loudnessTargetLufs = -16.0;
     cfg->truePeakCeilingDbfs = -1.5;
     cfg->truePeakLimiter = m_nightModeEnabled || m_dialogueBoostDb > 0.1 || m_peqEnabled;
+    cfg->crossover.enabled = m_crossoverEnabled;
+    cfg->crossover.family = parseCrossoverFamily(m_crossoverFamily);
+    cfg->crossover.order = static_cast<uint32_t>(std::clamp(m_crossoverOrder, 1, 8));
+    if (m_crossoverEnabled) {
+        cfg->crossover.splitFrequenciesHz = {std::clamp(m_crossoverFreqHz, 20.0, 20000.0)};
+    }
+    cfg->dither.enabled = m_ditherEnabled;
+    cfg->dither.type = parseDitherType(m_ditherType);
+    cfg->dither.bits = static_cast<uint32_t>(std::clamp(m_ditherBits, 8, 32));
     cfg->resampler.mode = m_soxrEnabled ? ResamplerMode::SoXR : ResamplerMode::Default;
     cfg->resampler.precision = 28;
     m_arbiter.dspPipeline()->publishConfig(std::move(cfg));
@@ -724,6 +769,74 @@ void PipeWireController::setCamillaDspEnabled(bool enabled) {
     emit audioConfigChanged();
 }
 
+void PipeWireController::setCamillaCrossoverEnabled(bool enabled) {
+    if (m_crossoverEnabled == enabled) return;
+    m_crossoverEnabled = enabled;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaCrossoverFamily(const QString &family) {
+    const QString clean = normalizeCrossoverFamily(family);
+    if (m_crossoverFamily == clean) return;
+    m_crossoverFamily = clean;
+    if (clean == QStringLiteral("linkwitz-riley") && (m_crossoverOrder % 2 != 0)) {
+        m_crossoverOrder = std::clamp(m_crossoverOrder + 1, 2, 8);
+    }
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaCrossoverOrder(int order) {
+    int clamped = std::clamp(order, 1, 8);
+    if (m_crossoverFamily == QStringLiteral("linkwitz-riley")) {
+        clamped = (clamped % 2 == 0) ? clamped : std::min(clamped + 1, 8);
+        clamped = std::clamp(clamped, 2, 8);
+    }
+    if (m_crossoverOrder == clamped) return;
+    m_crossoverOrder = clamped;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaCrossoverFreqHz(double freqHz) {
+    const double clamped = std::clamp(freqHz, 20.0, 20000.0);
+    if (qFuzzyCompare(m_crossoverFreqHz + 1.0, clamped + 1.0)) return;
+    m_crossoverFreqHz = clamped;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaDitherEnabled(bool enabled) {
+    if (m_ditherEnabled == enabled) return;
+    m_ditherEnabled = enabled;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaDitherType(const QString &type) {
+    const QString clean = normalizeDitherType(type);
+    if (m_ditherType == clean) return;
+    m_ditherType = clean;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
+void PipeWireController::setCamillaDitherBits(int bits) {
+    const int clamped = std::clamp(bits, 8, 32);
+    if (m_ditherBits == clamped) return;
+    m_ditherBits = clamped;
+    publishDspSnapshot();
+    emit stateChanged();
+    emit audioConfigChanged();
+}
+
 void PipeWireController::setSelectedSink(const QString &sinkName) {
     const QString clean = sinkName.trimmed().isEmpty() ? QStringLiteral("auto") : sinkName.trimmed();
     if (m_selectedSink == clean) return;
@@ -765,6 +878,8 @@ void PipeWireController::clearCustomDsp() {
     m_peqBands.clear();
     m_peqPreampDb = 0.0;
     m_firSpec = FirConvolutionSpec{};
+    m_crossoverEnabled = false;
+    m_ditherEnabled = false;
     publishDspSnapshot();
     emit stateChanged();
     emit audioConfigChanged();

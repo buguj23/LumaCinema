@@ -412,6 +412,8 @@ jobs:
         run: python3 tests/test_qt_sdk_source.py
       - name: Site, docs & packaging parity verification
         run: python3 tests/test_site_docs_parity.py
+      - name: Shader dead-asset verification
+        run: python3 tests/test_shader_assets.py
       - name: Python & VapourSynth syntax check
         run: python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py packaging/appimage/*.py
       - name: Shell script lint (shellcheck + bash -n)

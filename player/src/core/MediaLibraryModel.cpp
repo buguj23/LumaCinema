@@ -629,18 +629,104 @@ void MediaLibraryModel::rebuildDisplayItems() {
     emit countChanged();
 }
 
+void MediaLibraryModel::removePaths(const QSet<QString> &paths) {
+    if (paths.isEmpty()) return;
+
+    bool rawRemoved = false;
+    for (int i = m_rawItems.size() - 1; i >= 0; --i) {
+        const QVariantMap item = m_rawItems[i].toMap();
+        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
+            m_rawItems.removeAt(i);
+            rawRemoved = true;
+        }
+    }
+    if (rawRemoved) {
+        rebuildRawPathIndex();
+    }
+
+    QList<std::pair<int, int>> matched;
+    matched.reserve(paths.size());
+    for (const QString &p : paths) {
+        const auto dispIt = m_displayPathIndex.constFind(p);
+        if (dispIt == m_displayPathIndex.constEnd()) continue;
+        const DisplayLocation loc = dispIt.value();
+        if (loc.row >= 0 && loc.row < m_displayItems.size()) {
+            matched.append({loc.row, loc.episodeIndex});
+        }
+    }
+    if (matched.isEmpty()) return;
+
+    // Sort descending by (row, episodeIndex) so removing a row or episode never
+    // invalidates earlier row/episode indices still pending in this batch.
+    std::sort(matched.begin(), matched.end(), [](const std::pair<int, int> &a, const std::pair<int, int> &b) {
+        if (a.first != b.first) return a.first > b.first;
+        return a.second > b.second;
+    });
+
+    bool removedAnyRow = false;
+    qsizetype cursor = 0;
+    while (cursor < matched.size()) {
+        const int row = matched[cursor].first;
+        qsizetype end = cursor + 1;
+        while (end < matched.size() && matched[end].first == row) ++end;
+
+        QVariantMap item = m_displayItems[row].toMap();
+        if (item.contains(QStringLiteral("episodes"))) {
+            QVariantList eps = item.value(QStringLiteral("episodes")).toList();
+            bool epRemoved = false;
+            int lastEpIdx = -1;
+            QStringList removedEpPaths;
+            for (qsizetype k = cursor; k < end; ++k) {
+                const int epIdx = matched[k].second;
+                if (epIdx == lastEpIdx) continue;
+                lastEpIdx = epIdx;
+                if (epIdx >= 0 && epIdx < eps.size()) {
+                    const QString epPath = eps[epIdx].toMap().value(QStringLiteral("path")).toString();
+                    if (!epPath.isEmpty()) removedEpPaths.append(epPath);
+                    eps.removeAt(epIdx);
+                    epRemoved = true;
+                }
+            }
+            if (epRemoved) {
+                if (eps.isEmpty()) {
+                    beginRemoveRows(QModelIndex(), row, row);
+                    m_displayItems.removeAt(row);
+                    endRemoveRows();
+                    removedAnyRow = true;
+                } else {
+                    syncSeriesRepresentative(item, eps);
+                    m_displayItems[row] = item;
+                    for (const QString &epPath : removedEpPaths) {
+                        m_displayPathIndex.remove(epPath);
+                    }
+                    indexDisplayRow(row);
+                    const QModelIndex idx = index(row);
+                    emit dataChanged(idx, idx, {ItemDataRole, PathRole, IsFavoriteRole, IsWatchedRole, ProgressRole});
+                }
+            }
+        } else {
+            beginRemoveRows(QModelIndex(), row, row);
+            m_displayItems.removeAt(row);
+            endRemoveRows();
+            removedAnyRow = true;
+        }
+        cursor = end;
+    }
+
+    if (removedAnyRow) {
+        if (m_groupSeries) {
+            rebuildSeriesIndex();
+        }
+        rebuildDisplayPathIndex();
+        emit countChanged();
+    }
+}
+
 void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse) {
     if (paths.isEmpty()) return;
 
     if (!favorite && removeWhenFalse) {
-        for (int i = m_rawItems.size() - 1; i >= 0; --i) {
-            const QVariantMap item = m_rawItems[i].toMap();
-            if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-                m_rawItems.removeAt(i);
-            }
-        }
-        rebuildRawPathIndex();
-        rebuildDisplayItems();
+        removePaths(paths);
         return;
     }
 
@@ -710,14 +796,7 @@ void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, b
     if (paths.isEmpty()) return;
 
     if (watched && removeWhenTrue) {
-        for (int i = m_rawItems.size() - 1; i >= 0; --i) {
-            const QVariantMap item = m_rawItems[i].toMap();
-            if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-                m_rawItems.removeAt(i);
-            }
-        }
-        rebuildRawPathIndex();
-        rebuildDisplayItems();
+        removePaths(paths);
         return;
     }
 
