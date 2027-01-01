@@ -322,6 +322,47 @@ class AppImageProvenanceTests(unittest.TestCase):
             self.assertIn("common-licenses/Apache-2.0", notices)
             self.assertIn("common-licenses/LGPL-2.1", notices)
 
+    def test_package_notices_resolves_canonical_debian_aliases_and_fails_closed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            doc_dir = base / "doc" / "libalias0"
+            common_dir = base / "common-licenses"
+            evidence = base / "evidence"
+            doc_dir.mkdir(parents=True)
+            common_dir.mkdir(parents=True)
+            (doc_dir / "copyright").write_text(
+                "See /usr/share/common-licenses/GPL-3.0\n"
+                "and /usr/share/common-licenses/GPL-3.0+.\n"
+                "and /usr/share/common-licenses/LGPL-2.1+\n",
+                encoding="utf-8",
+            )
+            (common_dir / "GPL-3").write_text("GNU GPL v3\n", encoding="utf-8")
+            (common_dir / "LGPL-2.1").write_text("GNU LGPL v2.1\n", encoding="utf-8")
+
+            orig_path = PROVENANCE.Path
+            def mapped_path(val):
+                s = str(val)
+                if s == "/usr/share/doc":
+                    return base / "doc"
+                if s == "/usr/share":
+                    return base
+                return orig_path(val)
+
+            with mock.patch.object(PROVENANCE, "Path", side_effect=mapped_path):
+                notices = PROVENANCE.package_notices("libalias0:amd64", evidence)
+            self.assertIn("common-licenses/GPL-3", notices)
+            self.assertIn("common-licenses/LGPL-2.1", notices)
+            self.assertNotIn("common-licenses/GPL-3.0", notices)
+
+            # Unknown missing license name must still fail closed with package context.
+            (doc_dir / "copyright").write_text(
+                "See /usr/share/common-licenses/NonExistent-9.9\n",
+                encoding="utf-8",
+            )
+            with mock.patch.object(PROVENANCE, "Path", side_effect=mapped_path):
+                with self.assertRaisesRegex(FileNotFoundError, r"NonExistent-9\.9.*libalias0:amd64"):
+                    PROVENANCE.package_notices("libalias0:amd64", evidence)
+
 
 if __name__ == "__main__":
     unittest.main()

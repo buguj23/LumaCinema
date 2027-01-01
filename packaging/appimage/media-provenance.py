@@ -17,6 +17,25 @@ QT_SDK_LIBRARY = re.compile(r"libQt6.+\.so(?:\..+)?")
 QT_SDK_ICU_LIBRARY = re.compile(r"libicu[a-z0-9]+\.so\.73(?:\.2)?")
 EVIDENCE = Path("usr/share/doc/lumacinema/appimage-media")
 COMMON_LICENSE = re.compile(rb"/usr/share/common-licenses/([A-Za-z0-9][A-Za-z0-9_.+-]*)")
+# Canonical Debian/Ubuntu base-files filenames when a package copyright file cites a ".0" or "+" variant.
+COMMON_LICENSE_ALIASES = {
+    "GPL-1.0": "GPL-1",
+    "GPL-2.0": "GPL-2",
+    "GPL-2.0+": "GPL-2",
+    "GPL-2+": "GPL-2",
+    "GPL-3.0": "GPL-3",
+    "GPL-3.0+": "GPL-3",
+    "GPL-3+": "GPL-3",
+    "LGPL-2.0": "LGPL-2",
+    "LGPL-2.0+": "LGPL-2",
+    "LGPL-2+": "LGPL-2",
+    "LGPL-2.1+": "LGPL-2.1",
+    "LGPL-3.0": "LGPL-3",
+    "LGPL-3.0+": "LGPL-3",
+    "LGPL-3+": "LGPL-3",
+    "GFDL-1.2+": "GFDL-1.2",
+    "GFDL-1.3+": "GFDL-1.3",
+}
 PACKAGE_FIELDS = ("binary_package", "binary_version", "source_package", "source_version")
 
 
@@ -135,16 +154,38 @@ def store_notice(source, evidence, relative):
     return {str(relative): digest(destination)}
 
 
+def resolve_common_license(usr_share, name):
+    """Resolve a cited /usr/share/common-licenses/<name> file, falling back only to exact Debian aliases."""
+    exact = usr_share / "common-licenses" / name
+    if exact.is_file():
+        return name
+    alias = COMMON_LICENSE_ALIASES.get(name)
+    if alias and (usr_share / "common-licenses" / alias).is_file():
+        return alias
+    return name
+
+
 def package_notices(package, evidence):
+    usr_share = Path("/usr/share")
     source = Path("/usr/share/doc") / package.split(":", 1)[0] / "copyright"
     notices = store_notice(source, evidence, Path(package) / "copyright")
     names = {
         raw.decode("ascii").rstrip(".")
         for raw in COMMON_LICENSE.findall(source.read_bytes())
     }
-    for name in sorted(n for n in names if n):
+    resolved_names = sorted({
+        resolve_common_license(usr_share, n)
+        for n in names
+        if n
+    })
+    for name in resolved_names:
         relative = Path("common-licenses") / name
-        notices.update(store_notice(Path("/usr/share") / relative, evidence, relative))
+        try:
+            notices.update(store_notice(usr_share / relative, evidence, relative))
+        except FileNotFoundError as error:
+            raise FileNotFoundError(
+                f"{error} (referenced by {package} at {source})"
+            ) from error
     return notices
 
 
