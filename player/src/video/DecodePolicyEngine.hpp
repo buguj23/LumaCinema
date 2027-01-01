@@ -71,7 +71,7 @@ public:
     DecodePolicyEngine() = default;
 
     // Pure stateless planners enforcing exact codec, bit-depth, chroma, and coded-extent admission
-    // across Vulkan Video, VA-API, NVDEC, and V4L2.
+    // across Vulkan Video, VA-API, and NVDEC.
     static DecodePlan decide(const GpuCapabilities &gpu,
                              const DecodePolicyRequest &req,
                              const QSet<QString> &failedBackends = {});

@@ -220,26 +220,17 @@ void testDecodePolicyEngineAndQuirks() {
     expect(nvGlFallback.activeTier == DecodeTier::Tier3Software && nvGlFallback.mpvHwdecOption == QLatin1String("no"),
            "NVIDIA under OpenGL QRhi fallback disables NVDEC to avoid corruption");
 
-    // 5. ARM SoC (Turnip/PanVK/V3DV) V4L2-stateless DMABUF
-    GpuCapabilities arm;
-    arm.driverIdName = QStringLiteral("turnip");
-    arm.v4l2DecodeAvailable = true;
-    req.renderApi = RenderApiTarget::VulkanNative;
-    req.stream.codec = QStringLiteral("h264");
-    const DecodePlan armPlan = DecodePolicyEngine::plan(arm, req);
-    expect(armPlan.primaryBackend == QLatin1String("drm")
-               && armPlan.mpvHwdecOption.contains(QStringLiteral("v4l2m2m")),
-           "ARM SoC prefers V4L2-stateless / DRM DMABUF decode");
-
-    // 6. Software rasterizer (lavapipe / Asahi M3 / CI) -> clean Tier 3 SW
+    // 5. Software rasterizer (lavapipe / CI) -> clean Tier 3 SW
     GpuCapabilities lava;
     lava.driverIdName = QStringLiteral("lavapipe");
     lava.isSoftwareRasterizer = true;
+    req.renderApi = RenderApiTarget::VulkanNative;
+    req.stream.codec = QStringLiteral("h264");
     const DecodePlan lavaPlan = DecodePolicyEngine::plan(lava, req);
     expect(lavaPlan.activeTier == DecodeTier::Tier3Software && lavaPlan.mpvHwdecOption == QLatin1String("no"),
            "Software rasterizer (lavapipe) plans Tier 3 SW cleanly");
 
-    // 7. Runtime DecodeFallbackWatchdog multi-step demotion Tier 0 -> 1 -> 2 -> 3
+    // 6. Runtime DecodeFallbackWatchdog multi-step demotion Tier 0 -> 1 -> 2 -> 3
     DecodePolicyEngine watchdog;
     req.renderApi = RenderApiTarget::VulkanNative;
     req.stream.codec = QStringLiteral("av1");
@@ -1116,7 +1107,6 @@ void testPipelineDiagnosticsSchemaV1() {
     sharing.system.gpu.vulkanVideo.hevc10 = true;
     sharing.system.gpu.vaapiAvailable = false;
     sharing.system.gpu.nvdecAvailable = false;
-    sharing.system.gpu.v4l2DecodeAvailable = false;
     sharing.video.codec = QStringLiteral("hevc");
     sharing.video.bitDepth = 12;
     expect(!PipelineDiagnostics::capabilityLevels(sharing).value(QStringLiteral("hardwareDecode")).toObject()

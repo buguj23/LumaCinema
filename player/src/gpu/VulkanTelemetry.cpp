@@ -44,8 +44,6 @@ struct BackgroundProbeRequest {
 struct BackgroundProbeResult {
     uint64_t generation = 0;
     bool hasCodecResult = false;
-    bool v4l2DecodeAvailable = false;
-    QVector<CodecProfileEntry> v4l2Profiles;
     bool nvdecAvailable = false;
     QVector<CodecProfileEntry> nvdecProfiles;
     bool vaapiAvailable = false;
@@ -250,8 +248,6 @@ struct VulkanTelemetry::Impl {
                 CapabilityProbe::probeExternalCodecCaps(codecCaps);
 
                 res.hasCodecResult = true;
-                res.v4l2DecodeAvailable = codecCaps.v4l2DecodeAvailable;
-                res.v4l2Profiles = std::move(codecCaps.v4l2Profiles);
                 res.nvdecAvailable = codecCaps.nvdecAvailable;
                 res.nvdecProfiles = std::move(codecCaps.nvdecProfiles);
                 res.vaapiAvailable = codecCaps.vaapiAvailable;
@@ -278,8 +274,6 @@ struct VulkanTelemetry::Impl {
                     if (completedResult.has_value() && completedResult->generation == res.generation) {
                         if (res.hasCodecResult) {
                             completedResult->hasCodecResult = true;
-                            completedResult->v4l2DecodeAvailable = res.v4l2DecodeAvailable;
-                            completedResult->v4l2Profiles = std::move(res.v4l2Profiles);
                             completedResult->nvdecAvailable = res.nvdecAvailable;
                             completedResult->nvdecProfiles = std::move(res.nvdecProfiles);
                             completedResult->vaapiAvailable = res.vaapiAvailable;
@@ -681,8 +675,6 @@ void VulkanTelemetry::applyCompletedBackgroundProbes() {
 
     bool changed = false;
     if (res->hasCodecResult) {
-        m_gpuCaps.v4l2DecodeAvailable = res->v4l2DecodeAvailable;
-        m_gpuCaps.v4l2Profiles = std::move(res->v4l2Profiles);
         m_gpuCaps.nvdecAvailable = res->nvdecAvailable;
         m_gpuCaps.nvdecProfiles = std::move(res->nvdecProfiles);
         m_gpuCaps.vaapiAvailable = res->vaapiAvailable;
@@ -861,8 +853,6 @@ QVariantMap VulkanTelemetry::snapshot() const {
     out[QStringLiteral("vaapiProfileDetails")] = profilesToVariantList(m_gpuCaps.vaapiProfileDetails);
     out[QStringLiteral("nvdecAvailable")] = m_gpuCaps.nvdecAvailable;
     out[QStringLiteral("nvdecProfiles")] = profilesToVariantList(m_gpuCaps.nvdecProfiles);
-    out[QStringLiteral("v4l2DecodeAvailable")] = m_gpuCaps.v4l2DecodeAvailable;
-    out[QStringLiteral("v4l2Profiles")] = profilesToVariantList(m_gpuCaps.v4l2Profiles);
     out[QStringLiteral("supportsVkVp9")] = m_supportsVkVp9;
     out[QStringLiteral("supportsNvOpticalFlow")] = m_supportsNvOpticalFlow;
     out[QStringLiteral("supportsPresentTiming")] = m_supportsPresentTiming;

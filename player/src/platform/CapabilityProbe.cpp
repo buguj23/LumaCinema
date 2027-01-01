@@ -172,8 +172,6 @@ GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
                                         PFN_vkVoidFunction fnQueryVideoCapsRaw,
                                         const QString &rhiBackend,
                                         const QString &renderPath,
-                                        bool v4l2Available,
-                                        const QVector<CodecProfileEntry> &v4l2Profiles,
                                         bool includeExternalCodecProbes = true) {
     uint32_t extCount = 0;
     vkEnumerateDeviceExtensionProperties(dev, nullptr, &extCount, nullptr);
@@ -256,8 +254,6 @@ GpuCapabilities probeSingleVulkanDevice(VkPhysicalDevice dev,
     cand.nvOpticalFlowSupported = hasNvOf;
     cand.isSoftwareRasterizer = (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU)
                                 || (cand.driverIdName == QStringLiteral("lavapipe"));
-    cand.v4l2DecodeAvailable = v4l2Available;
-    cand.v4l2Profiles = v4l2Profiles;
 
     if (p.apiVersion >= VK_API_VERSION_1_3 || hasDp4aExt) {
         VkPhysicalDeviceFeatures2 feats2{};
@@ -609,14 +605,8 @@ QString CapabilityProbe::driverIdToName(uint32_t vkDriverId,
     case VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA: return QStringLiteral("anv");
     case VK_DRIVER_ID_NVIDIA_PROPRIETARY: return QStringLiteral("nvidia_proprietary");
     case VK_DRIVER_ID_MESA_LLVMPIPE: return QStringLiteral("lavapipe");
-    case VK_DRIVER_ID_MESA_TURNIP: return QStringLiteral("turnip");
-    case VK_DRIVER_ID_MESA_V3DV: return QStringLiteral("v3dv");
-    case VK_DRIVER_ID_MESA_PANVK: return QStringLiteral("panvk");
 #ifdef VK_DRIVER_ID_MESA_NVK
     case VK_DRIVER_ID_MESA_NVK: return QStringLiteral("nvk");
-#endif
-#ifdef VK_DRIVER_ID_MESA_HONEYKRISP
-    case VK_DRIVER_ID_MESA_HONEYKRISP: return QStringLiteral("honeykrisp");
 #endif
 #ifdef VK_DRIVER_ID_MESA_HASVK
     case VK_DRIVER_ID_MESA_HASVK: return QStringLiteral("hasvk");
@@ -643,8 +633,6 @@ QString CapabilityProbe::driverIdToName(uint32_t vkDriverId,
 QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend,
                                                        const QString &renderPath) {
     QVector<GpuCapabilities> results;
-    QVector<CodecProfileEntry> v4l2Profiles;
-    const bool v4l2Ok = probeV4l2Decoders(&v4l2Profiles);
 
     uint32_t loaderApi = VK_API_VERSION_1_2;
     if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
@@ -680,8 +668,7 @@ QVector<GpuCapabilities> CapabilityProbe::probeAllGpus(const QString &rhiBackend
 
     results.reserve(static_cast<qsizetype>(count));
     for (VkPhysicalDevice dev : devs) {
-        results.append(probeSingleVulkanDevice(dev, fnQueryVideoCaps, rhiBackend, renderPath,
-                                               v4l2Ok, v4l2Profiles));
+        results.append(probeSingleVulkanDevice(dev, fnQueryVideoCaps, rhiBackend, renderPath));
     }
     return results;
 }
@@ -702,9 +689,6 @@ GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
     GpuCapabilities out;
     out.rhiBackend = rhiBackend;
     out.renderPath = renderPath;
-    if (includeExternalCodecProbes) {
-        out.v4l2DecodeAvailable = probeV4l2Decoders(&out.v4l2Profiles);
-    }
 
     VkInstance instance = borrowedInstance;
     bool ownsInstance = false;
@@ -808,7 +792,6 @@ GpuCapabilities CapabilityProbe::probeGpu(uint32_t preferredVendorId,
         vkGetInstanceProcAddr(instance, "vkGetPhysicalDeviceVideoCapabilitiesKHR");
 
     return probeSingleVulkanDevice(bestDev, fnQueryVideoCaps, rhiBackend, renderPath,
-                                   out.v4l2DecodeAvailable, out.v4l2Profiles,
                                    includeExternalCodecProbes);
 }
 

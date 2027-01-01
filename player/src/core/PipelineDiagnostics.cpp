@@ -211,7 +211,7 @@ QJsonObject PipelineDiagnostics::capabilityLevels(const PipelineDiagnosticReport
     const bool native = video.nativeEngine.value(QStringLiteral("selected")).toBool();
     const bool hardware = DecodePolicyEngine::isHardwareBackend(video.hwdecActive);
     const bool decodeAvailable = hardware || gpu.vulkanVideo.supports(video.codec, video.bitDepth) || gpu.vaapiAvailable
-        || gpu.nvdecAvailable || gpu.v4l2DecodeAvailable;
+        || gpu.nvdecAvailable;
     const bool dmaSelected = !external && !native && gpu.rhiBackend == QLatin1String("vulkan") && gpu.dmabufZeroCopy;
     const bool dmaActive = dmaSelected && video.surfaceReady && video.sharedGpuFrames && video.lastRenderError.isEmpty()
         && video.interopFallbackReason.isEmpty()

@@ -80,7 +80,6 @@ class CaseResult:
 def find_lavapipe_icd() -> str | None:
     candidates = [
         "/usr/share/vulkan/icd.d/lvp_icd.x86_64.json",
-        "/usr/share/vulkan/icd.d/lvp_icd.aarch64.json",
         *sorted(glob.glob("/usr/share/vulkan/icd.d/lvp_icd*.json")),
         *sorted(glob.glob("/etc/vulkan/icd.d/lvp_icd*.json")),
     ]

@@ -124,6 +124,39 @@ def resolve_flatpak_manifest() -> Path:
     )
 
 
+DROPPED_PACKAGING_PATHS = (
+    "packaging/debian",
+    "packaging/fedora",
+    "packaging/appimage",
+    "packaging/ci/qt-sdk-source.py",
+    "LICENSES/THIRD_PARTY/ICU-73.2-LICENSE.txt",
+    "tests/test_appimage_provenance.py",
+    "tests/test_qt_sdk_source.py",
+)
+
+FORBIDDEN_DISTRIBUTION_PATTERNS = (
+    re.compile(r"\.deb\b", re.IGNORECASE),
+    re.compile(r"\.rpm\b", re.IGNORECASE),
+    re.compile(r"\bappimage\b", re.IGNORECASE),
+    re.compile(r"\baarch64\b", re.IGNORECASE),
+    re.compile(r"\barm64\b", re.IGNORECASE),
+    re.compile(r"\bdpkg-deb\b", re.IGNORECASE),
+    re.compile(r"\brpmbuild\b", re.IGNORECASE),
+    re.compile(r"\brpmlint\b", re.IGNORECASE),
+    re.compile(r"\bappimagetool\b", re.IGNORECASE),
+    re.compile(r"\bqt-sdk-source\b", re.IGNORECASE),
+    re.compile(r"\bICU-73\.2\b", re.IGNORECASE),
+)
+
+
+def find_forbidden_distribution_references(text: str) -> list[str]:
+    findings: list[str] = []
+    for pattern in FORBIDDEN_DISTRIBUTION_PATTERNS:
+        for match in pattern.finditer(text):
+            findings.append(match.group(0))
+    return findings
+
+
 def resolve_metainfo_xml() -> Path:
     for candidate in METAINFO_XML_CANDIDATES:
         if candidate.is_file():
@@ -380,7 +413,7 @@ class TestSiteDocsParity(unittest.TestCase):
             f"{nix_label!r} must reference {self.ci_outputs['nixos']!r}",
         )
 
-        # Explicitly reject legacy .deb, .rpm, .AppImage, and un-arched Flatpak filenames.
+        # Explicitly reject dropped DEB/RPM/AppImage and un-arched Flatpak filenames.
         downloads_text, _ = self.site_pages["downloads.html"]
         self.assertNotIn(".deb", downloads_text)
         self.assertNotIn(".rpm", downloads_text)
@@ -472,7 +505,10 @@ class TestSiteDocsParity(unittest.TestCase):
                 )
 
     def test_compliance_badges_paths_and_x86_64_guardrails(self) -> None:
-        # 1. Preserve NOT MIT-only disclaimer across every site page, README.md, and LICENSING_AND_COMPLIANCE.md
+        # 1. Preserve NOT MIT-only disclaimer and x86_64 labels across site pages, README.md, and LICENSING_AND_COMPLIANCE.md
+        for page_name in ("index.html", "downloads.html"):
+            text, _ = self.site_pages[page_name]
+            self.assertIn("x86_64", text, f"site/public/{page_name} missing x86_64 target label")
         for page_name, (text, _) in self.site_pages.items():
             self.assertIn("NOT MIT-only", text, f"site/public/{page_name} missing NOT MIT-only disclaimer")
             self.assertNotIn("29/29", text, f"site/public/{page_name} contains stale hardcoded 29/29 CI count")
@@ -513,6 +549,43 @@ class TestSiteDocsParity(unittest.TestCase):
                     r"backdrop-filter\s*:\s*[^;]*blur\(",
                     f"{asset_path.relative_to(REPO_ROOT)} must not use live backdrop-filter: blur()",
                 )
+
+    def test_no_reintroduced_dropped_packaging_or_arm64_references(self) -> None:
+        for rel_path in DROPPED_PACKAGING_PATHS:
+            self.assertFalse(
+                (REPO_ROOT / rel_path).exists(),
+                f"Dropped packaging/provenance path must not be reintroduced: {rel_path}",
+            )
+
+        checked_files = [CI_BUILD, CI_RELEASE, ARCH_PKGBUILD, *sorted(SITE_DIR.glob("*.html"))]
+        for path in checked_files:
+            findings = find_forbidden_distribution_references(path.read_text(encoding="utf-8"))
+            self.assertEqual(
+                findings,
+                [],
+                f"Forbidden DEB/RPM/AppImage/ARM64 reference(s) found in {path.relative_to(REPO_ROOT)}: {findings}",
+            )
+
+        # Verify fail-closed x86_64 CMake build guard and Arch PKGBUILD x86_64 narrowing.
+        cmake_text = CMAKE_LISTS.read_text(encoding="utf-8")
+        self.assertIn("CMAKE_SYSTEM_PROCESSOR", cmake_text)
+        self.assertIn("FATAL_ERROR", cmake_text)
+        self.assertIn("x86_64", cmake_text)
+
+        pkgbuild_text = ARCH_PKGBUILD.read_text(encoding="utf-8")
+        self.assertIn("arch=('x86_64')", pkgbuild_text)
+        self.assertIn("-DENABLE_NVOF_PLUGIN=ON", pkgbuild_text)
+
+        # Synthetic negative regression checks must catch reintroduced dropped formats/arches.
+        self.assertTrue(find_forbidden_distribution_references("sudo apt install ./lumacinema_0.7.0_amd64.deb"))
+        self.assertTrue(find_forbidden_distribution_references("sudo dnf install ./lumacinema-0.7.0.x86_64.rpm"))
+        self.assertTrue(find_forbidden_distribution_references("./LumaCinema-x86_64.AppImage"))
+        self.assertTrue(find_forbidden_distribution_references("arch=('x86_64' 'aarch64')"))
+        self.assertTrue(find_forbidden_distribution_references("runs-on: ubuntu-24.04-arm64"))
+        self.assertEqual(
+            find_forbidden_distribution_references("sudo pacman -U ./lumacinema-0.7.0-1-x86_64.pkg.tar.zst"),
+            [],
+        )
 
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
