@@ -736,7 +736,7 @@ jobs:
             -w /src \
             lopsided/archlinux:latest bash -euxo pipefail -c '
               pacman -Syu --noconfirm --needed \
-                base-devel tar namcap cmake ninja pkgconf rust python \
+                base-devel tar zstd namcap cmake ninja pkgconf rust python \
                 qt6-base qt6-declarative qt6-multimedia qt6-shadertools qt6-wayland qt6-svg \
                 mpv libplacebo libass pipewire alsa-lib vulkan-headers vulkan-icd-loader libglvnd libdrm \
                 wayland wayland-protocols plasma-wayland-protocols libx11 libxrandr \
@@ -750,8 +750,10 @@ jobs:
                 cargo fetch --locked --manifest-path /src/hub/Cargo.toml && \
                 LUMA_LOCAL_SRC=/src \
                 LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
+                PKGEXT=.pkg.tar.zst \
                 makepkg --noconfirm --nodeps --noextract"
               cp /tmp/arch-build/lumacinema-[0-9]*.pkg.tar.zst dist-arch/
+              chmod -R a+rX dist-arch
               LUMA_CAMILLADSP_BIN=/cdsp/luma-camilladsp \
                 ./packaging/arch/check-namcap.sh /tmp/arch-build/PKGBUILD dist-arch/lumacinema-[0-9]*.pkg.tar.zst
               pacman -U --noconfirm dist-arch/lumacinema-[0-9]*.pkg.tar.zst
