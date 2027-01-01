@@ -8,10 +8,44 @@ import QtQuick.Layouts
 // widescreen film stills matching 放映厅, and smooth hover lift choreography.
 Item {
     id: histView
+    property bool routeActive: true
     property string statusFilter: "all" // all | watching | finished
     property string searchFilter: ""
     property real initialScrollY: 0
     property bool _restoringState: true
+    property bool _historyDirty: false
+    property var _historyState: ({ items: [], total: 0, query: "", status: "all", rev: 0 })
+
+    function syncHistorySnapshot() {
+        histView._historyDirty = false
+        histView._historyState = {
+            items: Hub.historyItems || [],
+            total: Hub.historyTotal,
+            query: Hub.historyQuery,
+            status: Hub.historyStatusFilter,
+            rev: (histView._historyState ? histView._historyState.rev : 0) + 1
+        }
+    }
+
+    function markHistoryDirtyOrRefresh() {
+        if (histView.routeActive) {
+            histView.syncHistorySnapshot()
+        } else {
+            histView._historyDirty = true
+        }
+    }
+
+    onRouteActiveChanged: {
+        if (histView.routeActive && histView._historyDirty) {
+            histView.syncHistorySnapshot()
+        }
+    }
+
+    Connections {
+        target: Hub
+        function onHistoryChanged() { histView.markHistoryDirtyOrRefresh() }
+        function onProgressPatched(path, resumeSec, durationSec, completed) { histView.markHistoryDirtyOrRefresh() }
+    }
 
     signal statusFilterUpdated(string status)
     signal searchFilterUpdated(string query)
@@ -21,6 +55,11 @@ Item {
     signal confirmClearHistory()
 
     Component.onCompleted: {
+        if (histView.routeActive) {
+            histView.syncHistorySnapshot()
+        } else {
+            histView._historyDirty = true
+        }
         histSearch.text = searchFilter
         _restoringState = false
         if (initialScrollY > 0) {
@@ -84,13 +123,15 @@ Item {
     }
 
     readonly property bool hasActiveFilter: searchFilter.trim().length > 0 || statusFilter !== "all"
-    readonly property int serverTotal: Math.max(Hub.historyTotal, (Hub.historyItems || []).length)
-    readonly property bool queryInSync: Hub.historyQuery === searchFilter.trim() && Hub.historyStatusFilter === statusFilter
+    readonly property int serverTotal: Math.max(histView._historyState.total, histView._historyState.items.length)
+    readonly property bool queryInSync: histView._historyState.query === searchFilter.trim() && histView._historyState.status === statusFilter
 
     readonly property var filteredItems: {
-        var src = Hub.historyItems || []
-        if (queryInSync) return src
-        var q = searchFilter.trim().toLowerCase()
+        var st = histView._historyState
+        var src = st.items || []
+        var trimmed = searchFilter.trim()
+        if (st.query === trimmed && st.status === statusFilter) return src
+        var q = trimmed.toLowerCase()
         var out = []
         for (let i = 0; i < src.length; ++i) {
             let it = src[i]
@@ -122,7 +163,7 @@ Item {
     }
 
     readonly property string latestHistBackdrop: {
-        var src = Hub.historyItems || []
+        var src = histView._historyState.items || []
         for (let i = 0; i < src.length; ++i) {
             if (src[i].backdropPath && src[i].backdropPath.length > 0) return "file://" + src[i].backdropPath
             if (src[i].posterPath && src[i].posterPath.length > 0) return "file://" + src[i].posterPath

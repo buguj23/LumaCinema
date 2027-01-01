@@ -1077,6 +1077,7 @@ Window {
                 visible: win.currentRoute === "history"
                 enabled: win.currentRoute === "history"
                 sourceComponent: HistoryView {
+                    routeActive: win.currentRoute === "history"
                     statusFilter: win.savedHistoryStatusFilter
                     searchFilter: win.savedHistorySearchFilter
                     initialScrollY: win.savedHistoryScrollY
