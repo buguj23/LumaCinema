@@ -138,8 +138,12 @@ def store_notice(source, evidence, relative):
 def package_notices(package, evidence):
     source = Path("/usr/share/doc") / package.split(":", 1)[0] / "copyright"
     notices = store_notice(source, evidence, Path(package) / "copyright")
-    for name in sorted(set(COMMON_LICENSE.findall(source.read_bytes()))):
-        relative = Path("common-licenses") / name.decode("ascii")
+    names = {
+        raw.decode("ascii").rstrip(".")
+        for raw in COMMON_LICENSE.findall(source.read_bytes())
+    }
+    for name in sorted(n for n in names if n):
+        relative = Path("common-licenses") / name
         notices.update(store_notice(Path("/usr/share") / relative, evidence, relative))
     return notices
 
