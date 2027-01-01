@@ -103,6 +103,12 @@ bool calibrated(const QImage &image) {
     return true;
 }
 
+int openFdCount() {
+    return QDir(QStringLiteral("/proc/self/fd"))
+        .entryList(QDir::AllEntries | QDir::NoDotAndDotDot)
+        .size();
+}
+
 std::shared_ptr<luma::NativeVideoFrame> nextFrame(luma::NativeMediaDecoder &decoder, uint64_t generation) {
     auto frame = std::make_shared<luma::NativeVideoFrame>();
     luma::NativeAudioChunk audio;
@@ -276,6 +282,43 @@ void exercise(bool openGl, const QString &path, const QString &output, bool full
             require(surface->stats().presentedFrames == 1, "Resize does not pretend to be a new decoded frame");
             require(capture.save(output + QStringLiteral("/native-%1x%2.png").arg(size.width()).arg(size.height())), "Real resize evidence is saved");
         }
+        // 6-step Niri/Hyprland rapid paused column-width resize sequence with FD leak check.
+        constexpr int kMaxFdGrowth = 4;
+        const int rapidFdBefore = openFdCount();
+        int rapidStep = 0;
+        for (const QSize size : {QSize(1280, 800), QSize(960, 800), QSize(640, 800),
+                                 QSize(1440, 800), QSize(800, 600), QSize(1280, 800)}) {
+            ++rapidStep;
+            window.resize(size);
+            surface->setSize(QSizeF(size));
+            require(waitUntil([&] {
+                surface->requestFrameUpdate();
+                capture = window.grabWindow();
+                const auto stats = surface->stats();
+                return stats.surfacePixelSize == size && capture.size() == size && calibrated(capture);
+            }), "Rapid paused native column-width resize produces calibrated pixels at exact target size");
+            const auto stats = surface->stats();
+            require(stats.surfacePixelSize == size && capture.size() == size,
+                    "Rapid paused native resize dimensions match target");
+            require(stats.renderFailures == 0, "Rapid paused native resize has zero render failures");
+            require(stats.deviceLostCount == 0, "Rapid paused native resize has zero device loss");
+            require(stats.lastRenderError.isEmpty(), "Rapid paused native resize has empty lastRenderError");
+            require(stats.presentedFrames == 1, "Rapid paused native resize does not pretend to be a new decoded frame");
+            require(capture.save(output + QStringLiteral("/native-rapid-step%1-%2x%3.png")
+                .arg(rapidStep).arg(size.width()).arg(size.height())), "Rapid native resize evidence is saved");
+        }
+        const int rapidFdAfter = openFdCount();
+        qInfo() << "[native surface]" << (openGl ? "OpenGL" : "Vulkan")
+                << "rapid paused resize FD count:" << rapidFdBefore << "->" << rapidFdAfter;
+        require(rapidFdAfter <= rapidFdBefore + kMaxFdGrowth,
+                "Rapid paused native column-width resize leaks no file descriptors");
+        window.resize(192, 128);
+        surface->setSize(QSizeF(192, 128));
+        require(waitUntil([&] {
+            surface->requestFrameUpdate();
+            capture = window.grabWindow();
+            return surface->stats().surfacePixelSize == QSize(192, 128) && capture.size() == QSize(192, 128) && calibrated(capture);
+        }), "Native surface restores baseline size after rapid paused resize sequence");
         for (int index = 1; index < 24; ++index) {
             const auto frame = nextFrame(decoder, 1);
             bridge->setFrame(frame);

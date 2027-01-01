@@ -16,26 +16,158 @@
 #include "display/X11DisplayAdapter.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "ipc/HubClient.hpp"
-#include "ipc/MprisService.hpp"
 #include "platform/CapabilityProbe.hpp"
 #include "platform/IdleInhibitCoordinator.hpp"
+#include "platform/Mpris2Adapter.hpp"
 #include "platform/PortalAdapter.hpp"
 #include "verify/VerificationServer.hpp"
 
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlError>
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QTimer>
 
+#include <algorithm>
 #include <clocale>
 #include <memory>
 #include <thread>
 
 extern void qml_register_types_LumaCinema();
+
+namespace {
+
+luma::MprisPlaybackState snapshotMprisPlaybackState(const luma::MpvPlayerController &player) {
+    luma::MprisPlaybackState st;
+    st.hasMedia = player.hasMedia();
+    st.paused = player.paused();
+    st.isLiveStream = player.isLiveStream();
+    st.positionSec = player.position();
+    st.durationSec = player.duration();
+    st.rate = player.speed();
+    st.volume = player.volume() / 100.0;
+
+    const QString loop = player.queueLoopMode();
+    st.shuffle = (loop == QStringLiteral("shuffle"));
+    if (loop == QStringLiteral("one")) st.loopStatus = QStringLiteral("Track");
+    else if (loop == QStringLiteral("all")) st.loopStatus = QStringLiteral("Playlist");
+    else st.loopStatus = QStringLiteral("None");
+
+    st.canGoNext = player.hasNextInQueue() || player.chapters().size() > 1
+                || (loop == QStringLiteral("all") && player.queueCount() > 1)
+                || (st.shuffle && player.queueCount() > 1);
+    st.canGoPrevious = (player.queueCount() > 1 && player.queueIndex() > 0)
+                    || player.chapters().size() > 1;
+    st.pathOrUri = player.currentPath();
+    st.title = player.mediaTitle();
+
+    const QVariantMap info = player.mediaInfo();
+    st.artist = info.value(QStringLiteral("audioArtist")).toString();
+    st.album = info.value(QStringLiteral("audioAlbum")).toString();
+    st.artUrl = info.value(QStringLiteral("artUrl")).toString();
+    return st;
+}
+
+void connectMpris2ToPlayer(luma::Mpris2Adapter &mpris,
+                           luma::MpvPlayerController &player,
+                           QPointer<QQuickWindow> &windowRef) {
+    auto raiseWindow = [&windowRef]() {
+        if (windowRef) {
+            windowRef->show();
+            windowRef->raise();
+            windowRef->requestActivate();
+        }
+    };
+
+    QObject::connect(&mpris, &luma::Mpris2Adapter::raiseRequested, &mpris, raiseWindow);
+    QObject::connect(&mpris, &luma::Mpris2Adapter::quitRequested, &mpris, []() {
+        QCoreApplication::quit();
+    });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::openUriRequested, &player,
+                     [&player, &windowRef, raiseWindow](const QString &uri) {
+                         if (windowRef) {
+                             windowRef->setProperty("currentRoute", QStringLiteral("player"));
+                             raiseWindow();
+                         }
+                         player.loadMedia(uri);
+                     });
+
+    QObject::connect(&mpris, &luma::Mpris2Adapter::playRequested, &player, [&player]() {
+        player.setPaused(false);
+    });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::pauseRequested, &player, [&player]() {
+        player.setPaused(true);
+    });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::playPauseRequested,
+                     &player, &luma::MpvPlayerController::togglePause);
+    QObject::connect(&mpris, &luma::Mpris2Adapter::stopRequested,
+                     &player, &luma::MpvPlayerController::stop);
+    QObject::connect(&mpris, &luma::Mpris2Adapter::nextRequested, &player, [&player]() {
+        if (player.hasNextInQueue()) player.playNextInQueue();
+        else player.nextChapter();
+    });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::previousRequested, &player, [&player]() {
+        if (player.queueCount() > 1 && player.queueIndex() > 0) player.playPrevInQueue();
+        else player.prevChapter();
+    });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::seekRelativeRequested, &player,
+                     [&player, &mpris](double offsetSec) {
+                         player.seekRelative(offsetSec);
+                         mpris.notifySeeked(std::max(0.0, player.position() + offsetSec));
+                     });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::setPositionRequested, &player,
+                     [&player, &mpris](double posSec) {
+                         player.seekAbsolute(posSec);
+                         mpris.notifySeeked(posSec);
+                     });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::rateChangeRequested,
+                     &player, &luma::MpvPlayerController::setSpeed);
+    QObject::connect(&mpris, &luma::Mpris2Adapter::volumeChangeRequested, &player,
+                     [&player](double vol01) {
+                         player.setVolume(vol01 * 100.0);
+                     });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::loopStatusChangeRequested, &player,
+                     [&player](const QString &loopStatus) {
+                         if (loopStatus == QStringLiteral("Track")) player.setQueueLoopMode(QStringLiteral("one"));
+                         else if (loopStatus == QStringLiteral("Playlist")) player.setQueueLoopMode(QStringLiteral("all"));
+                         else player.setQueueLoopMode(QStringLiteral("off"));
+                     });
+    QObject::connect(&mpris, &luma::Mpris2Adapter::shuffleChangeRequested, &player,
+                     [&player](bool shuffle) {
+                         if (shuffle) player.setQueueLoopMode(QStringLiteral("shuffle"));
+                         else if (player.queueLoopMode() == QStringLiteral("shuffle")) {
+                             player.setQueueLoopMode(QStringLiteral("off"));
+                         }
+                     });
+
+    auto syncMprisState = [&mpris, &player]() {
+        mpris.updateState(snapshotMprisPlaybackState(player));
+    };
+    QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged, &mpris, syncMprisState);
+    QObject::connect(&player, &luma::MpvPlayerController::mediaStateChanged, &mpris, syncMprisState);
+    QObject::connect(&player, &luma::MpvPlayerController::mediaInfoChanged, &mpris, syncMprisState);
+    QObject::connect(&player, &luma::MpvPlayerController::queueChanged, &mpris, syncMprisState);
+    QObject::connect(&player, &luma::MpvPlayerController::tracksChanged, &mpris, syncMprisState);
+    QObject::connect(&player, &luma::MpvPlayerController::audioStateChanged, &mpris, syncMprisState);
+
+    auto wasSeekPending = std::make_shared<bool>(false);
+    QObject::connect(&player, &luma::MpvPlayerController::seekPendingChanged, &mpris,
+                     [&player, &mpris, wasSeekPending]() {
+                         const bool pending = player.seekPending();
+                         if (*wasSeekPending && !pending) {
+                             mpris.notifySeeked(player.position());
+                         }
+                         *wasSeekPending = pending;
+                     });
+
+    syncMprisState();
+}
+
+} // namespace
 
 int main(int argc, char *argv[]) {
     QElapsedTimer startupTimer;
@@ -57,7 +189,7 @@ int main(int argc, char *argv[]) {
 
     app.setApplicationName(QStringLiteral("LumaCinema"));
     app.setOrganizationName(QStringLiteral("LumaCinema"));
-    app.setDesktopFileName(qEnvironmentVariable("FLATPAK_ID", QStringLiteral("io.lumacinema.LumaCinema")));
+    app.setDesktopFileName(qEnvironmentVariable("FLATPAK_ID", QStringLiteral("io.github.buguj23.LumaCinema")));
     app.setApplicationVersion(QStringLiteral(LUMA_APP_VERSION));
 
     const QVariantMap appFonts = luma::configureAppFonts(app);
@@ -129,8 +261,18 @@ int main(int argc, char *argv[]) {
         nullptr);
 
     luma::TicketAudioPlayer ticketAudio(nullptr);
-    luma::MprisService mpris(&player);
-    mpris.setIdleInhibitCoordinator(&idleInhibit);
+    luma::Mpris2Adapter mpris(&app);
+    QPointer<QQuickWindow> mprisWindow;
+    connectMpris2ToPlayer(mpris, player, mprisWindow);
+
+    auto syncIdleInhibit = [&player, &idleInhibit]() {
+        const bool playingVideo = player.hasMedia() && !player.paused() && !player.isAudioOnly();
+        idleInhibit.setInhibitRequested(playingVideo, QStringLiteral("Playing video"));
+    };
+    QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged, &idleInhibit, syncIdleInhibit);
+    QObject::connect(&player, &luma::MpvPlayerController::mediaStateChanged, &idleInhibit, syncIdleInhibit);
+    QObject::connect(&player, &luma::MpvPlayerController::tracksChanged, &idleInhibit, syncIdleInhibit);
+    syncIdleInhibit();
 
     luma::DesktopBridge desktop(nullptr);
     desktop.setPortalAdapter(&portalAdapter, envCaps.isSandboxed());
@@ -164,8 +306,9 @@ int main(int argc, char *argv[]) {
     // Owned in main() after QGuiApplication so it is always stopped and joined before Qt teardown.
     std::jthread hubAutoStartThread;
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &hubAutoStartThread, selfTestMode]() {
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &idleInhibit, &hubAutoStartThread, selfTestMode]() {
         hubAutoStartThread.request_stop();
+        idleInhibit.setInhibitRequested(false);
         vulkan.shutdownWorker();
         ticketAudio.stop();
         player.stop(); // Release the stream lease while the hub event loop is alive.
@@ -223,7 +366,7 @@ int main(int argc, char *argv[]) {
             }
             idleInhibit.setWindow(win);
             verifyServer.setWindow(win);
-            mpris.setWindow(win);
+            mprisWindow = win;
 
             if (cli.selfTestMode && cli.selfTestProfile != QLatin1String("probe-only") && !cli.firstMedia.isEmpty()) {
                 win->setProperty("currentRoute", QStringLiteral("player"));
@@ -257,7 +400,7 @@ int main(int argc, char *argv[]) {
     auto buildFullReport = [&]() -> luma::PipelineDiagnosticReport {
         vulkan.ensureInitialized();
         vulkan.waitForPendingProbes();
-        const QJsonObject desktopObj = mpris.toDesktopJson(&portalAdapter, -1);
+        const QJsonObject desktopObj = mpris.toDesktopJson(&idleInhibit, &portalAdapter, -1);
         auto rep = player.collectDiagnosticsReport(
             desktopObj,
             startupLatencyLatch.valueOr(startupTimer.elapsed()),

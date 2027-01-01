@@ -192,6 +192,8 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
     set(_wl_bg_xml "${_wl_proto_datadir}/staging/ext-background-effect/ext-background-effect-v1.xml")
     set(_wl_idle_xml "${_wl_proto_datadir}/unstable/idle-inhibit/idle-inhibit-unstable-v1.xml")
     set(_wl_ct_xml "${_wl_proto_datadir}/staging/content-type/content-type-v1.xml")
+    set(_wl_fs_xml "${_wl_proto_datadir}/staging/fractional-scale/fractional-scale-v1.xml")
+    set(_wl_vp_xml "${_wl_proto_datadir}/stable/viewporter/viewporter.xml")
 
     enable_language(C)
     file(MAKE_DIRECTORY "${LUMA_WL_PROTO_DIR}")
@@ -217,7 +219,7 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
         set(LUMA_WL_PROTO_DEFS "${LUMA_WL_PROTO_DEFS}" PARENT_SCOPE)
     endfunction()
 
-    # Probe all 7 standard Wayland protocol XMLs independently (graceful skip on older LTS distros!)
+    # Probe all 9 standard Wayland protocol XMLs independently (graceful skip on older LTS distros!)
     luma_gen_wl_proto("${_wl_cm_xml}" "color-management-v1" "LUMA_HAS_WL_COLOR_MANAGEMENT")
     luma_gen_wl_proto("${_wl_cr_xml}" "color-representation-v1" "LUMA_HAS_WL_COLOR_REPRESENTATION")
     luma_gen_wl_proto("${_wl_pres_xml}" "presentation-time" "LUMA_HAS_WL_PRESENTATION_TIME" "LUMA_HAS_WL_PRESENTATION")
@@ -225,6 +227,8 @@ if(WAYLAND_CLIENT_FOUND AND WAYLAND_SCANNER_EXECUTABLE AND TARGET Qt6::GuiPrivat
     luma_gen_wl_proto("${_wl_idle_xml}" "idle-inhibit-unstable-v1" "LUMA_HAS_WL_IDLE_INHIBIT")
     luma_gen_wl_proto("${_wl_ct_xml}" "content-type-v1" "LUMA_HAS_WL_CONTENT_TYPE")
     luma_gen_wl_proto("${_wl_bg_xml}" "ext-background-effect-v1" "LUMA_HAS_WL_BG_EFFECT" "LUMA_HAS_WL_EXT_BACKGROUND_EFFECT")
+    luma_gen_wl_proto("${_wl_fs_xml}" "fractional-scale-v1" "LUMA_HAS_WL_FRACTIONAL_SCALE")
+    luma_gen_wl_proto("${_wl_vp_xml}" "viewporter" "LUMA_HAS_WL_VIEWPORTER")
 
     if(LUMA_WL_PROTO_SRCS)
         set(LUMA_HAS_WAYLAND_NATIVE TRUE)
@@ -401,8 +405,6 @@ qt_add_executable(luma-cinema
     src/core/WaylandNativeBridge.hpp
     src/core/WaylandNativeBridge.cpp
     ${LUMA_HUB_CLIENT_SRCS}
-    src/ipc/MprisService.hpp
-    src/ipc/MprisService.cpp
     src/gpu/VulkanTelemetry.hpp
     src/gpu/VulkanTelemetry.cpp
     ${LUMA_VULKAN_RING_SRCS}
@@ -638,11 +640,11 @@ install(FILES
 install(DIRECTORY "${CMAKE_SOURCE_DIR}/shaders/presets"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/lumacinema/shaders"
         FILES_MATCHING PATTERN "*.glsl" PATTERN "*.md")
-install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.desktop"
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.github.buguj23.LumaCinema.desktop"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/applications")
-install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.svg"
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.github.buguj23.LumaCinema.svg"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/icons/hicolor/scalable/apps")
-install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.lumacinema.LumaCinema.metainfo.xml"
+install(FILES "${CMAKE_SOURCE_DIR}/packaging/io.github.buguj23.LumaCinema.metainfo.xml"
         DESTINATION "${CMAKE_INSTALL_DATADIR}/metainfo")
 install(FILES
         "${CMAKE_SOURCE_DIR}/LICENSE"

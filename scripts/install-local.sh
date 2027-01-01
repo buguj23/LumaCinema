@@ -82,9 +82,9 @@ if [[ "$UNINSTALL" -eq 1 ]]; then
     rm -f \
         "${PREFIX}/bin/luma-cinema" \
         "${PREFIX}/bin/luma-hub" \
-        "${PREFIX}/share/applications/io.lumacinema.LumaCinema.desktop" \
-        "${PREFIX}/share/icons/hicolor/scalable/apps/io.lumacinema.LumaCinema.svg" \
-        "${PREFIX}/share/metainfo/io.lumacinema.LumaCinema.metainfo.xml"
+        "${PREFIX}/share/applications/io.github.buguj23.LumaCinema.desktop" \
+        "${PREFIX}/share/icons/hicolor/scalable/apps/io.github.buguj23.LumaCinema.svg" \
+        "${PREFIX}/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${PREFIX}/share/applications" 2>/dev/null || true
     command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${PREFIX}/share/icons/hicolor" 2>/dev/null || true
     echo "[OK] LumaCinema uninstalled from ${PREFIX}"

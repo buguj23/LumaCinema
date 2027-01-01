@@ -151,8 +151,8 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
 
     attachWindowHooks(win);
 
-    const QSize pxSize(std::max(1, qRound(logicalSize.width() * dpr)),
-                       std::max(1, qRound(logicalSize.height() * dpr)));
+    const QSize pxSize(static_cast<int>(std::max<long>(1L, std::lround(logicalSize.width() * dpr))),
+                       static_cast<int>(std::max<long>(1L, std::lround(logicalSize.height() * dpr))));
 
 #if LUMA_HAS_NATIVE_PLACEBO
     if (const auto native = m_bridge->nativeBridge()) {

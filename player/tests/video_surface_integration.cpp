@@ -81,6 +81,12 @@ bool isCalibrationImage(const QImage &image) {
     return true;
 }
 
+int openFdCount() {
+    return QDir(QStringLiteral("/proc/self/fd"))
+        .entryList(QDir::AllEntries | QDir::NoDotAndDotDot)
+        .size();
+}
+
 void writeCalibrationVideo(const QString &path) {
     QFile file(path);
     require(file.open(QIODevice::WriteOnly), "Cannot create real YUV4MPEG fixture");
@@ -155,6 +161,45 @@ void verifySurface(QQuickWindow &window, PollutedVideoViewport &surface, const Q
                 << resizedStats.lastRenderError;
         require(resized, "Paused resize did not produce a valid new surface");
     }
+
+    // 6-step Niri/Hyprland rapid paused column-width resize sequence with FD leak check.
+    constexpr int kMaxFdGrowth = 4;
+    const int fdBefore = openFdCount();
+    int rapidStep = 0;
+    for (const QSize size : {QSize(1280, 800), QSize(960, 800), QSize(640, 800),
+                             QSize(1440, 800), QSize(800, 600), QSize(1280, 800)}) {
+        ++rapidStep;
+        const auto beforeResize = surface.stats().presentedFrames;
+        window.resize(size);
+        surface.setSize(QSizeF(size));
+        const bool resized = waitUntil([&] {
+            surface.requestFrameUpdate();
+            capture = window.grabWindow();
+            const auto stats = surface.stats();
+            return stats.presentedFrames > beforeResize
+                && stats.surfacePixelSize == size
+                && capture.size() == size
+                && isCalibrationImage(capture);
+        });
+        require(capture.save(output + QStringLiteral("/rapid-step%1-%2x%3.png")
+            .arg(rapidStep).arg(size.width()).arg(size.height())), "Cannot save rapid resize evidence");
+        const auto resizedStats = surface.stats();
+        qInfo() << "[surface regression] rapid step" << rapidStep << capture.size()
+                << resizedStats.surfacePixelSize << "failures" << resizedStats.renderFailures
+                << "deviceLost" << resizedStats.deviceLostCount
+                << resizedStats.lastRenderError;
+        require(resized, "Rapid paused column-width resize did not produce calibrated pixels at exact target size");
+        require(resizedStats.surfacePixelSize == size && capture.size() == size,
+                "Rapid paused resize dimensions mismatch");
+        require(resizedStats.renderFailures == 0, "Rapid paused resize incurred render failures");
+        require(resizedStats.deviceLostCount == 0, "Rapid paused resize incurred RHI/Vulkan device loss");
+        require(resizedStats.lastRenderError.isEmpty(), "Rapid paused resize reported a render error");
+    }
+    const int fdAfter = openFdCount();
+    qInfo() << "[surface regression] rapid paused resize FD count:" << fdBefore << "->" << fdAfter;
+    require(fdAfter <= fdBefore + kMaxFdGrowth,
+            "Rapid paused column-width resize leaked file descriptors");
+
     require(surface.pollutedFrames.load(std::memory_order_relaxed) >= 20, "State pollution hook did not run");
 }
 

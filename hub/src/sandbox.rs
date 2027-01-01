@@ -879,7 +879,7 @@ mod tests {
 
         let flatpak_fallback_env = landlock_linux::SandboxPathEnv {
             appdir: None,
-            flatpak_id: Some("io.lumacinema.LumaCinema".into()),
+            flatpak_id: Some("io.github.buguj23.LumaCinema".into()),
             flatpak_info_exists: false,
             xdg_runtime_dir: None,
             home_dir: Some(PathBuf::from("/home/alice")),

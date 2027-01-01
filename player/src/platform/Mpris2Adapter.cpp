@@ -33,7 +33,7 @@ public:
     bool canRaise() const { return true; }
     bool hasTrackList() const { return false; }
     QString identity() const { return QStringLiteral("LumaCinema"); }
-    QString desktopEntry() const { return QStringLiteral("io.lumacinema.LumaCinema"); }
+    QString desktopEntry() const { return QStringLiteral("io.github.buguj23.LumaCinema"); }
     QStringList supportedUriSchemes() const {
         return {QStringLiteral("file"), QStringLiteral("http"), QStringLiteral("https"),
                 QStringLiteral("dav"), QStringLiteral("davs"), QStringLiteral("rtsp")};
