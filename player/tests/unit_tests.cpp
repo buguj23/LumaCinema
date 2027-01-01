@@ -1,5 +1,7 @@
+#include "audio/AudioOutputArbiter.hpp"
 #include "audio/PipeWireController.hpp"
 #include "audio/TicketAudioPlayer.hpp"
+#include "audio/dsp/CamillaDspManager.hpp"
 #include "backend/DirectHdrLauncher.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
@@ -16,16 +18,20 @@
 #include "ipc/HubClient.hpp"
 
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QImage>
 #include <QLocalServer>
 #include <QLocalSocket>
+#include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTimer>
 #include <chrono>
@@ -3125,6 +3131,127 @@ void testTicketAudioPlayerLazyBackendInit() {
            "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
 }
 
+void testDirectHdrLowVramDegradation() {
+    // 1. Pure VRAM budget evaluator tests
+    {
+        const auto unknown = evaluateDirectHdrVramBudget(-1.0, true, true, true);
+        expect(!unknown.lowVram && !unknown.shedNeuralShaders && !unknown.shedInterpolation
+                   && !unknown.shedDeband && unknown.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget skips degradation when available VRAM is unknown");
+
+        const auto plenty = evaluateDirectHdrVramBudget(4096.0, true, true, true);
+        expect(!plenty.lowVram && !plenty.shedNeuralShaders && !plenty.shedInterpolation
+                   && !plenty.shedDeband && plenty.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget preserves full shader+interp+deband stack at 4096 MiB");
+
+        const auto low = evaluateDirectHdrVramBudget(1200.0, true, true, true);
+        expect(low.lowVram && low.shedNeuralShaders && low.shedInterpolation && low.shedDeband
+                   && !low.shedDirectPostShader && !low.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget sheds heavy shaders, interpolation, and deband at 1200 MiB (Issue #34)");
+
+        const auto critical = evaluateDirectHdrVramBudget(300.0, true, true, true);
+        expect(critical.lowVram && critical.shedNeuralShaders && critical.shedInterpolation
+                   && critical.shedDeband && critical.shedDirectPostShader
+                   && !critical.warningMessage.isEmpty(),
+               "evaluateDirectHdrVramBudget also sheds direct post shader at critical 300 MiB VRAM");
+    }
+
+    // 2. End-to-end DirectHdrLauncher::buildLaunchArgs & applyLowVramDegradation tests
+    QTemporaryDir tmpDir;
+    expect(tmpDir.isValid(), "Temporary directory created for DirectHdr low-VRAM shader files");
+    const auto makeDummyFile = [&](const QString &name) {
+        const QString path = tmpDir.filePath(name);
+        QFile f(path);
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            f.write("// dummy\n");
+        }
+        return path;
+    };
+    const QString artcnn = makeDummyFile(QStringLiteral("ArtCNN_C4F16_DN.glsl"));
+    const QString cfl = makeDummyFile(QStringLiteral("CfL_Prediction.glsl"));
+    const QString ssim = makeDummyFile(QStringLiteral("SSimDownscaler.glsl"));
+    const QString postGlsl = makeDummyFile(QStringLiteral("luma_direct_post.glsl"));
+    const QString rifeVpy = makeDummyFile(QStringLiteral("luma_rife_interp.vpy"));
+
+    auto makeHeavyParams = [&](double availVramMB) {
+        DirectHdrLaunchParams p;
+        p.mediaPath = QStringLiteral("/tmp/test-hdr-movie.mkv");
+        p.mediaTitle = QStringLiteral("HDR Test");
+        p.isHdr = true;
+        p.shaderPreset = QStringLiteral("artcnn");
+        p.presetShaderFiles = {artcnn, cfl, ssim};
+        p.shaderFile = postGlsl;
+        p.shaderOpts = QStringLiteral("tone_lift=1.0");
+        p.interpolationMode = QStringLiteral("oversample");
+        p.availableVramMB = availVramMB;
+        return p;
+    };
+
+    // High VRAM (4096 MiB): keeps full Issue #34 stack intact
+    {
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            makeHeavyParams(4096.0), {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-high.sock"));
+        const bool hasGlslShaders = std::any_of(args.cbegin(), args.cend(), [&](const QString &a) {
+            return a.startsWith(QStringLiteral("--glsl-shaders="))
+                   && a.contains(QStringLiteral("ArtCNN"))
+                   && a.contains(QStringLiteral("SSimDownscaler"));
+        });
+        expect(hasGlslShaders && args.contains(QStringLiteral("--scale=ewa_lanczos"))
+                   && args.contains(QStringLiteral("--deband=yes"))
+                   && args.contains(QStringLiteral("--interpolation=yes"))
+                   && args.contains(QStringLiteral("--tscale=oversample")),
+               "DirectHdrLauncher::buildLaunchArgs preserves ArtCNN + SSim + oversample + deband when VRAM is 4096 MiB");
+    }
+
+    // Low VRAM (1200 MiB): automatically sheds ArtCNN/CfL/SSim + oversample + deband, keeps lightweight post shader
+    {
+        DirectHdrVramDecision decision;
+        const auto raw = makeHeavyParams(1200.0);
+        const auto degraded = DirectHdrLauncher::applyLowVramDegradation(raw, &decision);
+        expect(decision.lowVram && !decision.warningMessage.isEmpty()
+                   && degraded.shaderPreset == QStringLiteral("none")
+                   && degraded.presetShaderFiles.isEmpty()
+                   && degraded.interpolationMode == QStringLiteral("off")
+                   && degraded.shaderFile == postGlsl,
+               "DirectHdrLauncher::applyLowVramDegradation sheds heavy shaders+interp at 1200 MiB while keeping direct post shader");
+
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            raw, {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-low.sock"));
+        const bool hasArtCnnOrSsim = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.contains(QStringLiteral("ArtCNN")) || a.contains(QStringLiteral("SSimDownscaler"))
+                   || a.contains(QStringLiteral("CfL_Prediction"));
+        });
+        expect(!hasArtCnnOrSsim
+                   && args.contains(QStringLiteral("--scale=spline36"))
+                   && args.contains(QStringLiteral("--deband=no"))
+                   && !args.contains(QStringLiteral("--interpolation=yes"))
+                   && !args.contains(QStringLiteral("--tscale=oversample"))
+                   && !args.contains(QStringLiteral("--linear-downscaling=no")),
+               "DirectHdrLauncher::buildLaunchArgs sheds ArtCNN/CfL/SSim, oversample, and deband under 1200 MiB VRAM");
+    }
+
+    // Critical VRAM (300 MiB): also drops lightweight direct post shader and VapourSynth filter
+    {
+        auto raw = makeHeavyParams(300.0);
+        raw.interpolationMode = QStringLiteral("rife");
+        raw.interpScriptFile = rifeVpy;
+        const QStringList args = DirectHdrLauncher::buildLaunchArgs(
+            raw, {0, 42}, true, QStringLiteral("auto-safe"),
+            QStringLiteral("/tmp/luma-test-vram-crit.sock"));
+        const bool hasAnyGlsl = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.startsWith(QStringLiteral("--glsl-shaders="));
+        });
+        const bool hasVsFilter = std::any_of(args.cbegin(), args.cend(), [](const QString &a) {
+            return a.contains(QStringLiteral("vapoursynth="));
+        });
+        expect(!hasAnyGlsl && !hasVsFilter && args.contains(QStringLiteral("--deband=no"))
+                   && args.contains(QStringLiteral("--scale=spline36")),
+               "DirectHdrLauncher::buildLaunchArgs sheds all GLSL shaders and VapourSynth filters under critical 300 MiB VRAM");
+    }
+}
+
 void testQueueShuffleTraversalPolicy() {
     auto acceptAll = [](int) { return true; };
 
@@ -3339,6 +3466,286 @@ void testQueueShuffleTraversalPolicy() {
     }
 }
 
+void testCamillaDspTimerGating() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 1500) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    // 1. Route-ready timer stops once ready=true, re-arms on transient topology change, and emits processError on route loss
+    {
+        CamillaDspManager mgr;
+        QString capturedError;
+        QObject::connect(&mgr, &CamillaDspManager::processError, &mgr,
+                         [&](const QString &err) { capturedError = err; });
+
+        mgr.armRouteForTest(true);
+        expect(mgr.isRouteTimerActiveForTest(),
+               "CamillaDspManager arms m_routeTimer while waiting for PipeWire route readiness");
+
+        CamillaRouteState pendingRoute;
+        pendingRoute.ready = false;
+        pendingRoute.targetAvailable = true;
+        mgr.applyRouteStateForTest(pendingRoute);
+        expect(mgr.isRouteTimerActiveForTest() && !mgr.status().active,
+               "CamillaDspManager keeps m_routeTimer running while route is not yet ready");
+
+        CamillaRouteState readyRoute;
+        readyRoute.ready = true;
+        readyRoute.targetAvailable = true;
+        readyRoute.targetName = QStringLiteral("alsa_output.test-sink");
+        mgr.applyRouteStateForTest(readyRoute);
+        expect(!mgr.isRouteTimerActiveForTest()
+                   && mgr.status().active
+                   && mgr.status().stateString == QStringLiteral("running"),
+               "CamillaDspManager stops m_routeTimer once route becomes ready");
+
+        // Transient topology change re-arms m_routeTimer and stops again when ready
+        mgr.notifyRouteTopologyChangedForTest(pendingRoute);
+        expect(mgr.isRouteTimerActiveForTest() && !mgr.status().active,
+               "CamillaDspManager re-arms m_routeTimer when PipeWire topology reports a non-ready change");
+        mgr.applyRouteStateForTest(readyRoute);
+        expect(!mgr.isRouteTimerActiveForTest() && mgr.status().active,
+               "CamillaDspManager stops m_routeTimer again once re-armed route becomes ready");
+
+        // Module destroy / route loss while m_routeTimer is stopped still emits processError
+        CamillaRouteState lostRoute;
+        lostRoute.ready = false;
+        lostRoute.error = QStringLiteral("PipeWire DSP virtual devices were removed");
+        mgr.notifyRouteTopologyChangedForTest(lostRoute);
+        expect(!mgr.isRouteTimerActiveForTest()
+                   && !mgr.status().active
+                   && mgr.status().stateString == QStringLiteral("error")
+                   && capturedError.contains(QStringLiteral("virtual devices were removed")),
+               "CamillaDspManager detects PipeWire module destroy while m_routeTimer is stopped and emits processError");
+    }
+
+    // 2. WebSocket telemetry poll timer pauses while playback is paused and resumes with immediate pollTelemetry()
+    {
+        QTcpServer wsServer;
+        expect(wsServer.listen(QHostAddress::LocalHost, 0),
+               "Mock CamillaDSP WebSocket loopback server listens cleanly");
+
+        QList<QByteArray> receivedCmds;
+        QObject::connect(&wsServer, &QTcpServer::newConnection, &wsServer, [&]() {
+            while (QTcpSocket *sock = wsServer.nextPendingConnection()) {
+                auto buf = std::make_shared<QByteArray>();
+                auto upgraded = std::make_shared<bool>(false);
+                QObject::connect(sock, &QTcpSocket::readyRead, sock, [&, sock, buf, upgraded]() {
+                    buf->append(sock->readAll());
+                    if (!*upgraded) {
+                        const int hdrEnd = buf->indexOf("\r\n\r\n");
+                        if (hdrEnd < 0) return;
+                        const QByteArray hdrs = buf->left(hdrEnd);
+                        buf->remove(0, hdrEnd + 4);
+                        QByteArray clientKey;
+                        for (const QByteArray &line : hdrs.split('\n')) {
+                            if (line.toLower().startsWith("sec-websocket-key:")) {
+                                clientKey = line.mid(18).trimmed();
+                                break;
+                            }
+                        }
+                        const QByteArray accept = QCryptographicHash::hash(
+                            clientKey + QByteArrayLiteral("258EAFA5-E914-47DA-95CA-C5AB0DC85B11"),
+                            QCryptographicHash::Sha1).toBase64();
+                        const QByteArray resp = QByteArrayLiteral(
+                            "HTTP/1.1 101 Switching Protocols\r\n"
+                            "Upgrade: websocket\r\n"
+                            "Connection: Upgrade\r\n"
+                            "Sec-WebSocket-Accept: ") + accept + QByteArrayLiteral("\r\n\r\n");
+                        sock->write(resp);
+                        sock->flush();
+                        *upgraded = true;
+                    }
+                    uint8_t op = 0;
+                    QByteArray payload;
+                    while (CamillaDspManager::tryParseWebSocketFrame(*buf, &op, &payload)) {
+                        if (op == 0x1u) {
+                            receivedCmds.append(payload);
+                        }
+                    }
+                });
+            }
+        });
+
+        CamillaDspManager wsMgr;
+        wsMgr.setPollIntervalForTest(60);
+        wsMgr.setPlaybackActive(false);
+        wsMgr.connectWsToPortForTest(wsServer.serverPort());
+
+        expect(waitUntil([&]() { return wsMgr.status().wsConnected && receivedCmds.size() >= 3; }),
+               "CamillaDspManager completes WS handshake and performs one initial telemetry poll");
+        expect(!wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager keeps m_pollTimer stopped when playback and telemetry UI are inactive");
+
+        const int cmdsAfterHandshake = receivedCmds.size();
+        QElapsedTimer idleWait;
+        idleWait.start();
+        while (idleWait.elapsed() < 180) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        expect(receivedCmds.size() == cmdsAfterHandshake,
+               "CamillaDspManager sends zero periodic WS telemetry polls while paused");
+
+        // Resuming playback starts m_pollTimer and immediately polls telemetry
+        wsMgr.setPlaybackActive(true);
+        expect(wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager starts m_pollTimer when playback becomes active");
+        expect(waitUntil([&]() { return receivedCmds.size() >= cmdsAfterHandshake + 3; }, 500),
+               "CamillaDspManager triggers an immediate pollTelemetry() when playback resumes");
+
+        // Pausing stops m_pollTimer again
+        wsMgr.setPlaybackActive(false);
+        expect(!wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager stops m_pollTimer when playback pauses");
+
+        const int cmdsAfterPause = receivedCmds.size();
+        // DSP telemetry UI active also resumes m_pollTimer with immediate poll
+        wsMgr.setTelemetryUiActive(true);
+        expect(wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager starts m_pollTimer when DSP telemetry UI is active");
+        expect(waitUntil([&]() { return receivedCmds.size() >= cmdsAfterPause + 3; }, 500),
+               "CamillaDspManager triggers immediate pollTelemetry() when DSP telemetry UI opens");
+        wsMgr.setTelemetryUiActive(false);
+        expect(!wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager stops m_pollTimer when DSP telemetry UI closes while paused");
+
+        wsMgr.stop(true);
+    }
+
+    // 3. AudioOutputArbiter::notifyPlaybackState propagates playback state to CamillaDspManager
+    {
+        AudioOutputArbiter arbiter;
+        expect(!arbiter.camillaDsp()->isPlaybackActive(),
+               "AudioOutputArbiter starts with CamillaDspManager playback inactive");
+        arbiter.notifyPlaybackState(true);
+        expect(arbiter.camillaDsp()->isPlaybackActive(),
+               "AudioOutputArbiter::notifyPlaybackState(true) enables CamillaDspManager playback state");
+        arbiter.notifyPlaybackState(false);
+        expect(!arbiter.camillaDsp()->isPlaybackActive(),
+               "AudioOutputArbiter::notifyPlaybackState(false) pauses CamillaDspManager playback state");
+    }
+}
+
+void testHubClientWatchdogIdleAndTrafficReset() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-watchdog-idle-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (watchdog idle/traffic) listens cleanly");
+
+    int pingCount = 0;
+    int echoCount = 0;
+    QPointer<QLocalSocket> activeServerSock;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            activeServerSock = c;
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject result{{QStringLiteral("ok"), true}};
+                    if (method == QStringLiteral("hub.ping")) {
+                        ++pingCount;
+                        result.insert(QStringLiteral("version"), QStringLiteral("0.6.0-test"));
+                        result.insert(QStringLiteral("itemCount"), 1);
+                        result.insert(QStringLiteral("pendingThumbs"), 0);
+                    } else if (method == QStringLiteral("test.echo")) {
+                        ++echoCount;
+                    }
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+    client.setPingTimeoutForTest(250);
+    client.setWatchdogIntervalForTest(140);
+
+    client.ping();
+    expect(waitUntil([&]() { return client.connected(); }),
+           "HubClient connects and enters Ready state for watchdog idle/traffic test");
+    expect(client.isWatchdogTimerActiveForTest(),
+           "HubClient starts m_watchdogTimer when active and Ready");
+
+    // 1. Active RPC traffic resets m_watchdogTimer so no redundant hub.ping fires during steady RPC responses
+    const int pingsBeforeTraffic = pingCount;
+    for (int i = 0; i < 5; ++i) {
+        int expectedEcho = echoCount + 1;
+        client.callRpcRawForTest(QStringLiteral("test.echo"), {}, 500, [](bool, const QVariantMap &) {});
+        expect(waitUntil([&]() { return echoCount >= expectedEcho; }, 500),
+               "HubClient receives active RPC response during watchdog traffic-reset window");
+        QElapsedTimer step;
+        step.start();
+        while (step.elapsed() < 55) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+    }
+    expect(pingCount == pingsBeforeTraffic,
+           "HubClient resets m_watchdogTimer on RPC responses and avoids redundant hub.ping during active traffic");
+
+    // 2. setBackgroundIdle(true) pauses m_watchdogTimer with zero hub.ping wakeups over multiple intervals
+    client.setBackgroundIdle(true);
+    expect(!client.isWatchdogTimerActiveForTest(),
+           "HubClient::setBackgroundIdle(true) stops m_watchdogTimer");
+    const int pingsWhileIdleStart = pingCount;
+    QElapsedTimer idleTimer;
+    idleTimer.start();
+    while (idleTimer.elapsed() < 340) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(pingCount == pingsWhileIdleStart,
+           "HubClient sends zero watchdog hub.ping RPCs while background-idle");
+
+    // 3. QLocalSocket::disconnected still reconnects while background-idle, keeping m_watchdogTimer paused
+    if (activeServerSock) activeServerSock->abort();
+    expect(waitUntil([&]() { return !client.connected(); }, 1000),
+           "HubClient detects QLocalSocket::disconnected while background-idle");
+    expect(waitUntil([&]() { return client.connected(); }, 3000),
+           "HubClient preserves QLocalSocket::disconnected auto-reconnect while background-idle");
+    expect(!client.isWatchdogTimerActiveForTest(),
+           "HubClient keeps m_watchdogTimer stopped after reconnecting while still background-idle");
+
+    // 4. setBackgroundIdle(false) restarts m_watchdogTimer and sends one immediate liveness ping
+    const int pingsBeforeResume = pingCount;
+    client.setBackgroundIdle(false);
+    expect(client.isWatchdogTimerActiveForTest(),
+           "HubClient::setBackgroundIdle(false) restarts m_watchdogTimer");
+    expect(waitUntil([&]() { return pingCount >= pingsBeforeResume + 1; }, 1000),
+           "HubClient::setBackgroundIdle(false) triggers one immediate liveness hub.ping on resume");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -3364,6 +3771,7 @@ int main(int argc, char *argv[]) {
     testVulkanTelemetryVramMath();
     testDirectHdrInterpolationFallback();
     testDirectHdrLaunchArgsArgumentInjection();
+    testDirectHdrLowVramDegradation();
     testPipeWireBs1770Lufs();
     testPipeWireDeferredAsyncProbing();
     testBatch6ThumbDrainAtomicSortPreParseDropAndHwdec();
@@ -3372,5 +3780,7 @@ int main(int argc, char *argv[]) {
     testVulkanWsiValidationAndFallbackGuards();
     testTicketAudioPlayerLazyBackendInit();
     testQueueShuffleTraversalPolicy();
+    testCamillaDspTimerGating();
+    testHubClientWatchdogIdleAndTrafficReset();
     return g_failures == 0 ? 0 : 1;
 }

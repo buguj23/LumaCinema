@@ -2,12 +2,10 @@ pragma ComponentBehavior: Bound
 import QtQuick
 import LumaCinema
 
-// In-Player Live TV Channel Switcher Glass Drawer with inline search & group filter
-GlassIsland {
+// In-Player Live TV Channel Switcher Bento Drawer with inline search & group filter
+BentoDrawerFrame {
     id: drawer
-    width: 340
-    height: Math.min(520, Math.min(parent ? Math.max(240, parent.height - 178) : 480, Math.max(220, filteredChannels.length * 42 + 140)))
-    radius: 16
+    height: Math.min(520, Math.min(maxDrawerHeight, Math.max(220, filteredChannels.length * 42 + 140)))
 
     property string searchQuery: ""
     property string selectedGroup: "全部"

@@ -1236,6 +1236,7 @@ async fn handle_mcp_jsonrpc(
                         match tokio::task::spawn_blocking(move || {
                             let report = scanner::scan_directory(&db_c, &p, &td);
                             let total = db_c.item_count();
+                            crate::api::reclaim_idle_memory(&db_c);
                             (report, total)
                         })
                         .await

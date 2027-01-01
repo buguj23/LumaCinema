@@ -10,6 +10,8 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QString>
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 
 namespace luma {
@@ -68,6 +70,29 @@ struct ProcessTelemetry {
     int qmlErrorCount = 0;
 
     QJsonObject toJson() const;
+};
+
+// Thread-safe one-shot cold-start latency latch (written from QQuickWindow::frameSwapped
+// on the scene-graph render thread and read from GUI/diagnostics threads).
+class StartupLatencyLatch {
+public:
+    bool latchOnce(int64_t elapsedMs) noexcept {
+        if (elapsedMs < 0) return false;
+        int64_t expected = -1;
+        return m_latchedMs.compare_exchange_strong(expected, elapsedMs, std::memory_order_acq_rel);
+    }
+
+    bool isLatched() const noexcept {
+        return m_latchedMs.load(std::memory_order_acquire) >= 0;
+    }
+
+    int64_t valueOr(int64_t fallbackElapsedMs) const noexcept {
+        const int64_t latched = m_latchedMs.load(std::memory_order_acquire);
+        return latched >= 0 ? latched : std::max<int64_t>(0, fallbackElapsedMs);
+    }
+
+private:
+    std::atomic<int64_t> m_latchedMs{-1};
 };
 
 struct PipelineInvariants {

@@ -389,7 +389,10 @@ fn is_bitdepth_badge(s: &str) -> bool {
     matches!(s.to_ascii_uppercase().as_str(), "10-BIT" | "12-BIT")
 }
 
-const READ_POOL_SIZE: usize = 4;
+const READ_POOL_SIZE: usize = 2;
+const WRITE_CACHE_SIZE_KIB: i64 = -8000; // 8 MiB private page cache for writer
+const READ_CACHE_SIZE_KIB: i64 = -4000; // 4 MiB private page cache per reader/slow_reader
+const MMAP_SIZE_BYTES: i64 = 33_554_432; // 32 MiB shared OS page cache mmap
 const SCHEMA_VERSION: i64 = 10;
 pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
 
@@ -618,6 +621,36 @@ impl LibraryDb {
         conn.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);")
     }
 
+    /// Best-effort non-blocking SQLite memory shrink across the write connection, read pool,
+    /// and isolated `slow_reader`. Active queries holding a mutex are skipped so foreground
+    /// reads and background writes are never stalled.
+    pub fn shrink_memory(&self) -> usize {
+        let try_shrink = |mutex: &Mutex<Connection>, role: &str| -> bool {
+            let guard = match mutex.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => recover_poisoned_conn(p, role),
+                Err(std::sync::TryLockError::WouldBlock) => return false,
+            };
+            guard.execute_batch("PRAGMA shrink_memory;").is_ok()
+        };
+
+        let mut shrunk = 0usize;
+        if try_shrink(&self.conn, "writer") {
+            shrunk += 1;
+        }
+        for reader in self.read_pool.iter() {
+            if try_shrink(reader, "reader") {
+                shrunk += 1;
+            }
+        }
+        if let Some(sr) = self.slow_reader.as_ref()
+            && try_shrink(sr, "slow_reader")
+        {
+            shrunk += 1;
+        }
+        shrunk
+    }
+
     #[cfg(test)]
     pub fn with_secret_store(mut self, store: Arc<dyn SecretStore>) -> Self {
         self.secret_store = store;
@@ -685,8 +718,8 @@ impl LibraryDb {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "busy_timeout", 5000)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
-        conn.pragma_update(None, "cache_size", -32000)?; // 32MB page cache
-        conn.pragma_update(None, "mmap_size", 134217728i64)?; // 128MB mmap
+        conn.pragma_update(None, "cache_size", WRITE_CACHE_SIZE_KIB)?;
+        conn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES)?;
 
         #[cfg(unix)]
         if db_path != Path::new(":memory:") {
@@ -1217,8 +1250,8 @@ impl LibraryDb {
                 let _ = rconn.pragma_update(None, "query_only", "ON");
                 let _ = rconn.pragma_update(None, "busy_timeout", 5000);
                 let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
-                let _ = rconn.pragma_update(None, "cache_size", -16000);
-                let _ = rconn.pragma_update(None, "mmap_size", 134217728i64);
+                let _ = rconn.pragma_update(None, "cache_size", READ_CACHE_SIZE_KIB);
+                let _ = rconn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES);
             };
             for _ in 0..READ_POOL_SIZE {
                 if let Ok(rconn) = Connection::open_with_flags(db_path, ro_flags) {
@@ -1556,6 +1589,41 @@ impl LibraryDb {
         Ok(deleted)
     }
 
+    /// Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at`
+    /// has not advanced since Phase 1, and clean up orphaned subtitle rows for deleted items.
+    fn delete_confirmed_stale_media(
+        &self,
+        stale_items: &[(i64, String, String)],
+    ) -> rusqlite::Result<usize> {
+        if stale_items.is_empty() {
+            return Ok(0);
+        }
+        let mut pruned = 0usize;
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        {
+            let mut del_media =
+                tx.prepare_cached("DELETE FROM media_items WHERE id = ?1 AND updated_at <= ?2")?;
+            let mut del_cues =
+                tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
+            let mut del_state =
+                tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
+            for (id, path, snapshot_updated_at) in stale_items {
+                let deleted = del_media.execute(params![id, snapshot_updated_at])?;
+                if deleted > 0 {
+                    pruned += deleted;
+                    del_cues.execute(params![path])?;
+                    del_state.execute(params![path])?;
+                }
+            }
+        }
+        tx.commit()?;
+        if pruned > 0 {
+            self.refresh_cached_item_count_with(&conn);
+        }
+        Ok(pruned)
+    }
+
     /// Prune deleted ghost records under `folder_root` after a complete chunked scan,
     /// preserving virtual CUE track paths in `seen_virtual_paths` and enforcing the zero-media anti-wipe guard.
     pub fn prune_ghost_media_under_folder(
@@ -1564,60 +1632,78 @@ impl LibraryDb {
         seen_virtual_paths: &HashSet<String>,
         discovered_count: usize,
     ) -> rusqlite::Result<usize> {
+        self.prune_ghost_media_under_folder_with_exists(
+            folder_root,
+            seen_virtual_paths,
+            discovered_count,
+            |p| p.exists(),
+        )
+    }
+
+    fn prune_ghost_media_under_folder_with_exists<F>(
+        &self,
+        folder_root: &str,
+        seen_virtual_paths: &HashSet<String>,
+        discovered_count: usize,
+        mut path_exists: F,
+    ) -> rusqlite::Result<usize>
+    where
+        F: FnMut(&Path) -> bool,
+    {
         let norm_root = folder_root.trim().trim_end_matches('/');
         if is_forbidden_scan_root(norm_root) {
             return Ok(0);
         }
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
-        let mut candidates: Vec<(i64, String)> = Vec::new();
-        {
-            let mut q = tx.prepare(
-                "SELECT id, path FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+
+        // Phase 1 (short writer lock): snapshot candidate `(id, path, updated_at)` rows under
+        // `folder_root`, then release `lock_conn` BEFORE any filesystem existence checks.
+        let (total_candidates, unseen_candidates) = {
+            let conn = self.lock_conn();
+            let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
+            let mut total_candidates = 0usize;
+            let mut unseen_candidates: Vec<(i64, String, String)> = Vec::new();
+            let mut q = conn.prepare(
+                "SELECT id, path, updated_at FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
             )?;
             let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
-                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
             })?;
             for row in rows {
-                candidates.push(row?);
+                let (id, path, updated_at) = row?;
+                total_candidates += 1;
+                if !seen_virtual_paths.contains(&path) {
+                    unseen_candidates.push((id, path, updated_at));
+                }
             }
-        }
+            (total_candidates, unseen_candidates)
+        };
 
-        if discovered_count == 0 && !candidates.is_empty() {
-            eprintln!(
-                "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
-                candidates.len(),
-                norm_root
-            );
-            tx.commit()?;
+        // Phase 2 (off-lock): run BE-01 anti-wipe guard and check filesystem existence without holding `lock_conn`.
+        if total_candidates == 0 {
             return Ok(0);
         }
 
-        let mut stale_items: Vec<(i64, String)> = Vec::new();
-        for (id, path) in candidates {
-            if !seen_virtual_paths.contains(&path) && !Path::new(&path).exists() {
-                stale_items.push((id, path));
+        if discovered_count == 0 && total_candidates > 0 {
+            eprintln!(
+                "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
+                total_candidates, norm_root
+            );
+            return Ok(0);
+        }
+
+        let mut stale_items: Vec<(i64, String, String)> = Vec::new();
+        for (id, path, updated_at) in unseen_candidates {
+            if !path_exists(Path::new(&path)) {
+                stale_items.push((id, path, updated_at));
             }
         }
-        let pruned = stale_items.len();
-        if !stale_items.is_empty() {
-            let mut del_media = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
-            let mut del_cues =
-                tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
-            let mut del_state =
-                tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
-            for (id, path) in stale_items {
-                del_media.execute(params![id])?;
-                del_cues.execute(params![&path])?;
-                del_state.execute(params![&path])?;
-            }
-        }
-        tx.commit()?;
-        if pruned > 0 {
-            self.refresh_cached_item_count_with(&conn);
-        }
-        Ok(pruned)
+
+        // Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at` has not advanced.
+        self.delete_confirmed_stale_media(&stale_items)
     }
 
     /// Like `batch_sync_folder`, but callers can disable ghost pruning when directory traversal
@@ -1629,72 +1715,91 @@ impl LibraryDb {
         items: &[MediaItem],
         allow_prune_ghosts: bool,
     ) -> rusqlite::Result<(usize, usize)> {
+        self.batch_sync_folder_with_prune_with_exists(folder_root, items, allow_prune_ghosts, |p| {
+            p.exists()
+        })
+    }
+
+    #[cfg(test)]
+    fn batch_sync_folder_with_prune_with_exists<F>(
+        &self,
+        folder_root: &str,
+        items: &[MediaItem],
+        allow_prune_ghosts: bool,
+        mut path_exists: F,
+    ) -> rusqlite::Result<(usize, usize)>
+    where
+        F: FnMut(&Path) -> bool,
+    {
         let norm_root = folder_root.trim().trim_end_matches('/');
         if is_forbidden_scan_root(norm_root) {
             eprintln!("[luma-hub] Refusing to sync forbidden or empty scan root: '{folder_root}'");
             return Ok((0, 0));
         }
 
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let seen = Self::upsert_media_items_tx(&tx, norm_root, items)?;
+        // Phase 1 (short writer lock): upsert discovered items and snapshot unseen prune candidates
+        // with their `updated_at` timestamps, then commit and release `lock_conn` BEFORE any disk I/O.
+        let (total_candidates, unseen_candidates) = {
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            let seen = Self::upsert_media_items_tx(&tx, norm_root, items)?;
 
-        let mut stale_items: Vec<(i64, String)> = Vec::new();
-        if allow_prune_ghosts {
-            // Prune deleted / moved ghost files under this folder_root AND any previously scanned
-            // subdirectories using index-backed binary range `path >= "{norm}/" AND path < "{norm}0"`.
-            let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
-            let mut candidates: Vec<(i64, String)> = Vec::new();
-            {
+            let mut total_candidates = 0usize;
+            let mut unseen_candidates: Vec<(i64, String, String)> = Vec::new();
+            if allow_prune_ghosts {
+                // Prune deleted / moved ghost files under this folder_root AND any previously scanned
+                // subdirectories using index-backed binary range `path >= "{norm}/" AND path < "{norm}0"`.
+                let (prefix_lo, prefix_hi) = path_prefix_range(norm_root);
                 let mut q = tx.prepare(
-                    "SELECT id, path FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
+                    "SELECT id, path, updated_at FROM media_items WHERE folder_root = ?1 OR (path >= ?2 AND path < ?3)",
                 )?;
                 let rows = q.query_map(params![norm_root, prefix_lo, prefix_hi], |r| {
-                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
                 })?;
                 for row in rows {
-                    candidates.push(row?);
-                }
-            }
-
-            // Anti-wipe guard (BE-01): refuse to wipe a previously populated library whenever 0 supported
-            // media files are discovered — whether the root is unmounted/missing, completely empty, or
-            // contains only non-media files (e.g. README.txt, .nomedia) or empty nested mountpoints.
-            let allow_prune = if items.is_empty() && !candidates.is_empty() {
-                eprintln!(
-                    "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
-                    candidates.len(),
-                    norm_root
-                );
-                false
-            } else {
-                true
-            };
-
-            if allow_prune {
-                for (id, path) in candidates {
-                    if !seen.contains(&path) && !Path::new(&path).exists() {
-                        stale_items.push((id, path));
+                    let (id, path, updated_at) = row?;
+                    total_candidates += 1;
+                    if !seen.contains(&path) {
+                        unseen_candidates.push((id, path, updated_at));
                     }
                 }
             }
+
+            tx.commit()?;
+            self.refresh_cached_item_count_with(&conn);
+            (total_candidates, unseen_candidates)
+        };
+
+        // Phase 2 (off-lock): run BE-01 anti-wipe guard and check filesystem existence without holding `lock_conn`.
+        if !allow_prune_ghosts || total_candidates == 0 {
+            return Ok((items.len(), 0));
         }
-        let pruned = stale_items.len();
-        if !stale_items.is_empty() {
-            let mut del_media = tx.prepare_cached("DELETE FROM media_items WHERE id = ?1")?;
-            let mut del_cues =
-                tx.prepare_cached("DELETE FROM subtitle_cues WHERE media_path = ?1")?;
-            let mut del_state =
-                tx.prepare_cached("DELETE FROM subtitle_index_state WHERE media_path = ?1")?;
-            for (id, path) in stale_items {
-                del_media.execute(params![id])?;
-                del_cues.execute(params![&path])?;
-                del_state.execute(params![&path])?;
+
+        // Anti-wipe guard (BE-01): refuse to wipe a previously populated library whenever 0 supported
+        // media files are discovered — whether the root is unmounted/missing, completely empty, or
+        // contains only non-media files (e.g. README.txt, .nomedia) or empty nested mountpoints.
+        if items.is_empty() && total_candidates > 0 {
+            eprintln!(
+                "[luma-hub] Refusing to prune {} items from {} when 0 supported media files were discovered (preserving library and user state)",
+                total_candidates, norm_root
+            );
+            return Ok((0, 0));
+        }
+
+        let mut stale_items: Vec<(i64, String, String)> = Vec::new();
+        for (id, path, updated_at) in unseen_candidates {
+            if !path_exists(Path::new(&path)) {
+                stale_items.push((id, path, updated_at));
             }
         }
 
-        tx.commit()?;
-        self.refresh_cached_item_count_with(&conn);
+        // Phase 3 (short writer lock): delete only confirmed stale rows whose `updated_at`
+        // has not advanced since Phase 1, and clean up orphaned subtitle rows for deleted items.
+        let pruned = self.delete_confirmed_stale_media(&stale_items)?;
         Ok((items.len(), pruned))
     }
 
@@ -1833,35 +1938,54 @@ impl LibraryDb {
         }
         let ac_str = accent_color.unwrap_or("");
         let hue = oklab_spectrum_key(ac_str);
-        let conn = self.lock_conn();
-        let affected = conn.execute(
-            "UPDATE media_items SET poster_path = ?2, backdrop_path = ?2, accent_color = CASE WHEN ?3 != '' THEN ?3 ELSE accent_color END, oklab_hue = CASE WHEN ?3 != '' THEN ?4 ELSE oklab_hue END WHERE path = ?1",
-            params![&clean, still_path, ac_str, hue],
-        )?;
-        if affected == 0 && Path::new(&clean).is_file() {
-            let title = Path::new(&clean)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&clean);
-            let ext = Path::new(&clean)
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("mkv")
-                .to_ascii_lowercase();
-            let fname = Path::new(&clean)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let size_bytes = std::fs::metadata(&clean)
-                .map(|m| m.len() as i64)
-                .unwrap_or(0);
-            let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        // Fast path: update existing row under a short writer lock with zero filesystem syscalls.
+        let affected = {
+            let conn = self.lock_conn();
             conn.execute(
-                "INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, oklab_hue, source_id, is_extra, file_name, updated_at) VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, ?9, 0, 0, ?7, ?8)",
-                params![&clean, title, ext, size_bytes, still_path, ac_str, fname, now, hue],
-            )?;
+                "UPDATE media_items SET poster_path = ?2, backdrop_path = ?2, accent_color = CASE WHEN ?3 != '' THEN ?3 ELSE accent_color END, oklab_hue = CASE WHEN ?3 != '' THEN ?4 ELSE oklab_hue END WHERE path = ?1",
+                params![&clean, still_path, ac_str, hue],
+            )?
+        };
+        if affected > 0 {
+            return Ok(());
         }
+
+        // Unscanned local file path: run filesystem checks off-lock before re-acquiring `lock_conn`.
+        if !Path::new(&clean).is_file() {
+            return Ok(());
+        }
+        let title = Path::new(&clean)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&clean);
+        let ext = Path::new(&clean)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mkv")
+            .to_ascii_lowercase();
+        let fname = Path::new(&clean)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let size_bytes = std::fs::metadata(&clean)
+            .map(|m| m.len() as i64)
+            .unwrap_or(0);
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+        let conn = self.lock_conn();
+        conn.execute(
+            r#"
+            INSERT INTO media_items (path, title, container, badges_json, size_bytes, folder_root, poster_path, backdrop_path, accent_color, oklab_hue, source_id, is_extra, file_name, updated_at)
+            VALUES (?1, ?2, ?3, '[]', ?4, '', ?5, ?5, ?6, ?9, 0, 0, ?7, ?8)
+            ON CONFLICT(path) DO UPDATE SET
+                poster_path = excluded.poster_path,
+                backdrop_path = excluded.backdrop_path,
+                accent_color = CASE WHEN excluded.accent_color != '' THEN excluded.accent_color ELSE media_items.accent_color END,
+                oklab_hue = CASE WHEN excluded.accent_color != '' THEN excluded.oklab_hue ELSE media_items.oklab_hue END
+            "#,
+            params![&clean, title, ext, size_bytes, still_path, ac_str, fname, now, hue],
+        )?;
         Ok(())
     }
 
@@ -1916,6 +2040,20 @@ impl LibraryDb {
         if clean.is_empty() {
             return Ok(());
         }
+        // Read file size and mtime off-lock before acquiring `lock_conn`.
+        let file_meta = if Path::new(&clean).is_file() {
+            std::fs::metadata(&clean).ok().map(|meta| {
+                let mtime_sec = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (meta.len() as i64, mtime_sec)
+            })
+        } else {
+            None
+        };
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
         if let Some(pp) = poster_path.filter(|s| !s.is_empty()) {
@@ -1924,18 +2062,10 @@ impl LibraryDb {
                 params![&clean, pp],
             )?;
         }
-        if Path::new(&clean).is_file()
-            && let Ok(meta) = std::fs::metadata(&clean)
-        {
-            let mtime_sec = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
+        if let Some((size_bytes, mtime_sec)) = file_meta {
             let _ = tx.execute(
                 "UPDATE media_items SET size_bytes = CASE WHEN size_bytes <= 0 THEN ?2 ELSE size_bytes END, mtime_sec = CASE WHEN mtime_sec <= 0 THEN ?3 ELSE mtime_sec END WHERE path = ?1",
-                params![&clean, meta.len() as i64, mtime_sec],
+                params![&clean, size_bytes, mtime_sec],
             );
         }
         // Clean legacy raw-extension titles (e.g. "Chou Kaguya-hime!.mkv" -> "Chou Kaguya-hime!")
@@ -2562,18 +2692,6 @@ impl LibraryDb {
             return Ok(());
         }
 
-        let conn = self.lock_conn();
-        let is_iptv: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM iptv_channels WHERE url = ?1 OR url = ?2",
-                params![path, &clean_path],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        if is_iptv > 0 {
-            return Ok(());
-        }
-
         // Periodic progress saves never auto-mark watched; only real EOF (completed=true)
         // or explicit watched actions flip is_watched. Clamp resume_sec to 0.0 only at
         // completed EOF or within the final 1% AND final 1.0s of playback.
@@ -2585,10 +2703,24 @@ impl LibraryDb {
         } else {
             position.max(0.0)
         };
-
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        let affected = conn.execute(
-            r#"
+
+        // Fast path: check IPTV and update existing row under a short writer lock with zero FS syscalls.
+        let affected = {
+            let conn = self.lock_conn();
+            let is_iptv: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM iptv_channels WHERE url = ?1 OR url = ?2",
+                    params![path, &clean_path],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            if is_iptv > 0 {
+                return Ok(());
+            }
+
+            conn.execute(
+                r#"
             UPDATE media_items
             SET resume_sec = ?2,
                 duration_sec = ?3,
@@ -2597,77 +2729,96 @@ impl LibraryDb {
                 is_watched = CASE WHEN ?6 = 1 THEN 1 ELSE is_watched END
             WHERE path = ?1
             "#,
-            params![
-                &clean_path,
-                stored_pos,
-                duration,
-                now,
-                source_id,
-                if finished { 1 } else { 0 }
-            ],
-        )?;
-        if affected == 0 {
-            let ext = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("mkv")
-                .to_ascii_lowercase();
-            let raw_title = if title.is_empty() {
-                Path::new(&clean_path)
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(&clean_path)
-            } else {
-                title
-            };
-            // Strip raw file extension (e.g. "Chou Kaguya-hime!.mkv" -> "Chou Kaguya-hime!") for clean Hero & cards
-            let ext_suffix = format!(".{ext}");
-            let clean_title = if !ext.is_empty()
-                && raw_title.to_ascii_lowercase().ends_with(&ext_suffix)
-                && raw_title.len() > ext_suffix.len()
-            {
-                &raw_title[..raw_title.len() - ext_suffix.len()]
-            } else {
-                raw_title
-            };
-            let is_remote = source_id > 0
-                || clean_path.starts_with("http://")
-                || clean_path.starts_with("https://");
-            let folder_root = if is_remote { "__remote__" } else { "" };
-            let size_bytes = if !is_remote {
-                std::fs::metadata(&clean_path)
-                    .map(|m| m.len() as i64)
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            let fname = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            conn.execute(
-                r#"
-                INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, is_watched, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_extra, file_name, updated_at)
-                VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?9, '', '', ?10, 0, ?11, ?8)
-                "#,
                 params![
                     &clean_path,
-                    clean_title,
-                    ext,
-                    size_bytes,
                     stored_pos,
                     duration,
-                    if finished { 1 } else { 0 },
-                    now,
-                    folder_root,
+                    &now,
                     source_id,
-                    fname
+                    if finished { 1 } else { 0 }
                 ],
-            )?;
-            if !is_remote {
-                self.cached_item_count.fetch_add(1, Ordering::Relaxed);
-            }
+            )?
+        };
+        if affected > 0 {
+            return Ok(());
+        }
+
+        // Unscanned item: inspect local file metadata off-lock before re-acquiring `lock_conn`.
+        let ext = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("mkv")
+            .to_ascii_lowercase();
+        let raw_title = if title.is_empty() {
+            Path::new(&clean_path)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&clean_path)
+        } else {
+            title
+        };
+        // Strip raw file extension (e.g. "Chou Kaguya-hime!.mkv" -> "Chou Kaguya-hime!") for clean Hero & cards
+        let ext_suffix = format!(".{ext}");
+        let clean_title = if !ext.is_empty()
+            && raw_title.to_ascii_lowercase().ends_with(&ext_suffix)
+            && raw_title.len() > ext_suffix.len()
+        {
+            &raw_title[..raw_title.len() - ext_suffix.len()]
+        } else {
+            raw_title
+        };
+        let is_remote = source_id > 0
+            || clean_path.starts_with("http://")
+            || clean_path.starts_with("https://");
+        let folder_root = if is_remote { "__remote__" } else { "" };
+        let size_bytes = if !is_remote {
+            std::fs::metadata(&clean_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        let fname = Path::new(clean_path.split('?').next().unwrap_or(&clean_path))
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+
+        let conn = self.lock_conn();
+        let existed: bool = conn
+            .query_row(
+                "SELECT 1 FROM media_items WHERE path = ?1 LIMIT 1",
+                params![&clean_path],
+                |_| Ok(true),
+            )
+            .unwrap_or(false);
+        conn.execute(
+            r#"
+            INSERT INTO media_items (path, title, container, badges_json, size_bytes, resume_sec, duration_sec, is_watched, last_played_at, folder_root, poster_path, backdrop_path, source_id, is_extra, file_name, updated_at)
+            VALUES (?1, ?2, ?3, '[]', ?4, ?5, ?6, ?7, ?8, ?9, '', '', ?10, 0, ?11, ?8)
+            ON CONFLICT(path) DO UPDATE SET
+                resume_sec = excluded.resume_sec,
+                duration_sec = excluded.duration_sec,
+                last_played_at = excluded.last_played_at,
+                source_id = CASE WHEN excluded.source_id > 0 THEN excluded.source_id ELSE media_items.source_id END,
+                is_watched = CASE WHEN excluded.is_watched = 1 THEN 1 ELSE media_items.is_watched END
+            "#,
+            params![
+                &clean_path,
+                clean_title,
+                ext,
+                size_bytes,
+                stored_pos,
+                duration,
+                if finished { 1 } else { 0 },
+                &now,
+                folder_root,
+                source_id,
+                fname
+            ],
+        )?;
+        if !existed && !is_remote {
+            self.cached_item_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -5430,7 +5581,32 @@ mod tests {
             std::env::temp_dir().join(format!("luma-wal-read-pool-{}.db", std::process::id()));
         cleanup_db(&path);
         let db = LibraryDb::open(&path).unwrap();
+        assert_eq!(READ_POOL_SIZE, 2);
         assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
+
+        // Verify bounded per-connection cache_size and mmap_size pragmas
+        {
+            let wconn = db.lock_conn();
+            let w_cache: i64 = wconn
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            let w_mmap: i64 = wconn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(w_cache, WRITE_CACHE_SIZE_KIB);
+            assert_eq!(w_mmap, MMAP_SIZE_BYTES);
+        }
+        {
+            let rconn = db.lock_reader();
+            let r_cache: i64 = rconn
+                .pragma_query_value(None, "cache_size", |r| r.get(0))
+                .unwrap();
+            let r_mmap: i64 = rconn
+                .pragma_query_value(None, "mmap_size", |r| r.get(0))
+                .unwrap();
+            assert_eq!(r_cache, READ_CACHE_SIZE_KIB);
+            assert_eq!(r_mmap, MMAP_SIZE_BYTES);
+        }
 
         db.set_setting("themePreference", "dark").unwrap();
         // Hold the writer mutex exclusively; reads via the WAL read pool MUST still succeed immediately!
@@ -5442,6 +5618,26 @@ mod tests {
         );
         assert_eq!(db.item_count(), 0);
         drop(_writer_guard);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn shrink_memory_sweeps_idle_connections_and_skips_contended_locks() {
+        let (db, path) = temp_db("shrink_memory_nonblocking");
+        // File-backed DB has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+        assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE + 1);
+
+        // Hold the writer lock: shrink_memory must NOT block and should still shrink all 3 readers
+        let _writer_guard = db.lock_conn();
+        assert_eq!(db.shrink_memory(), READ_POOL_SIZE + 1);
+        drop(_writer_guard);
+
+        // Hold slow_reader as well: writer + fast readers still shrink without blocking
+        let _slow_guard = db.lock_slow_reader();
+        assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE);
+        drop(_slow_guard);
 
         drop(db);
         cleanup_db(&path);
@@ -7120,6 +7316,483 @@ mod tests {
                 .unwrap()
                 .contains_key(kept_path)
         );
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    #[ignore = "benchmark harness for writer lock contention during batch_sync_folder"]
+    fn bench_batch_sync_folder_writer_lock_contention() {
+        use std::sync::atomic::AtomicBool;
+        use std::time::{Duration, Instant};
+
+        let (db, db_path) = temp_db("bench_off_lock");
+        let root = std::env::temp_dir().join(format!("luma_bench_off_lock_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = root.to_string_lossy().to_string();
+
+        // Seed 2,000 real files so Path::exists() runs 2,000 real stat() syscalls per sync
+        // without pruning them across iterations.
+        let kept_path = root.join("kept_anchor.mkv");
+        std::fs::write(&kept_path, b"anchor").unwrap();
+        let kept_str = kept_path.to_string_lossy().to_string();
+
+        let mut seed_items = Vec::with_capacity(2001);
+        seed_items.push(MediaItem {
+            path: kept_str.clone(),
+            title: "Anchor".into(),
+            container: "mkv".into(),
+            size_bytes: 6,
+            folder_root: root_str.clone(),
+            ..Default::default()
+        });
+        for i in 0..2000 {
+            let p = root.join(format!("unseen_{i:04}.mkv"));
+            std::fs::write(&p, b"x").unwrap();
+            seed_items.push(MediaItem {
+                path: p.to_string_lossy().to_string(),
+                title: format!("Unseen {i}"),
+                container: "mkv".into(),
+                size_bytes: 1,
+                folder_root: root_str.clone(),
+                ..Default::default()
+            });
+        }
+        db.batch_sync_folder(&root_str, &seed_items).unwrap();
+
+        let anchor_only = vec![seed_items[0].clone()];
+        let stop = Arc::new(AtomicBool::new(false));
+        let db_writer = db.clone();
+        let stop_writer = stop.clone();
+        let kept_for_writer = kept_str.clone();
+
+        let writer_handle = std::thread::spawn(move || {
+            let mut latencies_us = Vec::with_capacity(4096);
+            let mut pos = 10.0;
+            while !stop_writer.load(Ordering::Relaxed) {
+                let t0 = Instant::now();
+                db_writer
+                    .save_progress(&kept_for_writer, "Anchor", pos, 3600.0, 0, false)
+                    .unwrap();
+                latencies_us.push(t0.elapsed().as_micros() as u64);
+                pos += 1.0;
+                std::thread::sleep(Duration::from_micros(200));
+            }
+            latencies_us
+        });
+
+        // Give writer thread a moment to warm up
+        std::thread::sleep(Duration::from_millis(5));
+
+        let mut sync_durations_us = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let t0 = Instant::now();
+            let (_synced, pruned) = db.batch_sync_folder(&root_str, &anchor_only).unwrap();
+            sync_durations_us.push(t0.elapsed().as_micros() as u64);
+            assert_eq!(pruned, 0);
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        let mut writer_latencies = writer_handle.join().unwrap();
+        writer_latencies.sort_unstable();
+        sync_durations_us.sort_unstable();
+
+        let pct = |v: &[u64], p: f64| -> u64 {
+            if v.is_empty() {
+                return 0;
+            }
+            let idx = ((v.len() as f64 - 1.0) * p).round() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+
+        eprintln!(
+            "BENCH_RESULT samples={} sync_p50_us={} sync_p95_us={} save_progress_p50_us={} save_progress_p95_us={} save_progress_max_us={}",
+            writer_latencies.len(),
+            pct(&sync_durations_us, 0.50),
+            pct(&sync_durations_us, 0.95),
+            pct(&writer_latencies, 0.50),
+            pct(&writer_latencies, 0.95),
+            writer_latencies.last().copied().unwrap_or(0),
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+        drop(db);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn batch_sync_folder_releases_writer_lock_during_slow_fs_checks() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let (db, path) = temp_db("off_lock_sync_concurrency");
+        let root = "/vault_slow_nas";
+        let kept_path = format!("{root}/kept.mkv");
+        let unseen_path = format!("{root}/unseen.mkv");
+        let mk_item = |p: &str, title: &str| MediaItem {
+            path: p.to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 1024,
+            folder_root: root.to_string(),
+            ..Default::default()
+        };
+        db.batch_sync_folder(
+            root,
+            &[mk_item(&kept_path, "Kept"), mk_item(&unseen_path, "Unseen")],
+        )
+        .unwrap();
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let db_sync = db.clone();
+        let kept_clone = kept_path.clone();
+
+        let sync_thread = std::thread::spawn(move || {
+            let mut signaled = false;
+            db_sync.batch_sync_folder_with_prune_with_exists(
+                root,
+                &[mk_item(&kept_clone, "Kept")],
+                true,
+                |_p| {
+                    if !signaled {
+                        signaled = true;
+                        let _ = entered_tx.send(());
+                        // Simulate a slow filesystem / NAS stat() call until the main thread
+                        // completes concurrent DB writes and releases us.
+                        release_rx
+                            .recv_timeout(Duration::from_secs(5))
+                            .expect("Phase 2 FS check should be released after concurrent writes");
+                    }
+                    true
+                },
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("batch_sync_folder should reach Phase 2 off-lock FS checks");
+
+        // While Phase 2 is blocked in simulated slow FS I/O, concurrent user writes MUST NOT stall.
+        let t0 = Instant::now();
+        db.save_progress(&kept_path, "Kept", 123.0, 1200.0, 0, false)
+            .unwrap();
+        let fav = db.toggle_favorite(&kept_path, 0).unwrap();
+        let elapsed = t0.elapsed();
+
+        assert!(fav, "toggle_favorite should succeed during Phase 2 FS I/O");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "concurrent user writes should not stall behind Phase 2 FS checks (took {elapsed:?})"
+        );
+
+        release_tx.send(()).unwrap();
+        let (synced, pruned) = sync_thread.join().unwrap().unwrap();
+        assert_eq!(synced, 1);
+        assert_eq!(pruned, 0);
+
+        let rows = db.list_media(None, None, Some(root), 10, 0).unwrap();
+        let kept_row = rows.iter().find(|r| r.path == kept_path).unwrap();
+        assert_eq!(kept_row.resume_sec, 123.0);
+        assert!(kept_row.is_favorite);
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn batch_sync_folder_phase3_skips_rows_updated_during_phase2() {
+        let (db, path) = temp_db("phase3_updated_at_guard");
+        let root = "/vault_phase3_guard";
+        let kept_path = format!("{root}/kept.mkv");
+        let revived_path = format!("{root}/revived.mkv");
+        let stale_path = format!("{root}/stale.mkv");
+        let mk_item = |p: &str, title: &str| MediaItem {
+            path: p.to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 2048,
+            folder_root: root.to_string(),
+            ..Default::default()
+        };
+
+        db.batch_sync_folder(
+            root,
+            &[
+                mk_item(&kept_path, "Kept"),
+                mk_item(&revived_path, "Revived"),
+                mk_item(&stale_path, "Stale"),
+            ],
+        )
+        .unwrap();
+
+        // Seed subtitle cues + index state for both unseen candidates so we verify PR #42 cleanup
+        // only removes orphaned subtitle rows for actually-deleted media items.
+        db.replace_subtitle_cues_batch(&[
+            SubtitleBatchUpdate {
+                media_path: revived_path.clone(),
+                fingerprint: Some("fp-revived".into()),
+                cues: vec![SubtitleCue {
+                    start_sec: 1.0,
+                    end_sec: 2.0,
+                    text: "Revived line".into(),
+                }],
+            },
+            SubtitleBatchUpdate {
+                media_path: stale_path.clone(),
+                fingerprint: Some("fp-stale".into()),
+                cues: vec![SubtitleCue {
+                    start_sec: 1.0,
+                    end_sec: 2.0,
+                    text: "Stale line".into(),
+                }],
+            },
+        ])
+        .unwrap();
+
+        // Backdate `updated_at` so a concurrent Phase 2 update deterministically advances it.
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "UPDATE media_items SET updated_at = '2026-01-01 00:00:00' WHERE path IN (?1, ?2)",
+                params![&revived_path, &stale_path],
+            )
+            .unwrap();
+        }
+
+        let db_phase2 = db.clone();
+        let revived_for_cb = revived_path.clone();
+        let (synced, pruned) = db
+            .batch_sync_folder_with_prune_with_exists(
+                root,
+                &[mk_item(&kept_path, "Kept")],
+                true,
+                |p| {
+                    if p == Path::new(&revived_for_cb) {
+                        // Simulate a concurrent scan/write advancing `updated_at` during Phase 2.
+                        db_phase2
+                            .batch_sync_folder_with_prune(
+                                root,
+                                &[mk_item(&revived_for_cb, "Revived Updated")],
+                                false,
+                            )
+                            .unwrap();
+                    }
+                    // Report both candidates missing so Phase 3 must rely on the `updated_at` guard.
+                    false
+                },
+            )
+            .unwrap();
+
+        assert_eq!(synced, 1);
+        assert_eq!(
+            pruned, 1,
+            "Only the stale row should be pruned; the row updated in Phase 2 must be preserved"
+        );
+        assert_eq!(db.item_count(), 2);
+
+        let rows = db.list_media(None, None, Some(root), 10, 0).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.path == revived_path && r.title == "Revived Updated"),
+            "Row updated during Phase 2 must survive Phase 3 pruning"
+        );
+        assert!(
+            !rows.iter().any(|r| r.path == stale_path),
+            "Unmodified stale row must be deleted"
+        );
+        assert_eq!(db.list_subtitle_cues(&revived_path, 10).unwrap().len(), 1);
+        assert!(
+            db.get_subtitle_fingerprints(std::slice::from_ref(&revived_path))
+                .unwrap()
+                .contains_key(&revived_path)
+        );
+        assert!(db.list_subtitle_cues(&stale_path, 10).unwrap().is_empty());
+        assert!(
+            !db.get_subtitle_fingerprints(std::slice::from_ref(&stale_path))
+                .unwrap()
+                .contains_key(&stale_path)
+        );
+
+        drop(db);
+        cleanup_db(&path);
+    }
+
+    #[test]
+    fn concurrent_unscanned_inserts_in_set_custom_still_and_save_progress_are_conflict_safe() {
+        use std::sync::Barrier;
+
+        let (db, db_path) = temp_db("concurrent_unscanned_upserts");
+        let tmp_dir =
+            std::env::temp_dir().join(format!("luma_concurrent_upsert_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let still_media = tmp_dir.join("unscanned_still.mkv");
+        let prog_media = tmp_dir.join("unscanned_progress.mkv");
+        let thumb_file = tmp_dir.join("custom_still.jpg");
+        std::fs::write(&still_media, b"0123456789").unwrap();
+        std::fs::write(&prog_media, b"0123456789abcdef").unwrap();
+        std::fs::write(&thumb_file, b"jpg").unwrap();
+
+        let still_str = still_media.to_string_lossy().to_string();
+        let prog_str = prog_media.to_string_lossy().to_string();
+        let thumb_str = thumb_file.to_string_lossy().to_string();
+
+        // 1. Concurrent unscanned inserts via set_custom_still MUST NOT fail with UNIQUE constraint error.
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let db_c = db.clone();
+            let b = barrier.clone();
+            let p = still_str.clone();
+            let t = thumb_str.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                db_c.set_custom_still(&p, &t, Some("#336699"))
+            }));
+        }
+        for h in handles {
+            h.join()
+                .unwrap()
+                .expect("concurrent set_custom_still must not fail on UNIQUE(path)");
+        }
+
+        // Verify update_probed_metadata reads file metadata off-lock and populates mtime_sec/size_bytes.
+        db.update_probed_metadata(&still_str, None, Some(120.0), &["1080P".into()], None)
+            .unwrap();
+
+        // 2. Concurrent unscanned inserts via save_progress MUST NOT fail or double-increment cached_item_count.
+        let before_count = db.item_count();
+        let barrier2 = Arc::new(Barrier::new(threads));
+        let mut handles2 = Vec::with_capacity(threads);
+        for i in 0..threads {
+            let db_c = db.clone();
+            let b = barrier2.clone();
+            let p = prog_str.clone();
+            handles2.push(std::thread::spawn(move || {
+                b.wait();
+                db_c.save_progress(&p, "Unscanned Progress", 60.0 + i as f64, 3600.0, 0, false)
+            }));
+        }
+        for h in handles2 {
+            h.join()
+                .unwrap()
+                .expect("concurrent save_progress must not fail on UNIQUE(path)");
+        }
+
+        assert_eq!(
+            db.item_count(),
+            before_count + 1,
+            "cached_item_count must increment exactly once for concurrent unscanned local save_progress"
+        );
+
+        let all = db.list_media(None, None, None, 20, 0).unwrap();
+        let still_row = all.iter().find(|r| r.path == still_str).unwrap();
+        assert_eq!(still_row.poster_path, thumb_str);
+        assert_eq!(still_row.accent_color, "#336699");
+        assert_eq!(still_row.size_bytes, 10);
+
+        let prog_row = all.iter().find(|r| r.path == prog_str).unwrap();
+        assert_eq!(prog_row.size_bytes, 16);
+        assert!(prog_row.resume_sec >= 60.0);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        drop(db);
+        cleanup_db(&db_path);
+    }
+
+    #[test]
+    fn prune_ghost_media_under_folder_releases_writer_lock_and_guards_phase3() {
+        use std::sync::mpsc;
+
+        let (db, path) = temp_db("prune_ghost_off_lock_and_guard");
+        let root = "/vault_prune_off_lock";
+        let kept_path = format!("{root}/kept.mkv");
+        let revived_path = format!("{root}/revived.mkv");
+        let stale_path = format!("{root}/stale.mkv");
+        let mk_item = |p: &str, title: &str| MediaItem {
+            path: p.to_string(),
+            title: title.to_string(),
+            container: "mkv".to_string(),
+            size_bytes: 2048,
+            folder_root: root.to_string(),
+            ..Default::default()
+        };
+
+        db.upsert_media_chunk(
+            root,
+            &[
+                mk_item(&kept_path, "Kept"),
+                mk_item(&revived_path, "Revived"),
+                mk_item(&stale_path, "Stale"),
+            ],
+        )
+        .unwrap();
+
+        {
+            let conn = db.lock_conn();
+            conn.execute(
+                "UPDATE media_items SET updated_at = '2026-01-01 00:00:00' WHERE path IN (?1, ?2)",
+                params![&revived_path, &stale_path],
+            )
+            .unwrap();
+        }
+
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let db_prune = db.clone();
+        let kept_for_cb = kept_path.clone();
+        let revived_for_cb = revived_path.clone();
+        let prune_handle = std::thread::spawn(move || {
+            let mut signaled = false;
+            db_prune
+                .prune_ghost_media_under_folder_with_exists(root, &HashSet::new(), 1, |p| {
+                    if p == Path::new(&kept_for_cb) {
+                        return true;
+                    }
+                    if !signaled {
+                        signaled = true;
+                        let _ = entered_tx.send(());
+                        let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+                    }
+                    // Report both revived and stale missing so Phase 3 relies on the updated_at guard.
+                    let _ = &revived_for_cb;
+                    false
+                })
+                .unwrap()
+        });
+
+        entered_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("prune_ghost_media_under_folder should reach Phase 2 off-lock FS checks");
+
+        // While Phase 2 is blocked, concurrent user writes AND a concurrent upsert on revived_path
+        // MUST complete immediately without stalling behind `lock_conn`.
+        let write_start = std::time::Instant::now();
+        db.save_progress(&kept_path, "Kept", 120.0, 3600.0, 0, false)
+            .unwrap();
+        db.upsert_media_chunk(root, &[mk_item(&revived_path, "Revived Updated")])
+            .unwrap();
+        assert!(
+            write_start.elapsed() < std::time::Duration::from_secs(1),
+            "Concurrent writes stalled while prune_ghost_media_under_folder was in Phase 2"
+        );
+
+        let _ = release_tx.send(());
+        let pruned = prune_handle.join().unwrap();
+        assert_eq!(pruned, 1, "Only the unmodified stale row should be pruned");
+        assert_eq!(db.item_count(), 2);
+
+        let rows = db.list_media(None, None, Some(root), 10, 0).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.path == revived_path && r.title == "Revived Updated")
+        );
+        assert!(!rows.iter().any(|r| r.path == stale_path));
 
         drop(db);
         cleanup_db(&path);

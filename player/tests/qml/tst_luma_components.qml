@@ -481,5 +481,59 @@ Item {
 
             Theme.reducedMotion = oldReduced
         }
+
+        Component {
+            id: bentoTileComp
+            BentoTile {
+                width: 220
+                height: 120
+            }
+        }
+
+        Component {
+            id: bentoDrawerComp
+            BentoDrawerFrame {
+                height: 240
+            }
+        }
+
+        function test_bento_radius_tokens_tile_and_drawer_frame() {
+            const oldReduced = Theme.reducedMotion
+            Theme.reducedMotion = true
+
+            // Shared Bento radius tokens alongside legacy compatibility
+            compare(Theme.radiusBentoTile, 22)
+            compare(Theme.radiusBentoSheet, 22)
+            compare(Theme.radiusCapsule, 999)
+
+            // BentoTile defaults to 22px matte surface with 1px hairline border
+            const tile = createTemporaryObject(bentoTileComp, host)
+            verify(tile !== null)
+            compare(tile.radius, 22)
+            compare(tile.borderWidth, 1)
+            const tileSurf = findChild(tile, "bentoTileSurface")
+            verify(tileSurf !== null)
+            compare(tileSurf.radius, 22)
+
+            // BentoDrawerFrame standardizes width (372px), 22px radius, matte surface, and zero-ghosting swap
+            const drawer = createTemporaryObject(bentoDrawerComp, host, {
+                open: true,
+                swappingAway: false
+            })
+            verify(drawer !== null)
+            compare(drawer.width, 372)
+            compare(drawer.radius, 22)
+            compare(drawer.hasLiveBackdrop, false)
+            compare(drawer.visible, true)
+            compare(drawer.enabled, true)
+
+            // Direct drawer swap snaps outgoing frame invisible immediately (zero ghosting)
+            drawer.open = false
+            drawer.swappingAway = true
+            compare(drawer.visible, false)
+            compare(drawer.enabled, false)
+
+            Theme.reducedMotion = oldReduced
+        }
     }
 }

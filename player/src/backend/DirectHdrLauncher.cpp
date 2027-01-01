@@ -172,12 +172,19 @@ void DirectHdrLauncher::cleanupTempFiles() {
     }
 }
 
-bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &p, QString *errorOut) {
-    if (!isValidLaunchTarget(p.mediaPath)) {
+bool DirectHdrLauncher::launch(const DirectHdrLaunchParams &rawParams, QString *errorOut) {
+    if (!isValidLaunchTarget(rawParams.mediaPath)) {
         return false;
     }
     // 100% NON-BLOCKING stop of any previous instance (unique per-generation IPC & header paths avoid races!)
     stop(false);
+
+    DirectHdrVramDecision vramDecision;
+    const DirectHdrLaunchParams p = applyLowVramDegradation(rawParams, &vramDecision);
+    if (vramDecision.lowVram && !vramDecision.warningMessage.isEmpty()) {
+        qWarning().noquote() << "[LumaCinema DirectHDR] Low VRAM guard:" << vramDecision.warningMessage;
+        emit lowVramWarning(vramDecision.warningMessage);
+    }
 
     QString probeDiag;
     MpvVersion mpvVer;

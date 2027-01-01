@@ -4,6 +4,7 @@
 
 #include "display/IVideoSurfaceHost.hpp"
 #include "display/VideoViewportItem.hpp"
+#include "gpu/VramBudgetPolicy.hpp"
 #include "gpu/VulkanRingInterop.hpp"
 
 #include <QCoreApplication>
@@ -767,6 +768,153 @@ void testRealGpuRingLifecycleAndFdStability() {
     vkDestroyInstance(instance, nullptr);
 }
 
+void testVramBudgetRingAllocationPolicy() {
+    constexpr uint64_t kMiB = 1024ull * 1024ull;
+    const QSize qhd(2560, 1600);
+
+    // 1. Memory estimator scales monotonically with slot count and format bit-depth
+    const uint64_t bytes3x16f = estimateRingMemoryBytes(qhd, 3, RingSurfaceFormat::RGBA16F);
+    const uint64_t bytes2x8 = estimateRingMemoryBytes(qhd, 2, RingSurfaceFormat::RGBA8);
+    const uint64_t bytes1x8 = estimateRingMemoryBytes(qhd, 1, RingSurfaceFormat::RGBA8);
+    expect(bytes3x16f > bytes2x8 && bytes2x8 > bytes1x8 && bytes1x8 > 0,
+           "estimateRingMemoryBytes scales monotonically from 3xRGBA16F -> 2xRGBA8 -> 1xRGBA8");
+
+    // 2. Unknown VRAM budget keeps default 3-slot RGBA16F
+    {
+        VramHeadroomSnapshot unknown;
+        unknown.valid = false;
+        const auto plan = planVulkanRingAllocation(qhd, unknown);
+        expect(plan.action == RingAllocationAction::Allocate && !plan.degraded && plan.slotCount == 3
+                   && plan.preferredFormat == RingSurfaceFormat::RGBA16F,
+               "Unknown VRAM headroom preserves default 3-slot RGBA16F plan");
+    }
+
+    // 3. Plenty of VRAM (4096 MiB) keeps 3-slot RGBA16F without degradation
+    {
+        VramHeadroomSnapshot high;
+        high.valid = true;
+        high.fromMemoryBudgetExt = true;
+        high.budgetBytes = 8192ull * kMiB;
+        high.usageBytes = 4096ull * kMiB;
+        high.availableBytes = 4096ull * kMiB;
+        const auto plan = planVulkanRingAllocation(qhd, high);
+        expect(plan.action == RingAllocationAction::Allocate && !plan.degraded && plan.slotCount == 3
+                   && plan.preferredFormat == RingSurfaceFormat::RGBA16F
+                   && !plan.lowVramWarning,
+               "High VRAM (4096 MiB) selects full 3-slot RGBA16F without warning");
+    }
+
+    // 4. Issue #34 scenario: ~1200 MiB available during 2560x1600 fullscreen resize
+    //    degrades gracefully to 2-slot RGBA8 instead of attempting 3x RGBA16F and hitting NV_ERR_NO_MEMORY
+    {
+        VramHeadroomSnapshot moderate;
+        moderate.valid = true;
+        moderate.fromMemoryBudgetExt = true;
+        moderate.budgetBytes = 8192ull * kMiB;
+        moderate.usageBytes = 6992ull * kMiB;
+        moderate.availableBytes = 1200ull * kMiB;
+        const auto plan = planVulkanRingAllocation(qhd, moderate);
+        expect(plan.action == RingAllocationAction::Allocate && plan.degraded && plan.slotCount == 2
+                   && plan.preferredFormat == RingSurfaceFormat::RGBA8
+                   && plan.lowVramWarning && !plan.reason.isEmpty(),
+               "Moderate/low VRAM (1200 MiB @ 2560x1600) degrades to 2-slot RGBA8 with warning");
+    }
+
+    // 5. Tight VRAM (400 MiB) degrades further to 1-slot RGBA8
+    {
+        VramHeadroomSnapshot tight;
+        tight.valid = true;
+        tight.fromMemoryBudgetExt = true;
+        tight.budgetBytes = 8192ull * kMiB;
+        tight.usageBytes = 7792ull * kMiB;
+        tight.availableBytes = 400ull * kMiB;
+        const auto plan = planVulkanRingAllocation(qhd, tight);
+        expect(plan.action == RingAllocationAction::Allocate && plan.degraded && plan.slotCount == 1
+                   && plan.preferredFormat == RingSurfaceFormat::RGBA8
+                   && plan.lowVramWarning && !plan.reason.isEmpty(),
+               "Tight VRAM (400 MiB @ 2560x1600) degrades to 1-slot RGBA8 with warning");
+    }
+
+    // 6. Critical VRAM (100 MiB) triggers clean software fallback to protect swapchain resize
+    {
+        VramHeadroomSnapshot critical;
+        critical.valid = true;
+        critical.fromMemoryBudgetExt = true;
+        critical.budgetBytes = 8192ull * kMiB;
+        critical.usageBytes = 8092ull * kMiB;
+        critical.availableBytes = 100ull * kMiB;
+        const auto plan = planVulkanRingAllocation(qhd, critical);
+        expect(plan.action == RingAllocationAction::FallbackToSoftware && plan.degraded
+                   && plan.lowVramWarning && !plan.reason.isEmpty(),
+               "Critical VRAM (100 MiB) selects clean software fallback with warning");
+    }
+}
+
+void testDegradedRingSlotLifecycle() {
+    // 1. 2-slot degraded ring (low-VRAM resize mode)
+    {
+        FakeGpuHarness h;
+        h.lifecycle.resetForInitialize(2);
+        expect(h.lifecycle.activeSlotCount() == 2 && h.lifecycle.telemetry().ringSlotCount == 2,
+               "2-slot degraded lifecycle reports activeSlotCount=2");
+
+        int slot = -1;
+        bool retry = false;
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Acquired && slot == 0,
+               "2-slot ring frame 1 acquires slot 0");
+        expect(h.lifecycle.commitWriteSlot(0), "2-slot ring commits slot 0");
+        h.lifecycle.markSlotPresented(0);
+        h.signalAllInFlightFrameFences();
+        expect(h.lifecycle.onFrameEnded().ok, "2-slot ring frame 1 ends cleanly");
+
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Acquired && slot == 1,
+               "2-slot ring frame 2 acquires slot 1 (protects active slot 0)");
+        expect(h.lifecycle.commitWriteSlot(1), "2-slot ring commits slot 1");
+        h.lifecycle.markSlotPresented(1);
+        h.signalAllInFlightFrameFences();
+        expect(h.lifecycle.onFrameEnded().ok, "2-slot ring frame 2 ends cleanly");
+
+        // Frame 3: endedFrameSeq=2, slot 0 needs 1+2=3 -> must return Busy rather than overwriting slot 0 or slot 1!
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Busy && slot == -1 && retry,
+               "2-slot ring returns Busy before slot 0 retires (zero overwrite)");
+        h.signalAllInFlightFrameFences();
+        const auto fe3 = h.lifecycle.onFrameEnded();
+        expect(fe3.ok && fe3.retryAction == RetryScheduleAction::WakeNextFrame,
+               "2-slot ring wakes cleanly once slot 0 retires");
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Acquired && slot == 0,
+               "2-slot ring acquires retired slot 0 (never touches slot 2)");
+    }
+
+    // 2. 1-slot degraded ring (tight-VRAM resize mode)
+    {
+        FakeGpuHarness h;
+        h.lifecycle.resetSlotsForResize(1);
+        expect(h.lifecycle.activeSlotCount() == 1 && h.lifecycle.telemetry().ringSlotCount == 1,
+               "1-slot degraded lifecycle reports activeSlotCount=1");
+
+        int slot = -1;
+        bool retry = false;
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Acquired && slot == 0,
+               "1-slot ring frame 1 acquires slot 0");
+        expect(h.lifecycle.commitWriteSlot(0), "1-slot ring commits slot 0");
+        h.lifecycle.markSlotPresented(0);
+        // Frame 1 ends while GPU fence is still Busy
+        expect(h.lifecycle.onFrameEnded().ok, "1-slot ring frame 1 ends cleanly");
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Busy && slot == -1 && retry,
+               "1-slot ring refuses overwrite while GPU read fence is still Busy");
+
+        // Once GPU signals the in-flight read fence for Frame 1, slot 0 is fully retired and
+        // can be cleanly re-acquired with zero deadlock!
+        h.signalAllInFlightFrameFences();
+        expect(h.lifecycle.acquireWriteSlot(&slot, &retry) == RingAcquireStatus::Acquired && slot == 0,
+               "1-slot ring re-acquires slot 0 after GPU signals read fence");
+        expect(h.lifecycle.commitWriteSlot(0), "1-slot ring commits slot 0 on frame 2");
+        h.lifecycle.markSlotPresented(0);
+        const auto fe2 = h.lifecycle.onFrameEnded();
+        expect(fe2.ok, "1-slot ring frame 2 ends cleanly without deadlock");
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -784,6 +932,8 @@ int main(int argc, char **argv) {
     testAbortWriteSlot();
     testDeviceLossDeterminismAndIdempotence();
     testViewportStatsAndBackoffCoalescing();
+    testVramBudgetRingAllocationPolicy();
+    testDegradedRingSlotLifecycle();
     testRealGpuRingLifecycleAndFdStability();
 
     std::cout << "vulkan_ring_tests: " << g_passed << " passed, " << g_failed << " failed"

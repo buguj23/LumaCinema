@@ -16,7 +16,7 @@
 <body class="bg-canvas-background text-ink-primary font-sans text-[14px] leading-5 antialiased selection:bg-primary-container selection:text-on-primary-fixed min-h-screen flex flex-col">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <header class="sticky top-4 z-50 px-3 sm:px-6">
+  <header class="sticky top-4 z-50 mt-4 px-3 sm:px-6">
     <nav aria-label="Primary Navigation" class="bento-topbar mx-auto w-full max-w-7xl">
       <div class="h-14 flex justify-between items-center px-3 sm:px-6 gap-2">
         <div class="flex items-center gap-6 sm:gap-8 min-w-0">
@@ -95,9 +95,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Direct ALSA Exclusive, D-Bus ReserveDevice1, and bundled CamillaDSP 4.1 with mandatory license notices.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Debian 13 install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>sudo apt install ./lumacinema_*_amd64.deb</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="sudo apt install ./lumacinema_*_amd64.deb" data-copy-label="Debian 13 install command" aria-label="Copy Debian 13 install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Debian 13 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo apt install ./lumacinema_*_amd64.deb</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo apt install ./lumacinema_*_amd64.deb" data-copy-label="Debian 13 install command" aria-label="Copy Debian 13 install command" title="Copy Debian 13 install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -114,9 +114,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Bundles private <span class="text-primary font-medium">Qt 6.7.3 + ICU 73.2</span> under <code class="font-mono text-[11px] [overflow-wrap:anywhere]">/usr/lib/lumacinema/qt6/lib</code> to isolate from Noble's system Qt 6.4.2.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Ubuntu 24.04 install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb" data-copy-label="Ubuntu 24.04 install command" aria-label="Copy Ubuntu 24.04 install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Ubuntu 24.04 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo apt install ./lumacinema_*ubuntu2404*_amd64.deb" data-copy-label="Ubuntu 24.04 install command" aria-label="Copy Ubuntu 24.04 install command" title="Copy Ubuntu 24.04 install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -133,9 +133,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Dynamic RPM linkage against Fedora 42 Qt 6, <code class="font-mono text-[11px]">ffmpeg-free</code>, and Mesa Vulkan/VA-API. <code class="font-mono text-[11px]">rpmlint</code> enforced.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Fedora 42 install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm" data-copy-label="Fedora 42 install command" aria-label="Copy Fedora 42 install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Fedora 42 install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo dnf install ./lumacinema-*-fedora42.x86_64.rpm" data-copy-label="Fedora 42 install command" aria-label="Copy Fedora 42 install command" title="Copy Fedora 42 install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -152,9 +152,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Packaged for Tumbleweed rolling snapshots with dynamic system Qt 6 / media libs and bundled CamillaDSP 4.1.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="openSUSE Tumbleweed install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>sudo zypper install ./lumacinema-*.x86_64.rpm</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="sudo zypper install ./lumacinema-*.x86_64.rpm" data-copy-label="openSUSE Tumbleweed install command" aria-label="Copy openSUSE Tumbleweed install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="openSUSE Tumbleweed install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo zypper install ./lumacinema-*.x86_64.rpm</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo zypper install ./lumacinema-*.x86_64.rpm" data-copy-label="openSUSE Tumbleweed install command" aria-label="Copy openSUSE Tumbleweed install command" title="Copy openSUSE Tumbleweed install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -171,9 +171,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Built for Arch Linux and CachyOS with zstd compression, full ALSA Exclusive / D-Bus ReserveDevice1 support, and bundled CamillaDSP 4.1. Note: <code class="font-mono text-[11px]">PKGBUILD</code> tarball checksums will be pinned when cutting a tagged release.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Arch and CachyOS install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst" data-copy-label="Arch and CachyOS install command" aria-label="Copy Arch and CachyOS install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Arch and CachyOS install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst" data-copy-label="Arch and CachyOS install command" aria-label="Copy Arch and CachyOS install command" title="Copy Arch and CachyOS install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -201,9 +201,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary leading-relaxed">Sandboxed via Landlock (<code class="font-mono text-[11px]">/app</code> + document portal) and <code class="font-mono text-[11px] [overflow-wrap:anywhere]">org.freedesktop.portal.Secret</code>. Uses PipeWire audio; ALSA Exclusive device reservation is unavailable inside the sandbox.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Flatpak install command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>flatpak install --user ./LumaCinema-x86_64.flatpak</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="flatpak install --user ./LumaCinema-x86_64.flatpak" data-copy-label="Flatpak install command" aria-label="Copy Flatpak install command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Flatpak install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>flatpak install --user ./LumaCinema-x86_64.flatpak</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="flatpak install --user ./LumaCinema-x86_64.flatpak" data-copy-label="Flatpak install command" aria-label="Copy Flatpak install command" title="Copy Flatpak install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -220,9 +220,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary leading-relaxed">Bundles Qt 6.7.3 + ICU 73.2 and Ubuntu media libraries while excluding host GPU/Vulkan/Wayland/PipeWire/ALSA ABI. Includes <code class="font-mono text-[11px]">appimage-media/</code> provenance, SHA-256-verified Ubuntu source archive pairing, and verified <code class="font-mono text-[11px]">LD_LIBRARY_PATH</code> <code class="font-mono text-[11px]">libmpv</code> override.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg p-3 border border-white/10 relative min-w-0">
-            <pre tabindex="0" role="region" aria-label="Portable AppImage launch command" class="font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums pr-11 py-1"><code>chmod +x LumaCinema-x86_64.AppImage &amp;&amp; ./LumaCinema-x86_64.AppImage</code></pre>
-            <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="chmod +x LumaCinema-x86_64.AppImage && ./LumaCinema-x86_64.AppImage" data-copy-label="Portable AppImage launch command" aria-label="Copy Portable AppImage launch command" title="Copy command" type="button">
+          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <pre tabindex="0" role="region" aria-label="Portable AppImage launch command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>chmod +x LumaCinema-x86_64.AppImage &amp;&amp; ./LumaCinema-x86_64.AppImage</code></pre>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="chmod +x LumaCinema-x86_64.AppImage && ./LumaCinema-x86_64.AppImage" data-copy-label="Portable AppImage launch command" aria-label="Copy Portable AppImage launch command" title="Copy Portable AppImage launch command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -245,9 +245,9 @@
               <span class="font-mono text-[11px] text-primary">01 // RUST LUMA-HUB</span>
               <span class="font-mono text-[11px] text-ink-muted">Cargo</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 relative min-w-0">
-              <pre tabindex="0" role="region" aria-label="Rust luma-hub Cargo build command" class="font-mono text-[11px] text-ink-primary overflow-x-auto pr-11 py-1"><code>cargo build --manifest-path hub/Cargo.toml --release</code></pre>
-              <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="cargo build --manifest-path hub/Cargo.toml --release" data-copy-label="Rust luma-hub Cargo build command" aria-label="Copy Rust luma-hub Cargo build command" title="Copy command" type="button">
+            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+              <pre tabindex="0" role="region" aria-label="Rust luma-hub Cargo build command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cargo build --manifest-path hub/Cargo.toml --release</code></pre>
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cargo build --manifest-path hub/Cargo.toml --release" data-copy-label="Rust luma-hub Cargo build command" aria-label="Copy Rust luma-hub Cargo build command" title="Copy Rust luma-hub Cargo build command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
@@ -257,9 +257,9 @@
               <span class="font-mono text-[11px] text-primary">02 // C++23 CMAKE</span>
               <span class="font-mono text-[11px] text-ink-muted">CMake</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 relative min-w-0">
-              <pre tabindex="0" role="region" aria-label="C++23 CMake configuration command" class="font-mono text-[11px] text-ink-primary overflow-x-auto pr-11 py-1"><code>cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON</code></pre>
-              <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy command" type="button">
+            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+              <pre tabindex="0" role="region" aria-label="C++23 CMake configuration command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON</code></pre>
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy C++23 CMake configuration command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
@@ -269,9 +269,9 @@
               <span class="font-mono text-[11px] text-primary">03 // LOCAL INSTALL</span>
               <span class="font-mono text-[11px] text-ink-muted">Script</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg p-3.5 border border-white/10 relative min-w-0">
-              <pre tabindex="0" role="region" aria-label="Local install script command" class="font-mono text-[11px] text-ink-primary overflow-x-auto pr-11 py-1"><code>./scripts/install-local.sh</code></pre>
-              <button class="absolute right-1.5 top-1/2 -translate-y-1/2 inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors" data-copy-text="./scripts/install-local.sh" data-copy-label="local install script command" aria-label="Copy local install script command" title="Copy command" type="button">
+            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+              <pre tabindex="0" role="region" aria-label="Local install script command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>./scripts/install-local.sh</code></pre>
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="./scripts/install-local.sh" data-copy-label="local install script command" aria-label="Copy local install script command" title="Copy local install script command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>

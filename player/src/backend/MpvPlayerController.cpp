@@ -475,6 +475,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         emit errorOccurred(m_lastError);
         showOsd(msg);
     });
+    connect(m_directLauncher, &DirectHdrLauncher::lowVramWarning, this, [this](const QString &msg) {
+        reportLowVramWarning(msg);
+    });
     connect(m_directLauncher, &DirectHdrLauncher::fallbackToEmbeddedRequested, this, [this](const QString &reason) {
         if (m_currentPath.isEmpty()) return;
         const auto &req = m_session.request();
@@ -924,6 +927,9 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
     });
     connect(m_viewportItem, &VideoViewportItem::statsChanged, this, [this]() {
         emit backendChanged();
+    });
+    connect(m_viewportItem, &VideoViewportItem::lowVramWarningChanged, this, [this](const QString &warning) {
+        reportLowVramWarning(warning);
     });
     connect(this, &MpvPlayerController::playbackStateChanged, m_viewportItem, [this]() {
         if (m_viewportItem) m_viewportItem->setPausedState(paused());
@@ -2830,7 +2836,10 @@ void MpvPlayerController::launchCinemaDirectHdr() {
         showOsd(QStringLiteral("正在解析媒体流，请稍后重试"));
         return;
     }
-    if (m_vulkan) m_vulkan->ensureInitialized();
+    if (m_vulkan) {
+        m_vulkan->ensureInitialized();
+        m_vulkan->refresh();
+    }
 
     // Prevent startup race: cancel any queued embedded load so embedded & direct mpv NEVER play simultaneously!
     m_session.clearPending();
@@ -2856,6 +2865,9 @@ void MpvPlayerController::launchCinemaDirectHdr() {
     p.supportsVulkanVideo = m_vulkan && m_vulkan->supportsVulkanVideoCodec(vCodec);
     p.hwdecEnabled = m_hwdecEnabled;
     p.softwareRenderer = m_vulkan && m_vulkan->isSoftwareRasterizer();
+    if (m_vulkan && m_vulkan->vramTotalMB() > 0.0 && !m_vulkan->isSoftwareRasterizer()) {
+        p.availableVramMB = m_vulkan->vramAvailableMB();
+    }
     if (m_vulkan && m_vulkan->gpuCapabilities().vulkanDeviceType != QLatin1String("none")) {
         p.vulkanDevice = m_vulkan->gpuCapabilities().vulkanDevice;
     }
@@ -5419,6 +5431,17 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.process = PipelineDiagnostics::readCurrentProcessTelemetry(startupMs, firstFrameMs, qmlErrorCount);
     rep.invariants = PipelineDiagnostics::evaluateInvariants(rep);
     return rep;
+}
+
+void MpvPlayerController::reportLowVramWarning(const QString &msg) {
+    const QString trimmed = msg.trimmed();
+    if (trimmed.isEmpty() || trimmed == m_lowVramWarning) {
+        return;
+    }
+    m_lowVramWarning = trimmed;
+    qWarning().noquote() << "[LumaCinema LowVRAM]" << m_lowVramWarning;
+    emit lowVramWarningChanged();
+    showOsd(m_lowVramWarning);
 }
 
 QVariantMap MpvPlayerController::inspectPipeline() const {

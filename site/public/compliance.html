@@ -16,7 +16,7 @@
 <body class="bg-canvas-background text-ink-primary font-sans text-[14px] leading-5 antialiased selection:bg-gold-accent/30 selection:text-ink-primary min-h-screen flex flex-col">
   <a class="skip-link" href="#main-content">Skip to main content</a>
 
-  <header class="sticky top-4 z-50 px-3 sm:px-6">
+  <header class="sticky top-4 z-50 mt-4 px-3 sm:px-6">
     <nav aria-label="Primary Navigation" class="bento-topbar mx-auto w-full max-w-7xl">
       <div class="h-14 flex justify-between items-center px-3 sm:px-6 gap-2">
         <div class="flex items-center gap-6 sm:gap-8 min-w-0">
@@ -94,6 +94,7 @@
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="gpl" type="button">GPL / MPL</button>
         </div>
       </div>
+      <p id="inventory-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></p>
       <div class="bento-tile bg-raised-card overflow-hidden">
         <div tabindex="0" role="region" aria-label="Component license inventory table" class="overflow-x-auto">
           <table class="w-full text-left border-collapse">
@@ -228,9 +229,9 @@
             <h3 class="font-serif text-[20px] text-ink-primary">Zero Native DT_NEEDED</h3>
             <p class="text-[13px] text-ink-secondary">Verified without <code class="font-mono text-[11px]">libplacebo-dev</code>, <code class="font-mono text-[11px]">libav*-dev</code>, or <code class="font-mono text-[11px]">libass-dev</code> installed via <code class="font-mono text-[11px]">stage-ubuntu-libmpv.sh</code>.</p>
           </div>
-          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 p-2.5 flex items-center justify-between gap-2 min-w-0">
+          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <code class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary truncate tabular-nums">readelf -d luma-cinema | grep -E 'avcodec|placebo'</code>
-            <button class="inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="native-off ELF DT_NEEDED check command" aria-label="Copy native-off ELF DT_NEEDED check command" title="Copy command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="native-off ELF DT_NEEDED check command" aria-label="Copy native-off ELF DT_NEEDED check command" title="Copy native-off ELF DT_NEEDED check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
@@ -239,9 +240,9 @@
             <h3 class="font-serif text-[20px] text-ink-primary">2-Symbol Export Check</h3>
             <p class="text-[13px] text-ink-secondary">Confirms <code class="font-mono text-[11px] text-ink-primary">libluma-placebo-libav.so.1</code> exports only <code class="font-mono text-[11px]">pl_map_avframe_ex</code> and <code class="font-mono text-[11px]">pl_unmap_avframe</code>.</p>
           </div>
-          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 p-2.5 flex items-center justify-between gap-2 min-w-0">
+          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <code class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary truncate tabular-nums">nm -D --defined-only libluma-placebo-libav.so.1</code>
-            <button class="inline-flex items-center justify-center min-w-[32px] min-h-[32px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy 2-symbol export check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
