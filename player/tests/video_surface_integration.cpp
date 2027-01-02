@@ -236,8 +236,15 @@ int main(int argc, char **argv) {
         window.resize(192, 128);
         auto *surface = new PollutedVideoViewport(window.contentItem());
         surface->setSize(QSizeF(192, 128));
-        surface->attachMpvHandle(mpv.get());
         window.show();
+        for (int i = 0; i < 3; ++i) {
+            surface->requestFrameUpdate();
+            (void)window.grabWindow();
+            QCoreApplication::processEvents();
+        }
+        require(!surface->renderReady(), "VideoStageNode must not initialize render context while mpv handle is null");
+        require(surface->stats().presentedFrames == 0, "VideoStageNode must not present frames while mpv handle is null");
+        surface->attachMpvHandle(mpv.get());
         require(waitUntil([&] { return surface->renderReady(); }), "Render context did not initialize");
         const QByteArray encodedPath = QFile::encodeName(videoPath);
         const char *command[] = {"loadfile", encodedPath.constData(), nullptr};

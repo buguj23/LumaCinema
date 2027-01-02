@@ -650,8 +650,6 @@ bool MpvPlayerController::openMedia(const MediaOpenRequest &request) {
     for (const QString &header : request.httpHeaders) {
         if (header.contains(QLatin1Char('\r')) || header.contains(QLatin1Char('\n'))) return false;
     }
-    ensureInitialized();
-    if (!m_mpv) return false;
     setMuted(request.muted);
     if (externalDirectWindowActive()) {
         loadMediaDirectHdr(request.targetUri, request.startPositionSec, request.displayTitle,
@@ -844,6 +842,10 @@ void MpvPlayerController::initMpv() {
         m_openGlFallback->setSoftwareRenderer(m_vulkan && m_vulkan->isSoftwareRasterizer());
         m_openGlFallback->attachHandle(m_mpv);
     }
+    if (m_viewportItem) {
+        m_viewportItem->attachMpvHandle(m_mpv);
+        m_viewportItem->requestFrameUpdate();
+    }
 
     // Always subscribe to "error" messages so LNX-04 (SoXR) & LNX-15 (af failure) self-healing triggers
     // even when verbose LUMA_MPV_LOG=1 is off!
@@ -892,6 +894,10 @@ void MpvPlayerController::initMpv() {
     }
     if (!qFuzzyCompare(m_volume, 100.0) && !m_lastAudioRoute.lockUnityVolume) {
         mpv_set_property_async(m_mpv, 0, "volume", MPV_FORMAT_DOUBLE, &m_volume);
+    }
+    if (m_muted) {
+        int muteFlag = 1;
+        mpv_set_property_async(m_mpv, 0, "mute", MPV_FORMAT_FLAG, &muteFlag);
     }
 }
 
@@ -998,7 +1004,6 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
         setRenderContextReady(false);
         return;
     }
-    ensureInitialized();
     if (m_waylandBridge) {
         m_viewportItem->setScanoutFormatHints(m_waylandBridge->waylandCapabilities().dmabufFormats);
     }

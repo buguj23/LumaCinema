@@ -168,6 +168,13 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
     if (m_nativeRenderer) cleanupNativeResources();
 #endif
 
+    if (!m_bridge || !m_bridge->mpv.load(std::memory_order_acquire)) {
+        if (m_renderCtx) {
+            freeMpvRenderContext();
+        }
+        return;
+    }
+
     if (rhi->isDeviceLost()) {
         const QString lostReason = QStringLiteral("Qt QRhi reported device lost");
         if (m_isVulkan && m_vkRing && !m_vkRing->isDeviceLost()) {

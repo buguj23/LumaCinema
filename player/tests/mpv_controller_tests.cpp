@@ -1012,6 +1012,112 @@ void testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle() {
     DirectHdrLauncher::clearMpvProbeCache();
 }
 
+void testLazyTier2InitOnWaylandSubsurfaceAndFallback() {
+    std::cout << "\n[TEST] Lazy Tier-2 libmpv initialization on WaylandSubsurface routing and fallback\n";
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Created temporary directory for lazy Tier-2 init tests");
+
+    const QString videoPath = tmp.filePath(QStringLiteral("lazy_test.mkv"));
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=green:s=64x64:d=2"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    const bool createdVideo = ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath);
+    expect(createdVideo, "Generated synthetic MKV fixture for lazy Tier-2 init tests");
+    if (!createdVideo) {
+        return;
+    }
+
+    // 1. Fresh controller + attachViewport + pre-init setters must NOT eagerly initialize libmpv
+    VideoViewportItem viewport;
+    viewport.setSize(QSizeF(1280.0, 720.0));
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Fresh MpvPlayerController leaves rawHandle nullptr and engineActive false");
+
+    ctrl.attachViewport(&viewport);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "attachViewport does not eagerly initialize embedded libmpv");
+    expect(viewport.bridge() && viewport.bridge()->mpv.load(std::memory_order_acquire) == nullptr,
+           "attachViewport keeps VideoRenderBridge mpv handle null before Tier-2 init");
+
+    // Pre-init setters and audio helpers must not crash or initialize libmpv
+    ctrl.setVolume(82.0);
+    ctrl.setBrightness(3);
+    ctrl.applyHwdecOption(QStringLiteral("auto"));
+    ctrl.setMuted(true);
+    ctrl.setMuted(false);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Pre-init property setters do not crash or initialize libmpv");
+
+    // 2. Default WaylandSubsurface route keeps rawHandle nullptr during subsurface launch attempt,
+    //    then lazily initializes libmpv and pushes the handle to the attached viewport on Tier-2 fallback.
+    DirectHdrLauncher::clearMpvProbeCache();
+    std::atomic<int> probeCount{0};
+    std::atomic<bool> rawHandleNullDuringSubsurfaceRoute{false};
+    std::atomic<bool> engineInactiveDuringSubsurfaceRoute{false};
+    std::atomic<bool> bridgeMpvNullDuringSubsurfaceRoute{false};
+    DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+        probeCount.fetch_add(1, std::memory_order_acq_rel);
+        rawHandleNullDuringSubsurfaceRoute.store(ctrl.rawHandle() == nullptr, std::memory_order_release);
+        engineInactiveDuringSubsurfaceRoute.store(!ctrl.engineActive(), std::memory_order_release);
+        bridgeMpvNullDuringSubsurfaceRoute.store(
+            viewport.bridge() && (viewport.bridge()->mpv.load(std::memory_order_acquire) == nullptr),
+            std::memory_order_release);
+        if (diagOut) *diagOut = QStringLiteral("simulated subsurface launch failure");
+        return {};
+    });
+
+    ctrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+    MediaOpenRequest req;
+    req.targetUri = videoPath;
+    req.displayTitle = QStringLiteral("Lazy Subsurface Test");
+    req.muted = true;
+    const bool opened = ctrl.openMedia(req);
+
+    expect(opened, "openMedia succeeds on default WaylandSubsurface route without eager libmpv init");
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "openMedia keeps rawHandle nullptr and engineActive false while WaylandSubsurface launch is pending");
+
+    const bool fellBack = waitForCondition([&]() {
+        return probeCount.load(std::memory_order_acquire) >= 1
+               && ctrl.rawHandle() != nullptr
+               && ctrl.engineActive();
+    }, 4000);
+    expect(probeCount.load(std::memory_order_acquire) == 1,
+           "openMedia attempted WaylandSubsurface route before Tier-2 fallback");
+    expect(rawHandleNullDuringSubsurfaceRoute.load(std::memory_order_acquire),
+           "MpvPlayerController::rawHandle() remains nullptr during default WaylandSubsurface routing");
+    expect(engineInactiveDuringSubsurfaceRoute.load(std::memory_order_acquire),
+           "MpvPlayerController::engineActive() remains false during default WaylandSubsurface routing");
+    expect(bridgeMpvNullDuringSubsurfaceRoute.load(std::memory_order_acquire),
+           "VideoRenderBridge mpv handle remains nullptr during default WaylandSubsurface routing");
+
+    expect(fellBack, "Tier-2 fallback lazily initializes embedded libmpv and activates engine");
+    expect(viewport.bridge() && viewport.bridge()->mpv.load(std::memory_order_acquire) == ctrl.rawHandle(),
+           "initMpv pushes newly initialized m_mpv handle to already-attached VideoViewportItem");
+    expect(waitForCondition([&]() { return mpvString(ctrl.rawHandle(), "mute") == QStringLiteral("yes"); }, 2000),
+           "Pre-init muted state from openMedia propagates into lazily initialized libmpv");
+
+    ctrl.stop();
+    ctrl.attachViewport(nullptr);
+    ctrl.setDefaultPlaybackRouteOverrideForTest(std::nullopt);
+    DirectHdrLauncher::setMpvProbeFnForTest({});
+    DirectHdrLauncher::clearMpvProbeCache();
+
+    // 3. Audio-only media bypasses WaylandSubsurface and lazily initializes Tier-2 libmpv directly
+    const QString wavPath = tmp.filePath(QStringLiteral("lazy_audio.wav"));
+    expect(writeSilentWav(wavPath, 1000), "Generated lazy_audio.wav fixture");
+    MpvPlayerController audioCtrl(nullptr, nullptr, nullptr);
+    audioCtrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+    expect(audioCtrl.rawHandle() == nullptr, "Fresh audio controller starts with rawHandle == nullptr");
+    audioCtrl.loadMedia(wavPath, 0.0, QStringLiteral("Lazy Audio"));
+    expect(audioCtrl.rawHandle() != nullptr && audioCtrl.engineActive(),
+           "Audio-only load bypasses WaylandSubsurface and lazily initializes Tier-2 libmpv");
+    audioCtrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1029,6 +1135,7 @@ int main(int argc, char **argv) {
     testHwdecCommaChainWhitelistValidation();
     testVideoHoleViewportAndControllerTransportUnification();
     testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle();
+    testLazyTier2InitOnWaylandSubsurfaceAndFallback();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";
