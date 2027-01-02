@@ -1,5 +1,32 @@
 use super::*;
 
+async fn search_subtitle_providers(
+    providers: Vec<Box<dyn crate::providers::subtitles::SubtitleProvider>>,
+    search_req: crate::providers::subtitles::SubtitleSearchRequest,
+) -> Vec<crate::providers::subtitles::SubtitleProviderOutcome> {
+    let search_req = Arc::new(search_req);
+    let mut join_set = tokio::task::JoinSet::new();
+    for (idx, prov) in providers.into_iter().enumerate() {
+        let req = Arc::clone(&search_req);
+        join_set.spawn(async move {
+            let outcome = prov.search(&req).await;
+            (idx, outcome)
+        });
+    }
+
+    let mut indexed_outcomes = Vec::with_capacity(join_set.len());
+    while let Some(res) = join_set.join_next().await {
+        if let Ok(item) = res {
+            indexed_outcomes.push(item);
+        }
+    }
+    indexed_outcomes.sort_by_key(|(idx, _)| *idx);
+    indexed_outcomes
+        .into_iter()
+        .map(|(_, outcome)| outcome)
+        .collect()
+}
+
 fn resolve_jellyfin_source_for_subtitle(
     db: &LibraryDb,
     source_id: i64,
@@ -232,8 +259,8 @@ pub(super) async fn handle(
             let mut setup_message = String::new();
             let mut errors = Vec::new();
 
-            for prov in &providers {
-                let outcome = prov.search(&search_req).await;
+            let outcomes = search_subtitle_providers(providers, search_req).await;
+            for outcome in outcomes {
                 if outcome.needs_setup {
                     needs_setup = true;
                     if setup_message.is_empty() && !outcome.setup_message.is_empty() {
