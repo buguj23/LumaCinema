@@ -20,6 +20,7 @@ tailwind.config = {
         "gold-accent": "#c5a16b",
         "on-primary-fixed": "#15110a",
         "outline-variant": "#4e453a",
+        "outline-control": "#827868",
         "ink-primary": "#f3f2ef",
         "ink-secondary": "#bcbec6",
         "ink-tertiary": "#9aa0ae",
