@@ -438,6 +438,7 @@ def run_upscale_shader_regression(
     env["LUMA_ENABLE_VERIFY"] = "1"
     env["LUMA_VERIFY_OUT_DIR"] = str(captures_dir)
     env["LUMA_MPV_LOG"] = "1"
+    env["LUMA_DIRECT_EMBED_MODE"] = "embedded"
 
     sock_tmp = Path(tempfile.mkdtemp(prefix="luma_upscale_sock_"))
     verify_sock = sock_tmp / "verify.sock"

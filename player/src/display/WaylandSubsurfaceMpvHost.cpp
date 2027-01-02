@@ -402,6 +402,28 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
     }
 
+    void updateHostQueuePumpTimer() {
+        if (!hostSyncPumpTimer) return;
+        if (tearingDown || !hostQueue) {
+            hostSyncPumpTimer->stop();
+            return;
+        }
+        const bool syncPending = (!hostGlobalsReady || completedHostSyncSeq < nextHostSyncSeq);
+        if (syncPending) {
+            if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 2) {
+                hostSyncPumpTimer->start(2);
+            }
+            return;
+        }
+        if (!hostToProxy.empty()) {
+            if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 4) {
+                hostSyncPumpTimer->start(4);
+            }
+            return;
+        }
+        hostSyncPumpTimer->stop();
+    }
+
     void completeHostSyncBarrier(uint64_t seq) {
         if (tearingDown) return;
         for (auto it = pendingHostSyncs.begin(); it != pendingHostSyncs.end(); ++it) {
@@ -416,9 +438,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
             completedHostSyncSeq = seq;
         }
         resolveDeferredClientSyncs();
-        if (completedHostSyncSeq >= nextHostSyncSeq && hostSyncPumpTimer) {
-            hostSyncPumpTimer->stop();
-        }
+        updateHostQueuePumpTimer();
     }
 
     void enqueueHostSyncBarrier() {
@@ -431,9 +451,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
             return;
         }
         pendingHostSyncs.push_back(PendingHostSync{seq, barrier});
-        if (hostSyncPumpTimer && !hostSyncPumpTimer->isActive()) {
-            hostSyncPumpTimer->start(2);
-        }
+        updateHostQueuePumpTimer();
     }
 
     void cancelPendingSyncsForTeardown() {
@@ -507,9 +525,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
             ds->destroyListener.notify = &Impl::onDeferredClientSyncDestroyed;
             wl_resource_add_destroy_listener(cbRes, &ds->destroyListener);
             impl->deferredClientSyncs.push_back(ds);
-            if (impl->hostSyncPumpTimer && !impl->hostSyncPumpTimer->isActive()) {
-                impl->hostSyncPumpTimer->start(2);
-            }
+            impl->updateHostQueuePumpTimer();
             return;
         }
         wl_callback_send_done(cbRes, wl_display_next_serial(impl->serverDisplay));
@@ -758,7 +774,10 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 wl_proxy_destroy(obj->hostProxy);
             }
             obj->hostProxy = nullptr;
-            if (impl) impl->flushHostDisplay();
+            if (impl) {
+                impl->flushHostDisplay();
+                impl->updateHostQueuePumpTimer();
+            }
         }
         delete obj;
     }
@@ -1072,6 +1091,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
         wl_resource_set_dispatcher(clientRes, &Impl::onClientRequest, nullptr, obj, &Impl::onProxyResourceDestroy);
         wl_proxy_add_dispatcher(hostProxy, &Impl::onHostEvent, nullptr, obj);
+        updateHostQueuePumpTimer();
         return obj;
     }
 
@@ -1438,9 +1458,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 completedHostSyncSeq = initSeq;
             }
             resolveDeferredClientSyncs();
-            if (completedHostSyncSeq >= nextHostSyncSeq && hostSyncPumpTimer) {
-                hostSyncPumpTimer->stop();
-            }
+            updateHostQueuePumpTimer();
         };
         hostRegistry = wl_host::createHostRegistry(dpy, hostQueue, std::move(cbs));
         if (!hostRegistry || hostRegistry->initialSyncDone) {
@@ -1448,9 +1466,8 @@ struct WaylandSubsurfaceMpvHost::Impl {
             if (initSeq > completedHostSyncSeq) {
                 completedHostSyncSeq = initSeq;
             }
-        } else if (hostSyncPumpTimer && !hostSyncPumpTimer->isActive()) {
-            hostSyncPumpTimer->start(2);
         }
+        updateHostQueuePumpTimer();
     }
 #endif // LUMA_HAS_WAYLAND_NATIVE && LUMA_HAS_WAYLAND_SERVER
 

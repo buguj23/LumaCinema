@@ -630,6 +630,7 @@ private:
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
+    void refreshVideoParamsAsync();
     void updateDerivedFrameNumber();
     void resetTelemetryCounters();
     void cleanupTempFiles();

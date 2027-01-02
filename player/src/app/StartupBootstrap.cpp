@@ -700,19 +700,31 @@ int runSelfTestMode(QGuiApplication &app,
         const bool requiresVideoFrame =
             (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"))
             && !cli.firstMedia.isEmpty();
+        const bool missingHdrMetadata =
+            (cli.selfTestProfile == QLatin1String("hdr")) && player.hdrFormatTag().trimmed().isEmpty();
         if (forcedExitCode < 0 && requiresVideoFrame && player.lastError().isEmpty()
-            && player.decodedFrameCount() == 0 && !*deferredForFirstFrame) {
+            && (player.decodedFrameCount() == 0 || missingHdrMetadata) && !*deferredForFirstFrame) {
             *deferredForFirstFrame = true;
             auto resumed = std::make_shared<bool>(false);
-            auto conn = std::make_shared<QMetaObject::Connection>();
-            auto resume = [finishSelfTestFn, forcedExitCode, conn, resumed]() {
+            auto connFrame = std::make_shared<QMetaObject::Connection>();
+            auto connColor = std::make_shared<QMetaObject::Connection>();
+            auto resumeNow = [finishSelfTestFn, forcedExitCode, connFrame, connColor, resumed]() {
                 if (*resumed) return;
                 *resumed = true;
-                QObject::disconnect(*conn);
+                QObject::disconnect(*connFrame);
+                QObject::disconnect(*connColor);
                 (*finishSelfTestFn)(forcedExitCode);
             };
-            *conn = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, resume);
-            QTimer::singleShot(3000, &app, resume);
+            auto maybeResume = [&player, &cli, resumeNow]() {
+                if (player.decodedFrameCount() == 0) return;
+                if (cli.selfTestProfile == QLatin1String("hdr") && player.hdrFormatTag().trimmed().isEmpty()) return;
+                resumeNow();
+            };
+            *connFrame = QObject::connect(
+                &player, &MpvPlayerController::firstFrameRendered, &app, maybeResume, Qt::QueuedConnection);
+            *connColor = QObject::connect(
+                &player, &MpvPlayerController::colorManagementChanged, &app, maybeResume, Qt::QueuedConnection);
+            QTimer::singleShot(3000, &app, resumeNow);
             return;
         }
         if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {

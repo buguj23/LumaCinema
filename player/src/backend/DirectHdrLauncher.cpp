@@ -147,10 +147,16 @@ DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
         }
     });
     connect(m_ipc, &MpvIpcTransport::propertyChanged, this, &DirectHdrLauncher::handleIpcPropertyChanged);
-    connect(m_ipc, &MpvIpcTransport::fileLoaded, this, &DirectHdrLauncher::fileLoaded);
+    connect(m_ipc, &MpvIpcTransport::fileLoaded, this, [this]() {
+        refreshVideoParamsAsync();
+        emit fileLoaded();
+    });
     connect(m_ipc, &MpvIpcTransport::endFile, this, &DirectHdrLauncher::endFile);
     connect(m_ipc, &MpvIpcTransport::seekStarted, this, &DirectHdrLauncher::seekStarted);
-    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, &DirectHdrLauncher::playbackRestarted);
+    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, [this]() {
+        refreshVideoParamsAsync();
+        emit playbackRestarted();
+    });
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
@@ -579,6 +585,38 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     return true;
 }
 
+void DirectHdrLauncher::refreshVideoParamsAsync() {
+    if (!m_active || !m_ipc || !m_ipc->isConnected()) {
+        return;
+    }
+    struct QuerySpec {
+        int id;
+        const char *name;
+    };
+    static constexpr QuerySpec kSpecs[] = {
+        {16, "video-params/gamma"},
+        {17, "video-params/primaries"},
+        {18, "video-params/hw-pixelformat"},
+        {19, "video-params/pixelformat"},
+    };
+    const uint64_t gen = m_launchGen;
+    auto emitter = m_emitter;
+    for (const auto &spec : kSpecs) {
+        const QString propName = QString::fromLatin1(spec.name);
+        const int propId = spec.id;
+        m_ipc->getPropertyAsync(propName, [emitter, gen, propId, propName](const QJsonValue &data, const QString &err) {
+            if (err != QLatin1String("success") || data.isNull() || data.isUndefined()) {
+                return;
+            }
+            emitter->post([gen, propId, propName, data](DirectHdrLauncher *self) {
+                if (self->m_active && self->m_launchGen == gen) {
+                    self->handleIpcPropertyChanged(propId, propName, data);
+                }
+            });
+        });
+    }
+}
+
 void DirectHdrLauncher::resetTelemetryCounters() {
     m_activeVideoOutput.clear();
     m_estimatedFrameNumber = 0;
@@ -590,10 +628,13 @@ void DirectHdrLauncher::resetTelemetryCounters() {
 }
 
 void DirectHdrLauncher::updateDerivedFrameNumber() {
-    if (!m_hasVideoTrack && m_activeVideoOutput.isEmpty()) {
+    if (!m_hasVideoTrack || m_activeVideoOutput.isEmpty()) {
         return;
     }
     uint64_t derived = m_timePosFrameCounter;
+    if (m_subsurfaceHost) {
+        derived = std::max(derived, m_subsurfaceHost->stats().presentedFrames);
+    }
     if (m_lastObservedPos > 0.0) {
         if (m_observedFps > 0.1) {
             derived = std::max<uint64_t>(
@@ -602,6 +643,10 @@ void DirectHdrLauncher::updateDerivedFrameNumber() {
         } else {
             derived = std::max<uint64_t>(derived, 1ULL);
         }
+    } else if (m_lastObservedPos >= 0.0) {
+        // mpv reports 0-indexed estimated-frame-number=0 and time-pos=0.0 once the first video
+        // frame is decoded and displayed on an active VO (even when a headless audio clock is idle).
+        derived = std::max<uint64_t>(derived, 1ULL);
     }
     m_estimatedFrameNumber = std::max(m_estimatedFrameNumber, derived);
 }
@@ -677,8 +722,12 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
             const int w = data.toInt();
             telemetry[QStringLiteral("width")] = w;
             if (w > 0) {
+                const bool newlyDetected = !m_hasVideoTrack;
                 m_hasVideoTrack = true;
                 updateDerivedFrameNumber();
+                if (newlyDetected) {
+                    refreshVideoParamsAsync();
+                }
             }
         }
         break;
@@ -687,8 +736,12 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
             const int h = data.toInt();
             telemetry[QStringLiteral("height")] = h;
             if (h > 0) {
+                const bool newlyDetected = !m_hasVideoTrack;
                 m_hasVideoTrack = true;
                 updateDerivedFrameNumber();
+                if (newlyDetected) {
+                    refreshVideoParamsAsync();
+                }
             }
         }
         break;
@@ -725,6 +778,7 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         telemetry[QStringLiteral("currentVo")] = m_activeVideoOutput;
         if (!m_activeVideoOutput.isEmpty()) {
             updateDerivedFrameNumber();
+            refreshVideoParamsAsync();
         }
         break;
     case 24:

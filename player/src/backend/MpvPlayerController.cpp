@@ -359,7 +359,8 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             }
         }
         if (!m_isAudioOnly && m_mediaInfo.value(QStringLiteral("width")).toInt() > 0
-            && m_mediaInfo.value(QStringLiteral("height")).toInt() > 0) {
+            && m_mediaInfo.value(QStringLiteral("height")).toInt() > 0
+            && (!m_directHdrActive || !m_directLauncher->activeVideoOutput().isEmpty())) {
             if (!m_hasVideoFrame) {
                 m_hasVideoFrame = true;
                 emit videoFrameChanged();
