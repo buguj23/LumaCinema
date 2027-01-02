@@ -616,6 +616,7 @@ signals:
     void endFile(const QString &reason, const QString &fileError);
     void seekStarted();
     void playbackRestarted();
+    void firstFrameDecoded();
     void processError(const QString &message);
     void lowVramWarning(const QString &message);
     void fallbackToEmbeddedRequested(const QString &reason);
@@ -630,6 +631,8 @@ private:
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
+    void updateEstimatedFrameNumber(uint64_t count);
+    void refreshEstimatedFrameNumberAsync();
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
@@ -640,6 +643,9 @@ private:
     QString m_activeVideoOutput;
     uint64_t m_estimatedFrameNumber = 0;
     uint64_t m_droppedFrames = 0;
+    double m_lastFps = 0.0;
+    bool m_frameQueryInFlight = false;
+    bool m_playbackRestarted = false;
     double m_lastSyncedPos = -1.0;
     uint64_t m_launchGen = 0;
     DirectEmbedMode m_embedMode = DirectEmbedMode::ExternalWindow;

@@ -435,6 +435,9 @@ def run_upscale_shader_regression(
         env["GALLIUM_DRIVER"] = "llvmpipe"
         env.pop("LUMA_RHI_BACKEND", None)
     env["LUMA_NO_AUTOSPAWN_HUB"] = "1"
+    # This pixel-regression gate specifically verifies embedded libmpv
+    # (MPV_RENDER_API_TYPE_OPENGL) GLSL shaders via QQuickWindow::grabWindow().
+    env["LUMA_DIRECT_EMBED_MODE"] = "embedded"
     env["LUMA_ENABLE_VERIFY"] = "1"
     env["LUMA_VERIFY_OUT_DIR"] = str(captures_dir)
     env["LUMA_MPV_LOG"] = "1"

@@ -202,6 +202,13 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             emit seekPendingChanged();
         }
     });
+    connect(m_directLauncher, &DirectHdrLauncher::firstFrameDecoded, this, [this]() {
+        if (!m_directHdrActive) return;
+        if (!m_firstFrameEmittedForLoad) {
+            m_firstFrameEmittedForLoad = true;
+            emit firstFrameRendered();
+        }
+    });
     connect(m_directLauncher, &DirectHdrLauncher::endFile, this, [this](const QString &reason, const QString &fileError) {
         if (!m_directHdrActive) return;
         if (m_seekPending) {
@@ -357,10 +364,6 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (!m_hasVideoFrame) {
                 m_hasVideoFrame = true;
                 emit videoFrameChanged();
-            }
-            if (!m_firstFrameEmittedForLoad) {
-                m_firstFrameEmittedForLoad = true;
-                emit firstFrameRendered();
             }
         }
         if (t.contains(QStringLiteral("fps")) && t.value(QStringLiteral("fps")).toDouble() > 0.1) {
@@ -981,7 +984,7 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
                     if (self->m_waylandBridge) {
                         self->m_waylandBridge->requestPresentationFeedback();
                     }
-                    if (!self->m_firstFrameEmittedForLoad) {
+                    if (!self->m_directHdrActive && !self->m_autoSubsurfaceLaunchPending && !self->m_firstFrameEmittedForLoad) {
                         self->m_firstFrameEmittedForLoad = true;
                         emit self->firstFrameRendered();
                     }
