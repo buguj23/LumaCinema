@@ -639,6 +639,7 @@ private:
                              QString *errorOut = nullptr);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
+    void refreshVideoParamsAsync();
     void resetPlaybackTelemetry();
     void updateDerivedFrameCount();
     void cleanupTempFiles();
@@ -656,6 +657,7 @@ private:
     double m_observedTimePos = -1.0;
     double m_lastCountedTimePos = -1.0;
     bool m_reanchorTimePosOnNextSample = false;
+    bool m_hasVideoTrack = false;
     bool m_screenshotInFlight = false;
     double m_lastSyncedPos = -1.0;
     QString m_recentStderr;

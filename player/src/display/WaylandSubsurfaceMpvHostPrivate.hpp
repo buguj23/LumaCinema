@@ -63,9 +63,29 @@ struct WaylandSubsurfaceMpvHost::Impl {
     struct ForwardedGlobal {
         Impl *impl = nullptr;
         uint32_t hostName = 0;
+        uint32_t serverName = 0;
         uint32_t version = 1;
         const wl_interface *interface = nullptr;
-        wl_global *serverGlobal = nullptr;
+    };
+
+    struct ServerGlobalEntry {
+        uint32_t serverName = 0;
+        const wl_interface *interface = nullptr;
+        uint32_t version = 1;
+        void *bindData = nullptr;
+        wl_global_bind_func_t bindFn = nullptr;
+    };
+
+    struct PendingHostSync {
+        uint64_t seq = 0;
+        wl_host::HostSyncBarrier *barrier = nullptr;
+    };
+
+    struct DeferredClientSync {
+        Impl *impl = nullptr;
+        wl_resource *callbackRes = nullptr;
+        uint64_t waitForHostSeq = 0;
+        wl_listener destroyListener{};
     };
 
     struct ProxyObject {
@@ -105,14 +125,23 @@ struct WaylandSubsurfaceMpvHost::Impl {
     wl_client *activeXdgClient = nullptr;
 
     QSocketNotifier *socketNotifier = nullptr;
+    QTimer *hostSyncPumpTimer = nullptr;
     wl_event_queue *hostQueue = nullptr;
     QMetaObject::Connection hostQueueAwakeConn;
     QMetaObject::Connection hostQueueBlockConn;
 
     wl_host::HostRegistry *hostRegistry = nullptr;
     std::vector<std::unique_ptr<ForwardedGlobal>> forwardedGlobals;
-    wl_global *localCompositorGlobal = nullptr;
-    wl_global *xdgWmBaseGlobal = nullptr;
+    uint32_t nextServerGlobalName = 1;
+    std::vector<ServerGlobalEntry> serverGlobals;
+    std::unordered_set<wl_resource *> clientRegistries;
+
+    uint64_t nextHostSyncSeq = 0;
+    uint64_t completedHostSyncSeq = 0;
+    uint64_t initialGlobalsSyncSeq = 0;
+    bool hostGlobalsReady = false;
+    std::vector<PendingHostSync> pendingHostSyncs;
+    std::vector<DeferredClientSync *> deferredClientSyncs;
 
     std::unordered_map<wl_resource *, ProxyObject *> resourceToProxy;
     std::unordered_map<wl_proxy *, ProxyObject *> hostToProxy;
@@ -132,7 +161,22 @@ struct WaylandSubsurfaceMpvHost::Impl {
     void flushServerClients();
     void flushServerClientsIfDirty();
     void pumpHostQueue();
-    void roundtripHostQueue();
+
+    uint32_t registerServerGlobal(const wl_interface *iface, uint32_t version,
+                                  void *bindData, wl_global_bind_func_t bindFn);
+    void unregisterServerGlobal(uint32_t sname);
+    void resolveDeferredClientSyncs();
+    void updateHostQueuePumpTimer();
+    void completeHostSyncBarrier(uint64_t seq);
+    void enqueueHostSyncBarrier();
+    void cancelPendingSyncsForTeardown();
+
+    static void onDeferredClientSyncDestroyed(wl_listener *listener, void *);
+    static void onClientRegistryDestroy(wl_resource *res);
+    static void clientRegistryBind(wl_client *wlClient, wl_resource *regRes, uint32_t name,
+                                   const char *interfaceName, uint32_t version, uint32_t id);
+    static void clientDisplaySync(wl_client *wlClient, wl_resource *displayRes, uint32_t callbackId);
+    static void clientDisplayGetRegistry(wl_client *wlClient, wl_resource *displayRes, uint32_t registryId);
 
     QSize computePhysicalPixelSize() const;
     QSize computeLogicalSize() const;

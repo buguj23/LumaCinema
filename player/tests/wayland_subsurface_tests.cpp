@@ -996,6 +996,7 @@ struct HostHarness {
         }
         tmpAdapter = std::make_unique<WaylandDisplayAdapter>();
         if (!tmpAdapter->connectExternalDisplay(hostDisplay, nullptr)
+            || !pumpQtUntil([this]() { return tmpAdapter->isInitialSyncComplete(); })
             || !tmpAdapter->compositor()
             || !tmpAdapter->subcompositor()) {
             return false;
@@ -1006,7 +1007,8 @@ struct HostHarness {
             return false;
         }
         hostAdapter = std::make_unique<WaylandDisplayAdapter>();
-        if (!hostAdapter->connectExternalDisplay(hostDisplay, qtParentSurface)) {
+        if (!hostAdapter->connectExternalDisplay(hostDisplay, qtParentSurface)
+            || !pumpQtUntil([this]() { return hostAdapter->isInitialSyncComplete(); })) {
             return false;
         }
         return true;
@@ -1278,6 +1280,8 @@ void testColorManagementForwarding() {
 
         WaylandSubsurfaceMpvHost host(harness.hostAdapter.get());
         expect(host.start(), "WaylandSubsurfaceMpvHost starts with CM-capable mock compositor");
+        expect(pumpQtUntil([&]() { return host.isHostGlobalsReady(); }),
+               "WaylandSubsurfaceMpvHost finishes async host global enumeration");
         expect(host.isColorManagementForwarded()
                    && host.forwardedGlobalNames().contains(QStringLiteral("wp_color_manager_v1")),
                "WaylandSubsurfaceMpvHost forwards wp_color_manager_v1 when advertised by compositor");
@@ -1312,6 +1316,8 @@ void testColorManagementForwarding() {
 
         WaylandSubsurfaceMpvHost host(harness.hostAdapter.get());
         expect(host.start(), "WaylandSubsurfaceMpvHost starts without wp_color_manager_v1");
+        expect(pumpQtUntil([&]() { return host.isHostGlobalsReady(); }),
+               "WaylandSubsurfaceMpvHost finishes async host global enumeration without CM");
         expect(!host.isColorManagementForwarded()
                    && !host.forwardedGlobalNames().contains(QStringLiteral("wp_color_manager_v1")),
                "WaylandSubsurfaceMpvHost does not forward wp_color_manager_v1 when compositor omits it");

@@ -172,7 +172,10 @@ void WaylandSubsurfaceMpvHost::Impl::onProxyResourceDestroy(wl_resource *res) {
         }
         obj->hostProxy = nullptr;
         obj->hostOwned = false;
-        if (impl) impl->flushHostDisplay();
+        if (impl) {
+            impl->flushHostDisplay();
+            impl->updateHostQueuePumpTimer();
+        }
     }
     delete obj;
 }
@@ -449,13 +452,14 @@ int WaylandSubsurfaceMpvHost::Impl::onClientRequest(const void *, void *target, 
         obj->hostProxy = nullptr;
         obj->hostOwned = false;
         wl_resource_destroy(clientRes);
+        impl->updateHostQueuePumpTimer();
     }
 
     impl->flushHostDisplay();
 
-    // Synchronize host reply bursts before libwayland-server answers a client's subsequent
-    // wl_display.sync (critical for NVIDIA Vulkan WSI zwp_linux_dmabuf_v1.get_surface_feedback
-    // and wp_color_manager_v1 queries).
+    // Schedule a non-blocking host wl_display_sync barrier so any subsequent client
+    // wl_display.sync waits until host reply bursts have been forwarded (critical for
+    // NVIDIA Vulkan WSI zwp_linux_dmabuf_v1.get_surface_feedback and wp_color_manager_v1 queries).
     if ((std::strcmp(ifaceName, "zwp_linux_dmabuf_v1") == 0
          && (std::strcmp(msg->name, "get_default_feedback") == 0
              || std::strcmp(msg->name, "get_surface_feedback") == 0))
@@ -465,7 +469,7 @@ int WaylandSubsurfaceMpvHost::Impl::onClientRequest(const void *, void *target, 
             && std::strcmp(msg->name, "get_preferred") == 0)
         || (std::strcmp(ifaceName, "wp_image_description_v1") == 0
             && std::strcmp(msg->name, "get_information") == 0)) {
-        impl->roundtripHostQueue();
+        impl->enqueueHostSyncBarrier();
     }
     return 0;
 }
@@ -489,6 +493,7 @@ WaylandSubsurfaceMpvHost::Impl::registerProxyPair(wl_resource *clientRes,
     }
     wl_resource_set_dispatcher(clientRes, &Impl::onClientRequest, nullptr, obj, &Impl::onProxyResourceDestroy);
     wl_proxy_add_dispatcher(hostProxy, &Impl::onHostEvent, nullptr, obj);
+    updateHostQueuePumpTimer();
     return obj;
 }
 
@@ -517,7 +522,7 @@ void WaylandSubsurfaceMpvHost::Impl::onForwardedGlobalBind(wl_client *wlClient, 
         || std::strcmp(iname, "wp_presentation") == 0
         || std::strcmp(iname, "wp_color_manager_v1") == 0
         || std::strcmp(iname, "wp_color_representation_manager_v1") == 0) {
-        impl->roundtripHostQueue();
+        impl->enqueueHostSyncBarrier();
     }
 }
 

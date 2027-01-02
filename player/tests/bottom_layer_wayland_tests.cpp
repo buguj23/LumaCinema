@@ -743,7 +743,9 @@ void runWaylandSubsurfaceMpvHostTests(int &g_passed, int &g_failed) {
             if (hostDpy) {
                 {
                     WaylandDisplayAdapter tmpAdapter;
-                    const bool tmpOk = tmpAdapter.connectExternalDisplay(hostDpy, nullptr)
+                    const bool tmpConnected = tmpAdapter.connectExternalDisplay(hostDpy, nullptr);
+                    const bool tmpSynced = tmpConnected && pumpUntil([&]() { return tmpAdapter.isInitialSyncComplete(); });
+                    const bool tmpOk = tmpSynced
                                        && tmpAdapter.compositor() && tmpAdapter.subcompositor()
                                        && tmpAdapter.viewporter();
                     expect(tmpOk, "WaylandDisplayAdapter binds compositor, subcompositor, and wp_viewporter");
@@ -752,12 +754,16 @@ void runWaylandSubsurfaceMpvHostTests(int &g_passed, int &g_failed) {
                         wl_display_roundtrip(hostDpy);
                         {
                             WaylandDisplayAdapter hostAdapter;
-                            expect(hostAdapter.connectExternalDisplay(hostDpy, parentSurf),
+                            const bool hostAdapterOk = hostAdapter.connectExternalDisplay(hostDpy, parentSurf)
+                                                       && pumpUntil([&]() { return hostAdapter.isInitialSyncComplete(); });
+                            expect(hostAdapterOk,
                                    "WaylandDisplayAdapter attaches Qt parent wl_surface");
 
                             WaylandSubsurfaceMpvHost proxyHost(&hostAdapter);
                             proxyHost.setResizeDebounceMs(10);
-                            expect(proxyHost.start() && proxyHost.isServerRunning(),
+                            const bool proxyStarted = proxyHost.start() && proxyHost.isServerRunning()
+                                                      && pumpUntil([&]() { return proxyHost.isHostGlobalsReady(); });
+                            expect(proxyStarted,
                                    "WaylandSubsurfaceMpvHost starts against MiniHostCompositor");
 
                             const int clientFd = proxyHost.takeClientSocketFd();
