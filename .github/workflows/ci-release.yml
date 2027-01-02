@@ -68,9 +68,13 @@ jobs:
             echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
             exit 1
           fi
-          if ! cmp -s packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock; then
-            echo "[ERROR] Cloned CamillaDSP Cargo.lock differs from committed packaging/ci/camilladsp-Cargo.lock" >&2
-            exit 1
+          if [[ -f /tmp/camilladsp-src/Cargo.lock ]]; then
+            if ! cmp -s packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock; then
+              echo "[ERROR] Cloned CamillaDSP Cargo.lock differs from committed packaging/ci/camilladsp-Cargo.lock" >&2
+              exit 1
+            fi
+          else
+            cp packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock
           fi
           cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
             --locked --release --features pipewire-backend
