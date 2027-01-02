@@ -444,6 +444,70 @@ pub fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+pub(crate) fn evaluate_strict_public_redirect(
+    previous: &[Url],
+    dest: &Url,
+) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("Too many HTTP redirects");
+    }
+    if !matches!(dest.scheme(), "http" | "https") {
+        return Err("Blocked redirect to unsupported URI scheme");
+    }
+    if previous.iter().any(|u| u.scheme() == "https") && dest.scheme() == "http" {
+        return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
+    }
+    if should_bypass_proxy(dest) {
+        return Err("Blocked SSRF redirect to private, loopback, or LAN-only address");
+    }
+    Ok(())
+}
+
+/// Strict public-only redirect policy for untrusted remote URLs (e.g. IPTV feeds and
+/// server-supplied OpenSubtitles download links). Blocks every redirect hop to private,
+/// loopback, link-local, or LAN-only destinations regardless of origin.
+pub fn strict_public_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_strict_public_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Validates an untrusted remote URL before issuing a public-only HTTP request.
+/// Rejects non-HTTP(S) schemes, missing hosts, private/loopback/link-local/CGNAT/ULA/NAT64
+/// addresses, and LAN-only domains.
+pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url.trim()).map_err(|e| format!("无效远程 URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "已拦截不支持的协议 '{}'（仅允许 http / https）",
+            parsed.scheme()
+        ));
+    }
+    if parsed.host().is_none() || should_bypass_proxy(&parsed) {
+        return Err("已拦截 SSRF：拒绝访问本机回环、内网保留或局域网地址".into());
+    }
+    Ok(parsed)
+}
+
+/// Shared public-only HTTP client for untrusted server-supplied or user-supplied public URLs.
+/// Always enforces `SsrfSafeDnsResolver` and `strict_public_redirect_policy()`.
+pub fn public_fetch_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .redirect(strict_public_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
 fn has_proxy_env() -> bool {
     [
         "HTTP_PROXY",
@@ -894,5 +958,86 @@ mod tests {
 
         origin_srv.await.unwrap();
         canary_srv.abort();
+    }
+
+    #[test]
+    fn validate_public_fetch_url_blocks_private_loopback_and_lan_only_targets() {
+        for blocked in [
+            "http://127.0.0.1/file",
+            "http://[::1]/file",
+            "http://localhost/file",
+            "http://10.0.0.1/file",
+            "http://172.16.0.1/file",
+            "http://192.168.1.1/file",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/file",
+            "http://[fc00::1]/file",
+            "http://[fe80::1]/file",
+            "http://[64:ff9b::127.0.0.1]/file",
+            "http://nas.local/file",
+            "http://service.internal/file",
+            "http://router.home.arpa/file",
+            "http://media.lan/file",
+            "http://box.localdomain/file",
+            "http://intranet/file",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                validate_public_fetch_url(blocked).is_err(),
+                "Expected validate_public_fetch_url to reject '{blocked}'"
+            );
+        }
+
+        for allowed in [
+            "https://www.opensubtitles.com/download/12345/movie.srt",
+            "http://93.184.216.34/playlist.m3u",
+        ] {
+            assert!(
+                validate_public_fetch_url(allowed).is_ok(),
+                "Expected validate_public_fetch_url to allow '{allowed}'"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_public_redirect_policy_blocks_private_and_lan_targets_regardless_of_origin() {
+        let public_origin = Url::parse("https://www.opensubtitles.com/download/1").unwrap();
+        let private_origin = Url::parse("http://127.0.0.1:8080/origin").unwrap();
+
+        // Cross-origin public-to-public HTTPS redirect is allowed for public downloads.
+        let public_cdn = Url::parse("https://dl.opensubtitles.org/files/1.srt").unwrap();
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&public_origin), &public_cdn)
+                .is_ok()
+        );
+
+        // HTTPS-to-HTTP downgrade is blocked.
+        let downgrade = Url::parse("http://dl.opensubtitles.org/files/1.srt").unwrap();
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&public_origin), &downgrade)
+                .is_err()
+        );
+
+        // Private, loopback, and LAN-only redirect destinations are blocked regardless of origin.
+        for origin in [&public_origin, &private_origin] {
+            for blocked in [
+                "http://127.0.0.1/admin",
+                "https://[::1]/admin",
+                "https://10.0.0.1/internal",
+                "https://192.168.1.1/nas",
+                "https://169.254.169.254/latest/meta-data",
+                "https://nas.local/secret",
+                "https://media.lan/secret",
+                "https://intranet/secret",
+                "file:///etc/passwd",
+            ] {
+                let dest = Url::parse(blocked).unwrap();
+                assert!(
+                    evaluate_strict_public_redirect(std::slice::from_ref(origin), &dest).is_err(),
+                    "Expected strict_public_redirect_policy to block {origin} -> {blocked}"
+                );
+            }
+        }
     }
 }
