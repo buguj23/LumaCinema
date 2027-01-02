@@ -150,7 +150,25 @@ DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     connect(m_ipc, &MpvIpcTransport::fileLoaded, this, &DirectHdrLauncher::fileLoaded);
     connect(m_ipc, &MpvIpcTransport::endFile, this, &DirectHdrLauncher::endFile);
     connect(m_ipc, &MpvIpcTransport::seekStarted, this, &DirectHdrLauncher::seekStarted);
-    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, &DirectHdrLauncher::playbackRestarted);
+    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, [this]() {
+        if (!m_active) return;
+        m_playbackRestartedOnce = true;
+        if (m_ipc && m_ipc->isConnected()) {
+            const uint64_t gen = m_launchGen;
+            m_ipc->getPropertyAsync(QStringLiteral("estimated-frame-number"),
+                                    [this, gen](const QJsonValue &val, const QString &err) {
+                                        if (!m_active || m_launchGen != gen) return;
+                                        if (err == QLatin1String("success") && val.isDouble()) {
+                                            const uint64_t n =
+                                                static_cast<uint64_t>(std::max<qint64>(0, val.toInteger()));
+                                            if (n > m_estimatedFrameNumber) {
+                                                m_estimatedFrameNumber = n;
+                                            }
+                                        }
+                                    });
+        }
+        emit playbackRestarted();
+    });
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
@@ -448,6 +466,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     m_embedMode = launchParams.embedMode;
     m_lastSyncedPos = p.startPosition;
     m_ipcConnectedOnce = false;
+    m_playbackRestartedOnce = false;
     m_paused = false;
     m_activeVideoOutput.clear();
     m_estimatedFrameNumber = 0;
@@ -459,6 +478,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         m_ipc->disconnectSocket(true);
         m_activeVideoOutput.clear();
         m_estimatedFrameNumber = 0;
+        m_playbackRestartedOnce = false;
         m_droppedFrames = 0;
         if (m_subsurfaceHost) {
             m_subsurfaceHost->teardown();
@@ -514,6 +534,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
             m_estimatedFrameNumber = 0;
+            m_playbackRestartedOnce = false;
             m_droppedFrames = 0;
             if (m_subsurfaceHost) {
                 m_subsurfaceHost->teardown();
@@ -751,6 +772,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
             m_estimatedFrameNumber = 0;
+            m_playbackRestartedOnce = false;
             m_droppedFrames = 0;
             m_proc->disconnect(this);
             m_proc->terminate();
@@ -769,6 +791,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
             m_estimatedFrameNumber = 0;
+            m_playbackRestartedOnce = false;
             m_droppedFrames = 0;
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
@@ -794,6 +817,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
         if (m_ipc) m_ipc->disconnectSocket(true);
         m_activeVideoOutput.clear();
         m_estimatedFrameNumber = 0;
+        m_playbackRestartedOnce = false;
         m_droppedFrames = 0;
         cleanupTempFiles();
     }

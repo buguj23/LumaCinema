@@ -207,6 +207,16 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
             emit seekPendingChanged();
         }
+        if (!m_isAudioOnly) {
+            if (!m_hasVideoFrame) {
+                m_hasVideoFrame = true;
+                emit videoFrameChanged();
+            }
+            if (!m_firstFrameEmittedForLoad) {
+                m_firstFrameEmittedForLoad = true;
+                emit firstFrameRendered();
+            }
+        }
     });
     connect(m_directLauncher, &DirectHdrLauncher::endFile, this, [this](const QString &reason, const QString &fileError) {
         if (!m_directHdrActive) return;
@@ -363,10 +373,6 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
             if (!m_hasVideoFrame) {
                 m_hasVideoFrame = true;
                 emit videoFrameChanged();
-            }
-            if (!m_firstFrameEmittedForLoad) {
-                m_firstFrameEmittedForLoad = true;
-                emit firstFrameRendered();
             }
         }
         if (t.contains(QStringLiteral("fps")) && t.value(QStringLiteral("fps")).toDouble() > 0.1) {
@@ -1165,7 +1171,7 @@ uint64_t MpvPlayerController::decodedFrameCount() const {
 #if LUMA_HAS_NATIVE_PLACEBO
     if (nativePlaybackSelected()) return m_native->engine->diagnostics().value(QStringLiteral("decodedFrames")).toULongLong();
 #endif
-    if (m_directHdrActive) return m_directLauncher->estimatedFrameNumber();
+    if (m_directHdrActive) return m_directLauncher->decodedFrameCount();
     const uint64_t rendered = m_presentedFrames.load(std::memory_order_relaxed);
     if (!m_mpv) return rendered;
     const uint64_t mpvCount = m_estimatedFrameNumber.load(std::memory_order_relaxed);
