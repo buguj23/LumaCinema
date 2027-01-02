@@ -41,8 +41,9 @@ Item {
 
     function clampScrollY(v) {
         if (!flickable) return 0
-        var maxY = Math.max(0, flickable.contentHeight - flickable.height)
-        return Math.max(0, Math.min(v, maxY))
+        var minY = flickable.originY
+        var maxY = minY + Math.max(0, flickable.contentHeight - flickable.height)
+        return Math.max(minY, Math.min(v, maxY))
     }
 
     function resetGuards() {
@@ -93,12 +94,14 @@ Item {
 
     function scrollToLibrary() {
         resetGuards()
-        snapTo(bodySnapY, snapDurationMs)
+        var minY = flickable ? flickable.originY : 0
+        snapTo(minY + bodySnapY, snapDurationMs)
     }
 
     function scrollToHeroTop() {
         resetGuards()
-        snapTo(0, snapDurationMs)
+        var minY = flickable ? flickable.originY : 0
+        snapTo(minY, snapDurationMs)
     }
 
     // Returns true if the wheel event was handled vertically and should be accepted,
@@ -155,8 +158,9 @@ Item {
             snapLockHardMaxMs = 0
         }
 
-        var bodyY = clampScrollY(bodySnapY)
-        if (bodyY < 1) return true
+        var minY = flickable.originY
+        var bodyY = clampScrollY(minY + bodySnapY)
+        if (bodyY - minY < 1) return true
         var curY = flickable.contentY
 
         if (goingDown) {
@@ -219,7 +223,7 @@ Item {
             return true
         }
 
-        if (curY <= 1) return true
+        if (curY <= minY + 1) return true
 
         // At top of body: absorb residual upward coasting so scrolling up settles cleanly at bodyY first
         if (curY >= bodyY - 2) {
@@ -248,7 +252,7 @@ Item {
         snapLockUntilMs = now + snapDurationMs + 120
         snapLockHardMaxMs = now + 1400
         snapLastEventMs = now
-        snapTo(0, snapDurationMs)
+        snapTo(minY, snapDurationMs)
         return true
     }
 }
