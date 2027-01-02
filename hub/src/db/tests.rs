@@ -3377,6 +3377,300 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
 }
 
 #[test]
+fn iptv_batched_enrich_now_next_matches_semantics_with_bounded_queries() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (db, path) = temp_db("iptv_batched_epg");
+    // Create 312 channels (310 distinct tvg_ids > EPG_BATCH_CHUNK_SIZE=250) including duplicate tvg_id,
+    // overlapping now programs, upcoming-only channels, now-only channels, and empty tvg_id.
+    let mut m3u = String::from("#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml\"\n");
+    for i in 0..310 {
+        m3u.push_str(&format!(
+            "#EXTINF:-1 tvg-id=\"ch-{i}\" group-title=\"Grp{}\",Channel {i}\nhttp://tv.example/ch_{i}.m3u8\n",
+            i % 4
+        ));
+    }
+    // Duplicate tvg_id sharing ch-0
+    m3u.push_str("#EXTINF:-1 tvg-id=\"ch-0\" group-title=\"Grp0\",Channel 0 Backup\nhttp://tv.example/ch_0_bak.m3u8\n");
+    // Empty tvg_id
+    m3u.push_str("#EXTINF:-1 group-title=\"Grp0\",No EPG Channel\nhttp://tv.example/no_epg.m3u8\n");
+    assert_eq!(db.import_m3u_content(&m3u).unwrap(), 312);
+
+    let now_utc: i64 = 1_767_177_000; // 2025-12-31T10:30:00Z
+    let mut programs = Vec::new();
+    for i in 0..310 {
+        let tvg = format!("ch-{i}");
+        if i == 0 {
+            // Overlapping now programs: latest start_utc must win for now;
+            // program starting before now.end_utc must be skipped for next.
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc - 1800,
+                end_utc: now_utc + 1800,
+                title: "Earlier Now".into(),
+                description: String::new(),
+            });
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc - 600,
+                end_utc: now_utc + 2400,
+                title: "Latest Now".into(),
+                description: String::new(),
+            });
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc + 600,
+                end_utc: now_utc + 3000,
+                title: "Overlapping Should Skip".into(),
+                description: String::new(),
+            });
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc + 2400,
+                end_utc: now_utc + 5400,
+                title: "True Next".into(),
+                description: String::new(),
+            });
+        } else if i == 1 {
+            // No current program, only upcoming (must use now_utc + 1 as floor)
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc + 900,
+                end_utc: now_utc + 3600,
+                title: "Upcoming Only".into(),
+                description: String::new(),
+            });
+        } else if i == 2 {
+            // Current program only, no next
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc - 300,
+                end_utc: now_utc + 1200,
+                title: "Now Only".into(),
+                description: String::new(),
+            });
+        } else {
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc - 900,
+                end_utc: now_utc + 900,
+                title: format!("Now {i}"),
+                description: String::new(),
+            });
+            programs.push(EpgProgram {
+                tvg_id: tvg.clone(),
+                start_utc: now_utc + 900,
+                end_utc: now_utc + 2700,
+                title: format!("Next {i}"),
+                description: String::new(),
+            });
+        }
+    }
+    db.replace_iptv_epg_programs("https://epg.example.com/guide.xml", &programs, now_utc)
+        .unwrap();
+
+    // Count SQLite SELECT executions via authorizer.
+    let select_count = Arc::new(AtomicUsize::new(0));
+    for r in db.ensure_read_pool().iter() {
+        let conn = r.lock().unwrap();
+        let counter = Arc::clone(&select_count);
+        conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+    }
+
+    // Fetch all 312 channels (310 distinct tvg_ids -> 2 chunks of <= 250).
+    // Previously this ran 2 * 310 = 620 EPG SELECTs; batched runs <= 20 SELECT events total.
+    select_count.store(0, Ordering::SeqCst);
+    let page = db
+        .list_iptv_page_at(
+            IptvListRequest {
+                group: None,
+                query: None,
+                limit: 320,
+                offset: 0,
+                cursor: None,
+                include_meta: false,
+            },
+            now_utc,
+        )
+        .unwrap();
+    let total_selects = select_count.load(Ordering::SeqCst);
+    assert_eq!(page.channels.len(), 312);
+    assert!(
+        total_selects <= 20,
+        "batched EPG enrichment for 310 distinct tvg_ids must use bounded queries, got {total_selects}"
+    );
+
+    // Verify exact semantics
+    assert_eq!(page.channels[0].now_title, "Latest Now");
+    assert_eq!(page.channels[0].next_title, "True Next");
+    assert_eq!(page.channels[1].now_title, "");
+    assert_eq!(page.channels[1].next_title, "Upcoming Only");
+    assert_eq!(page.channels[2].now_title, "Now Only");
+    assert_eq!(page.channels[2].next_title, "");
+    assert_eq!(page.channels[309].now_title, "Now 309");
+    assert_eq!(page.channels[309].next_title, "Next 309");
+    // Duplicate tvg_id ch-0 backup gets identical now/next
+    assert_eq!(page.channels[310].now_title, "Latest Now");
+    assert_eq!(page.channels[310].next_title, "True Next");
+    // Empty tvg_id gets empty strings
+    assert_eq!(page.channels[311].now_title, "");
+    assert_eq!(page.channels[311].next_title, "");
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn iptv_20k_channel_paging_and_epg_benchmark() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    let (db, path) = temp_db("iptv_20k_bench");
+    let mut m3u = String::with_capacity(20_000 * 96);
+    m3u.push_str("#EXTM3U x-tvg-url=\"https://epg.example.com/20k.xml\"\n");
+    for i in 0..20_000 {
+        m3u.push_str(&format!(
+            "#EXTINF:-1 tvg-id=\"epg-{}\" group-title=\"Group {}\",Channel {i}\nhttp://tv.example/live/{i}.m3u8\n",
+            i % 1000,
+            i % 20
+        ));
+    }
+    assert_eq!(db.import_m3u_content(&m3u).unwrap(), 20_000);
+
+    let now_utc: i64 = 1_767_177_000;
+    let mut programs = Vec::with_capacity(2000);
+    for i in 0..1000 {
+        let tvg = format!("epg-{i}");
+        programs.push(EpgProgram {
+            tvg_id: tvg.clone(),
+            start_utc: now_utc - 900,
+            end_utc: now_utc + 900,
+            title: format!("Live Show {i}"),
+            description: String::new(),
+        });
+        programs.push(EpgProgram {
+            tvg_id: tvg,
+            start_utc: now_utc + 900,
+            end_utc: now_utc + 2700,
+            title: format!("Up Next {i}"),
+            description: String::new(),
+        });
+    }
+    db.replace_iptv_epg_programs("https://epg.example.com/20k.xml", &programs, now_utc)
+        .unwrap();
+
+    let select_count = Arc::new(AtomicUsize::new(0));
+    for r in db.ensure_read_pool().iter() {
+        let conn = r.lock().unwrap();
+        let counter = Arc::clone(&select_count);
+        conn.authorizer(Some(move |ctx: rusqlite::hooks::AuthContext<'_>| {
+            if matches!(ctx.action, rusqlite::hooks::AuthAction::Select) {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            rusqlite::hooks::Authorization::Allow
+        }));
+    }
+
+    // Measure single on-demand page (150 channels) with batched EPG enrichment
+    select_count.store(0, Ordering::SeqCst);
+    let t0 = Instant::now();
+    let page0 = db
+        .list_iptv_page_at(
+            IptvListRequest {
+                group: None,
+                query: None,
+                limit: 150,
+                offset: 0,
+                cursor: None,
+                include_meta: true,
+            },
+            now_utc,
+        )
+        .unwrap();
+    let page0_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let page0_selects = select_count.load(Ordering::SeqCst);
+    let page0_bytes = serde_json::to_vec(&page0.channels).unwrap().len();
+
+    assert_eq!(page0.channels.len(), 150);
+    assert_eq!(page0.total, Some(20_000));
+    assert!(page0.has_more);
+    assert_eq!(page0.channels[0].now_title, "Live Show 0");
+    assert_eq!(page0.channels[0].next_title, "Up Next 0");
+    assert!(
+        page0_selects <= 12,
+        "150-channel page 0 should execute <= 12 SELECT events, got {page0_selects}"
+    );
+
+    // Measure legacy 20,000-row drain (10 x 2,000 pages) for comparison
+    select_count.store(0, Ordering::SeqCst);
+    let t1 = Instant::now();
+    let mut legacy_bytes = 0usize;
+    let mut legacy_rows = 0usize;
+    let mut cursor: Option<IptvCursor> = None;
+    for p in 0..10 {
+        let res = db
+            .list_iptv_page_at(
+                IptvListRequest {
+                    group: None,
+                    query: None,
+                    limit: 2000,
+                    offset: 0,
+                    cursor,
+                    include_meta: p == 0,
+                },
+                now_utc,
+            )
+            .unwrap();
+        legacy_bytes += serde_json::to_vec(&res.channels).unwrap().len();
+        legacy_rows += res.channels.len();
+        cursor = res.channels.last().map(|c| IptvCursor {
+            after_fav: c.is_favorite,
+            after_id: c.id,
+        });
+        if !res.has_more {
+            break;
+        }
+    }
+    let legacy_ms = t1.elapsed().as_secs_f64() * 1000.0;
+    let legacy_selects = select_count.load(Ordering::SeqCst);
+    assert_eq!(legacy_rows, 20_000);
+
+    // Verify FTS search on 20,000 channels returns bounded results quickly
+    let t_fts = Instant::now();
+    let fts_page = db
+        .list_iptv_page_at(
+            IptvListRequest {
+                group: None,
+                query: Some("Channel 19999"),
+                limit: 150,
+                offset: 0,
+                cursor: None,
+                include_meta: true,
+            },
+            now_utc,
+        )
+        .unwrap();
+    let fts_ms = t_fts.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(fts_page.channels.len(), 1);
+    assert_eq!(fts_page.channels[0].name, "Channel 19999");
+
+    eprintln!(
+        "[BENCH 20k IPTV] 150-row page0: {page0_ms:.2}ms, {page0_bytes} bytes, {page0_selects} SQLite SELECTs | \
+         20k drain (batched EPG): {legacy_ms:.2}ms, {legacy_bytes} bytes, {legacy_selects} SQLite SELECTs | \
+         FTS search: {fts_ms:.2}ms"
+    );
+    assert!(page0_bytes * 50 < legacy_bytes);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
 fn partial_path_indexes_explain_query_plan_has_zero_table_scans() {
     let (db, path) = temp_db("partial_path_eqp");
 
