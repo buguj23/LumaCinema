@@ -514,6 +514,11 @@ Window {
         function onQueueRemoteItemRequested(path, title, sourceId) {
             win.playMediaSmart(path, 0, false, title, sourceId)
         }
+        function onSeekPendingChanged() {
+            if (Player.seekPending && win.forgeOpen && win.currentRoute === "player") {
+                win.dismissTicketForge()
+            }
+        }
     }
 
     Connections {
