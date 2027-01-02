@@ -61,6 +61,26 @@ struct VideoPipelineTelemetry {
     QJsonObject toJson() const;
 };
 
+struct SubsurfaceTelemetry {
+    bool available = false;
+    bool attached = false;
+    bool placedBelowParent = false;
+    bool emptyInputRegion = false;
+    bool colorManagementAdvertised = false;
+    bool colorManagementForwarded = false;
+    bool rapidPausedResizeTested = false;
+    bool rapidPausedResizeCompleted = false;
+    int rapidPausedResizeSteps = 0;
+    int completedSyncResizeCount = 0;
+    int finalLogicalWidth = 0;
+    int finalLogicalHeight = 0;
+    QString fallbackMode = QStringLiteral("none");
+    QString fallbackReason;
+    QStringList forwardedGlobals;
+
+    QJsonObject toJson() const;
+};
+
 struct ProcessTelemetry {
     double rssMB = 0.0;
     int threads = 0;
@@ -121,6 +141,7 @@ struct PipelineDiagnosticReport {
     SystemCapabilities system;
     ColorPipelineDecision displayColor;
     VideoPipelineTelemetry video;
+    SubsurfaceTelemetry subsurface;
 
     // Decoupled JSON section builders populated by audio/sync/desktop modules (zero circular includes!)
     QJsonObject audioSection;

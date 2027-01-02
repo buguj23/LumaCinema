@@ -232,6 +232,11 @@ public:
         if (useWaylandSubsurface) {
             args << QStringLiteral("--no-border")
                  << QStringLiteral("--no-keepaspect-window");
+            if (v.atLeast(0, 40)) {
+                // Keep clipboard on the VO backend so stock mpv >= 0.40 avoids an extra
+                // clipboard-wayland connection (and protects the one-shot WAYLAND_SOCKET fallback).
+                args << QStringLiteral("--clipboard-backends=vo");
+            }
         }
         if (useX11Wid) {
             args << QStringLiteral("--wid=%1").arg(p.embedWid);

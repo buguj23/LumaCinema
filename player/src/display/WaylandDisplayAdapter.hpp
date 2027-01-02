@@ -61,6 +61,10 @@ public:
     wl_surface *parentSurface() const;
     QQuickWindow *attachedWindow() const;
 
+    // Binds this adapter to an externally owned wl_display and optional parent wl_surface
+    // (used by in-process mock-compositor CTest suites without requiring an external display server).
+    bool connectExternalDisplay(wl_display *display, wl_surface *parentSurface = nullptr);
+
 private:
     void recomputeCapabilities(bool emitSignal = true);
     void syncOutputMetricsFromActiveScreen();

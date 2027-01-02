@@ -45,11 +45,24 @@ REQUIRED_TOP_LEVEL_KEYS = (
     "gpu",
     "displayColor",
     "video",
+    "subsurface",
     "audio",
     "sync",
     "desktop",
     "process",
     "invariants",
+)
+
+REQUIRED_SUBSURFACE_KEYS = (
+    "available",
+    "attached",
+    "placedBelowParent",
+    "emptyInputRegion",
+    "colorManagementAdvertised",
+    "colorManagementForwarded",
+    "rapidPausedResizeTested",
+    "rapidPausedResizeCompleted",
+    "fallbackMode",
 )
 
 REQUIRED_INVARIANTS = (
@@ -457,6 +470,53 @@ def validate_pipeline_json(
         if profile == "hdr" and not str(video.get("hdrFormat", "")).strip():
             errors.append("expected non-empty video.hdrFormat for 10-bit HDR10 stream")
 
+    subsurface = data.get("subsurface") if isinstance(data.get("subsurface"), dict) else {}
+    for skey in REQUIRED_SUBSURFACE_KEYS:
+        if skey not in subsurface:
+            errors.append(f"missing subsurface key '{skey}'")
+    globals_map = wayland.get("globals") if isinstance(wayland.get("globals"), dict) else {}
+    cm_advertised = "wp_color_manager_v1" in globals_map
+    if wayland.get("connected") is True and "colorManagementAdvertised" in subsurface:
+        if subsurface.get("colorManagementAdvertised") is not cm_advertised:
+            errors.append(
+                f"subsurface.colorManagementAdvertised={subsurface.get('colorManagementAdvertised')!r} "
+                f"disagrees with advertised wp_color_manager_v1 global ({cm_advertised})"
+            )
+    if profile == "subsurface":
+        if subsurface.get("rapidPausedResizeTested") is not True:
+            errors.append("expected subsurface.rapidPausedResizeTested=true for subsurface profile")
+        if subsurface.get("rapidPausedResizeCompleted") is not True:
+            errors.append("expected subsurface.rapidPausedResizeCompleted=true (no resize deadlock/stall)")
+        if wayland.get("connected") is True:
+            if subsurface.get("attached") is True:
+                if subsurface.get("placedBelowParent") is not True:
+                    errors.append("attached subsurface must report placedBelowParent=true")
+                if subsurface.get("emptyInputRegion") is not True:
+                    errors.append("attached subsurface must report emptyInputRegion=true for input pass-through")
+                if subsurface.get("fallbackMode") != "wayland_subsurface":
+                    errors.append(
+                        f"attached subsurface expected fallbackMode='wayland_subsurface', got {subsurface.get('fallbackMode')!r}"
+                    )
+                if subsurface.get("colorManagementForwarded") is not cm_advertised:
+                    errors.append(
+                        f"subsurface.colorManagementForwarded={subsurface.get('colorManagementForwarded')!r} "
+                        f"must match advertised wp_color_manager_v1 global ({cm_advertised})"
+                    )
+            else:
+                fb_mode = str(subsurface.get("fallbackMode", "")).strip()
+                if not fb_mode or fb_mode == "none" or fb_mode == "wayland_subsurface":
+                    errors.append(
+                        f"detached Wayland subsurface must report explicit fallbackMode, got {fb_mode!r}"
+                    )
+        else:
+            if subsurface.get("available") is True or subsurface.get("attached") is True:
+                errors.append("non-Wayland session must report subsurface.available=false and attached=false")
+            if subsurface.get("colorManagementForwarded") is True:
+                errors.append("non-Wayland session must report subsurface.colorManagementForwarded=false")
+            fb_mode = str(subsurface.get("fallbackMode", "")).strip()
+            if fb_mode not in ("x11_embedded_opengl", "software_opengl", "x11_wid", "external_window"):
+                errors.append(f"non-Wayland fallback expected explicit fallbackMode, got {fb_mode!r}")
+
     audio = data.get("audio") if isinstance(data.get("audio"), dict) else {}
     if profile == "audio":
         if int(audio.get("sampleRateSrcHz", 0)) != 192000:
@@ -624,6 +684,7 @@ def _extract_summary(data: dict[str, Any]) -> dict[str, Any]:
     gpu = data.get("gpu") or {}
     wl = data.get("wayland") or {}
     vid = data.get("video") or {}
+    sub = data.get("subsurface") or {}
     aud = data.get("audio") or {}
     proc = data.get("process") or {}
     return {
@@ -640,6 +701,14 @@ def _extract_summary(data: dict[str, Any]) -> dict[str, Any]:
         "rssMB": round(float(proc.get("rssMB", 0.0)), 1) if proc.get("rssMB") is not None else 0.0,
         "fds": proc.get("fdCount", 0),
         "startupMs": round(float(proc.get("startupMs", 0.0)), 1) if proc.get("startupMs") is not None else 0.0,
+        "subAttached": bool(sub.get("attached", False)),
+        "subPlacedBelow": bool(sub.get("placedBelowParent", False)),
+        "subEmptyInput": bool(sub.get("emptyInputRegion", False)),
+        "subResizeTested": bool(sub.get("rapidPausedResizeTested", False)),
+        "subResizeOk": bool(sub.get("rapidPausedResizeCompleted", False)),
+        "subCmAdv": bool(sub.get("colorManagementAdvertised", False)),
+        "subCmFwd": bool(sub.get("colorManagementForwarded", False)),
+        "subFallback": sub.get("fallbackMode", "-"),
     }
 
 
@@ -672,6 +741,37 @@ def render_markdown_scorecard(
             f"`{s.get('renderPath', '-')}` | {s.get('wlGlobals', 0)} | `{tier_hw}` | "
             f"`{s.get('audio', '-')}` | {s.get('rssMB', 0.0)} | {s.get('fds', 0)} | {notes} |"
         )
+    sub_results = [r for r in results if r.profile == "subsurface"]
+    if sub_results:
+        lines.extend(
+            [
+                "",
+                "#### Wayland Subsurface, Rapid Paused Resize & Protocol Forwarding (Software Headless)",
+                "",
+                "| Renderer | Case | Status | Attached | Place Below | Empty Input | Paused Resize | `wp_color_management_v1` Fwd | Fallback Mode |",
+                "|---|---|---|---|---|---|---|---|---|",
+            ]
+        )
+        for r in sub_results:
+            status = "SKIP" if r.skipped else ("PASS" if r.passed else "FAIL")
+            s = r.summary
+            cm_cell = (
+                "forwarded"
+                if s.get("subCmFwd")
+                else ("advertised/not-fwd" if s.get("subCmAdv") else "not-advertised")
+            )
+            resize_cell = (
+                "PASS"
+                if (s.get("subResizeTested") and s.get("subResizeOk"))
+                else ("FAIL" if s.get("subResizeTested") else "n/a")
+            )
+            lines.append(
+                f"| `{r.renderer}` | `{r.case_name}` | **{status}** | "
+                f"`{'yes' if s.get('subAttached') else 'no'}` | "
+                f"`{'yes' if s.get('subPlacedBelow') else 'no'}` | "
+                f"`{'yes' if s.get('subEmptyInput') else 'no'}` | "
+                f"`{resize_cell}` | `{cm_cell}` | `{s.get('subFallback', '-')}` |"
+            )
     if upscale_regression is not None:
         up_status = "PASS" if upscale_regression.get("passed") else "FAIL"
         compile_cnt = len(upscale_regression.get("compileErrors") or [])
@@ -788,13 +888,14 @@ def main(argv: list[str] | None = None) -> int:
             ("hevc_hdr10", "hdr", Path(files["hevc_hdr10_10bit.mkv"]["path"])),
             ("av1_10bit", "video", Path(files["av1_10bit_360p.mkv"]["path"])),
             ("flac_192k", "audio", Path(files["flac_192k_24bit.flac"]["path"])),
+            ("subsurface_resize", "subsurface", Path(files["h264_sdr_720p30.mkv"]["path"])),
             ("corrupt_mkv", "corrupt", Path(files["corrupt_stream.mkv"]["path"])),
         ]
 
         for renderer in renderers:
             for case_name, profile, media_path in cases:
-                # For lavapipe, run probe_only + hdr + av1 to stay fast on 4-vCPU CI runners
-                if renderer == "lavapipe" and case_name not in ("probe_only", "hevc_hdr10", "av1_10bit"):
+                # For lavapipe, run probe_only + hdr + av1 + subsurface_resize to stay fast on 4-vCPU CI runners
+                if renderer == "lavapipe" and case_name not in ("probe_only", "hevc_hdr10", "av1_10bit", "subsurface_resize"):
                     continue
                 res = run_self_test_case(
                     args.player,

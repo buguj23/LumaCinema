@@ -99,6 +99,7 @@ struct WaylandDisplayAdapter::Impl {
     wl_subcompositor *subcompositor = nullptr;
     uint32_t subcompositorName = 0;
     wl_surface *boundSurface = nullptr;
+    wl_surface *externalParentSurface = nullptr;
 
     struct TrackedOutput {
         Impl *parent = nullptr;
@@ -213,11 +214,12 @@ struct WaylandDisplayAdapter::Impl {
 #endif
 
     wl_surface *currentSurface() const {
-        if (!window) return nullptr;
+        if (!window) return externalParentSurface;
         auto *pni = QGuiApplication::platformNativeInterface();
-        if (!pni) return nullptr;
-        return static_cast<wl_surface *>(
+        if (!pni) return externalParentSurface;
+        auto *surf = static_cast<wl_surface *>(
             pni->nativeResourceForWindow(QByteArrayLiteral("surface"), window));
+        return surf ? surf : externalParentSurface;
     }
 
     void releaseSurfaceObjects() {
@@ -1088,6 +1090,46 @@ wl_surface *WaylandDisplayAdapter::parentSurface() const {
 
 QQuickWindow *WaylandDisplayAdapter::attachedWindow() const {
     return m_impl ? m_impl->window.data() : nullptr;
+}
+
+bool WaylandDisplayAdapter::connectExternalDisplay(wl_display *display, wl_surface *parentSurface) {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    if (!m_impl || !display) return false;
+    if (m_impl->registry) {
+        return false;
+    }
+    m_impl->display = display;
+    m_impl->externalParentSurface = parentSurface;
+    m_impl->registry = wl_display_get_registry(m_impl->display);
+    if (!m_impl->registry) {
+        m_impl->display = nullptr;
+        m_impl->externalParentSurface = nullptr;
+        return false;
+    }
+
+    static const wl_registry_listener kRegListener = {
+        &Impl::onRegistryGlobal,
+        &Impl::onRegistryGlobalRemove,
+    };
+    wl_registry_add_listener(m_impl->registry, &kRegListener, m_impl.get());
+
+    wl_display_roundtrip(m_impl->display);
+    wl_display_roundtrip(m_impl->display);
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+    if (m_impl->colorMgr) {
+        wl_display_roundtrip(m_impl->display);
+    }
+#endif
+
+    m_connected = true;
+    m_caps.connected = true;
+    recomputeCapabilities(false);
+    return true;
+#else
+    Q_UNUSED(display);
+    Q_UNUSED(parentSurface);
+    return false;
+#endif
 }
 
 void WaylandDisplayAdapter::recomputeCapabilities(bool emitSignal) {

@@ -201,10 +201,13 @@ struct WaylandSubsurfaceMpvHost::Impl {
 
     bool serverRunning = false;
     bool subsurfaceAttached = false;
+    bool placedBelowParent = false;
+    bool emptyInputRegion = false;
     bool syncResizeActive = false;
     bool resizeConfigurePending = false;
     bool tearingDown = false;
     bool ready = false;
+    int completedSyncResizeCount = 0;
     uint32_t nextConfigureSerial = 1;
     uint32_t lastSentConfigureSerial = 0;
     uint32_t lastAckedConfigureSerial = 0;
@@ -343,6 +346,8 @@ struct WaylandSubsurfaceMpvHost::Impl {
         }
         activeMpvHostSurface = nullptr;
         subsurfaceAttached = false;
+        placedBelowParent = false;
+        emptyInputRegion = false;
         syncResizeActive = false;
         resizeConfigurePending = false;
         flushHostDisplay();
@@ -419,6 +424,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
         if (!syncResizeActive) return;
         syncResizeActive = false;
         resizeConfigurePending = false;
+        ++completedSyncResizeCount;
         if (syncFallbackTimer) syncFallbackTimer->stop();
         if (hostSubsurface) {
             wl_host::setSubsurfaceDesync(hostSubsurface);
@@ -441,7 +447,11 @@ struct WaylandSubsurfaceMpvHost::Impl {
                 adapter->subcompositor(), xdg->hostSurface, adapter->parentSurface());
             if (hostSubsurface) {
                 wl_host::placeSubsurfaceBelow(hostSubsurface, adapter->parentSurface());
-                wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
+                placedBelowParent = true;
+                if (adapter->compositor()) {
+                    wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
+                    emptyInputRegion = true;
+                }
                 auto vit = clientOwnedViewports.find(xdg->hostSurface);
                 if (vit != clientOwnedViewports.end() && vit->second) {
                     hostViewport = vit->second;
@@ -839,6 +849,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
         if (std::strcmp(iname, "zwp_linux_dmabuf_v1") == 0
             || std::strcmp(iname, "wl_shm") == 0
             || std::strcmp(iname, "wl_output") == 0
+            || std::strcmp(iname, "wp_presentation") == 0
             || std::strcmp(iname, "wp_color_manager_v1") == 0
             || std::strcmp(iname, "wp_color_representation_manager_v1") == 0) {
             impl->roundtripHostQueue();
@@ -1491,8 +1502,11 @@ void WaylandSubsurfaceMpvHost::teardown() {
 
     m_impl->serverRunning = false;
     m_impl->subsurfaceAttached = false;
+    m_impl->placedBelowParent = false;
+    m_impl->emptyInputRegion = false;
     m_impl->syncResizeActive = false;
     m_impl->resizeConfigurePending = false;
+    m_impl->completedSyncResizeCount = 0;
     m_impl->lastSentConfigureSerial = 0;
     m_impl->lastAckedConfigureSerial = 0;
     m_impl->listeningSocketName.clear();
@@ -1538,8 +1552,40 @@ bool WaylandSubsurfaceMpvHost::isSubsurfaceAttached() const {
     return m_impl && m_impl->subsurfaceAttached;
 }
 
+bool WaylandSubsurfaceMpvHost::isPlacedBelowParent() const {
+    return m_impl && m_impl->placedBelowParent;
+}
+
+bool WaylandSubsurfaceMpvHost::hasEmptyInputRegion() const {
+    return m_impl && m_impl->emptyInputRegion;
+}
+
+bool WaylandSubsurfaceMpvHost::isColorManagementForwarded() const {
+#if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
+    if (!m_impl) return false;
+    for (const auto &fg : m_impl->forwardedGlobals) {
+        if (fg && fg->interface && fg->interface->name
+            && std::strcmp(fg->interface->name, "wp_color_manager_v1") == 0) {
+            return true;
+        }
+    }
+#endif
+    return false;
+}
+
 bool WaylandSubsurfaceMpvHost::isSyncResizeActive() const {
     return m_impl && m_impl->syncResizeActive;
+}
+
+int WaylandSubsurfaceMpvHost::completedSyncResizeCount() const {
+    return m_impl ? m_impl->completedSyncResizeCount : 0;
+}
+
+QSize WaylandSubsurfaceMpvHost::currentLogicalSize() const {
+    if (!m_impl) return {};
+    return QSize(
+        std::max(1, static_cast<int>(std::lround(std::max(1.0, m_impl->logicalRect.width())))),
+        std::max(1, static_cast<int>(std::lround(std::max(1.0, m_impl->logicalRect.height())))));
 }
 
 uint32_t WaylandSubsurfaceMpvHost::lastSentConfigureSerial() const {

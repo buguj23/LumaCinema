@@ -618,6 +618,13 @@ public:
     AvSyncArbiter *syncArbiter() { return &m_syncArbiter; }
     DecodePolicyEngine *decodePolicy() { return &m_decodePolicy; }
     uint64_t decodedFrameCount() const;
+    bool canUseWaylandSubsurface() const { return m_directLauncher && m_directLauncher->canUseWaylandSubsurface(); }
+    WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_directLauncher ? m_directLauncher->subsurfaceHost() : nullptr; }
+    void syncDirectSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible) {
+        if (m_directLauncher) {
+            m_directLauncher->syncSubsurfaceGeometry(logicalRect, devicePixelRatio, visible);
+        }
+    }
     PipelineDiagnosticReport collectDiagnosticsReport(const QJsonObject &desktopSection = QJsonObject{},
                                                       int64_t startupMs = 0,
                                                       int64_t firstFrameMs = -1,
