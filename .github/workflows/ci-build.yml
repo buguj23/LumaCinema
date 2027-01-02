@@ -223,9 +223,10 @@ jobs:
           python3 tests/test_rust_notices.py
           python3 tests/test_mpv_observation.py
           python3 tests/test_headless_matrix_subsurface.py
+          python3 tests/test_performance_harness.py
           python3 tests/test_site_docs_parity.py
           python3 tests/test_shader_assets.py
-          python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
+          python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py scripts/benchmark-vs-mpv.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \

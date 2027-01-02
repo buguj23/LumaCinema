@@ -156,6 +156,18 @@ FORBIDDEN_DISTRIBUTION_PATTERNS = (
 )
 
 
+PERSONAL_HOME_PATH_RE = re.compile(r"/home/[^/\s`'\"()]+/")
+
+
+def find_personal_home_paths(text: str) -> list[tuple[int, str]]:
+    """Return (1-based line_number, matched_path) for any personal /home/<user>/ path in text."""
+    findings: list[tuple[int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in PERSONAL_HOME_PATH_RE.finditer(line):
+            findings.append((lineno, match.group(0)))
+    return findings
+
+
 def find_forbidden_distribution_references(text: str) -> list[str]:
     findings: list[str] = []
     for pattern in FORBIDDEN_DISTRIBUTION_PATTERNS:
@@ -568,6 +580,11 @@ class TestSiteDocsParity(unittest.TestCase):
         self.assertNotIn("aarch64", licensing_text.lower(), "docs/LICENSING_AND_COMPLIANCE.md must not advertise aarch64")
 
         # 2. Reject leaked /home/ paths in README.md
+        self.assertEqual(
+            find_personal_home_paths(readme_text),
+            [],
+            f"README.md must not contain local /home/<user>/ paths: {find_personal_home_paths(readme_text)}",
+        )
         self.assertNotIn("/home/", readme_text, "README.md must not contain local /home/ paths")
 
         # 3. Verify all 3 CI badge links in README.md match actual .github/workflows/*.yml filenames
@@ -595,6 +612,23 @@ class TestSiteDocsParity(unittest.TestCase):
                     r"backdrop-filter\s*:\s*[^;]*blur\(",
                     f"{asset_path.relative_to(REPO_ROOT)} must not use live backdrop-filter: blur()",
                 )
+
+    def test_readme_has_no_personal_home_paths(self) -> None:
+        readme_text = README_MD.read_text(encoding="utf-8")
+        leaks = find_personal_home_paths(readme_text)
+        self.assertEqual(
+            leaks,
+            [],
+            "Personal /home/<user>/ path(s) leaked in README.md: "
+            + ", ".join(f"line {ln}: {path!r}" for ln, path in leaks),
+        )
+
+        # Synthetic negative check: injecting /home/user/ into README content must fail with line number.
+        injected = readme_text.rstrip("\n") + "\nSample clip: /home/user/videos/test.mkv\n"
+        injected_leaks = find_personal_home_paths(injected)
+        self.assertEqual(len(injected_leaks), 1)
+        self.assertEqual(injected_leaks[0][0], len(readme_text.splitlines()) + 1)
+        self.assertEqual(injected_leaks[0][1], "/home/user/")
 
     def test_no_reintroduced_dropped_packaging_or_arm64_references(self) -> None:
         for rel_path in DROPPED_PACKAGING_PATHS:
