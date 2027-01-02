@@ -444,6 +444,96 @@ pub fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+fn is_same_host_default_port_https_upgrade(origin: &Url, dest: &Url) -> bool {
+    origin.scheme() == "http"
+        && dest.scheme() == "https"
+        && origin.host().is_some()
+        && origin.host() == dest.host()
+        && origin.port_or_known_default() == Some(80)
+        && dest.port_or_known_default() == Some(443)
+}
+
+/// Evaluates a redirect hop for authenticated requests carrying custom credentials
+/// (e.g. `X-Plex-Token`, `Api-Key`, upstream streaming headers).
+///
+/// Enforces the 5-hop cap, HTTP/HTTPS scheme allowlist, no HTTPS-to-HTTP downgrade,
+/// public-to-private SSRF guard, and strict same-origin matching (with optional
+/// same-host `http:80` -> `https:443` upgrade).
+pub(crate) fn evaluate_authenticated_redirect(
+    previous: &[Url],
+    dest: &Url,
+) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("Blocked redirect: too many HTTP redirects");
+    }
+    if !matches!(dest.scheme(), "http" | "https") {
+        return Err("Blocked redirect: unsupported URI scheme");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && dest.scheme() == "http" {
+        return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
+    }
+    if let Some(origin) = previous.first() {
+        if !is_private_or_loopback_host(origin) && is_private_or_loopback_host(dest) {
+            return Err("Blocked redirect: SSRF to private or loopback address");
+        }
+        if origin.origin() != dest.origin()
+            && !is_same_host_default_port_https_upgrade(origin, dest)
+        {
+            return Err(
+                "Blocked redirect: cross-origin redirect not allowed for authenticated requests",
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Redirect policy for authenticated HTTP clients that carry custom auth headers.
+pub fn authenticated_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_authenticated_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
+/// Evaluates a redirect hop for unauthenticated requests (e.g. credential-free streams)
+/// that may follow cross-origin public CDN links while still enforcing the 5-hop cap,
+/// HTTP/HTTPS scheme allowlist, no HTTPS-to-HTTP downgrade, and public-to-private SSRF
+/// protection.
+pub(crate) fn evaluate_unauthenticated_ssrf_redirect(
+    previous: &[Url],
+    dest: &Url,
+) -> Result<(), &'static str> {
+    if previous.len() >= 5 {
+        return Err("Blocked redirect: too many HTTP redirects");
+    }
+    if !matches!(dest.scheme(), "http" | "https") {
+        return Err("Blocked redirect: unsupported URI scheme");
+    }
+    if previous.iter().any(|prev| prev.scheme() == "https") && dest.scheme() == "http" {
+        return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
+    }
+    if let Some(origin) = previous.first()
+        && !is_private_or_loopback_host(origin)
+        && is_private_or_loopback_host(dest)
+    {
+        return Err("Blocked redirect: SSRF to private or loopback address");
+    }
+    Ok(())
+}
+
+/// Redirect policy for unauthenticated requests that need cross-origin CDN redirect support
+/// while preserving SSRF and downgrade protections.
+pub fn unauthenticated_ssrf_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        match evaluate_unauthenticated_ssrf_redirect(attempt.previous(), attempt.url()) {
+            Ok(()) => attempt.follow(),
+            Err(reason) => attempt.error(reason),
+        }
+    })
+}
+
 /// Evaluates redirects for untrusted public internet fetches (IPTV M3U/EPG feeds,
 /// server-supplied OpenSubtitles download links): allows cross-origin redirects to public
 /// hosts (e.g. HTTPS CDNs) while blocking private/loopback/LAN hosts, non-HTTP(S) schemes,
@@ -529,7 +619,7 @@ pub fn public_api_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
-            .redirect(ssrf_safe_redirect_policy())
+            .redirect(authenticated_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -589,6 +679,46 @@ pub fn client_for_url(raw_url: &str) -> &'static reqwest::Client {
         direct_lan_client()
     } else {
         shared_client()
+    }
+}
+
+/// Public authenticated HTTP client enforcing `SsrfSafeDnsResolver` and
+/// `authenticated_redirect_policy` (same-origin, no HTTPS-to-HTTP downgrade).
+pub fn authenticated_shared_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .redirect(authenticated_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn authenticated_direct_lan_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .redirect(authenticated_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+/// Selects an authenticated HTTP client for `raw_url`, honoring LNX-06 LAN proxy bypass
+/// (`should_bypass_proxy`) while blocking cross-origin redirects and HTTPS downgrades.
+pub fn authenticated_client_for_url(raw_url: &str) -> &'static reqwest::Client {
+    if Url::parse(raw_url.trim()).is_ok_and(|u| should_bypass_proxy(&u)) {
+        authenticated_direct_lan_client()
+    } else {
+        authenticated_shared_client()
     }
 }
 
@@ -1142,6 +1272,107 @@ mod tests {
         origin_srv.await.unwrap();
         cdn_srv.await.unwrap();
         canary_srv.abort();
+    }
+
+    #[test]
+    fn authenticated_redirect_policy_enforces_origin_downgrade_hop_cap_and_ssrf() {
+        let https_origin = Url::parse("https://api.opensubtitles.com/api/v1/subtitles").unwrap();
+
+        // Same-origin HTTPS redirects (including explicit default :443 port) are allowed.
+        for allowed in [
+            "https://api.opensubtitles.com/api/v2/subtitles",
+            "https://api.opensubtitles.com:443/api/v1/download",
+        ] {
+            let dest = Url::parse(allowed).unwrap();
+            assert!(
+                evaluate_authenticated_redirect(std::slice::from_ref(&https_origin), &dest).is_ok(),
+                "Expected same-origin HTTPS redirect to {allowed} to be allowed"
+            );
+        }
+
+        // Same-host HTTP:80 -> HTTPS:443 upgrade is allowed, but subsequent downgrade is blocked.
+        let http_default = Url::parse("http://api.opensubtitles.com/api/v1/subtitles").unwrap();
+        let https_upgraded = Url::parse("https://api.opensubtitles.com/api/v1/subtitles").unwrap();
+        assert!(
+            evaluate_authenticated_redirect(std::slice::from_ref(&http_default), &https_upgraded)
+                .is_ok(),
+            "Expected same-host default-port HTTP->HTTPS upgrade to be allowed"
+        );
+        let err = evaluate_authenticated_redirect(
+            &[http_default.clone(), https_upgraded.clone()],
+            &http_default,
+        )
+        .expect_err("Downgrade after HTTP->HTTPS upgrade must be blocked");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+        assert!(err.contains("downgrade"), "got: {err}");
+
+        // Non-default port HTTP->HTTPS change must be rejected.
+        let http_custom = Url::parse("http://plex.example:32400/library/sections").unwrap();
+        let https_custom = Url::parse("https://plex.example:32400/library/sections").unwrap();
+        let err = evaluate_authenticated_redirect(&[http_custom], &https_custom)
+            .expect_err("Non-default port scheme change must be rejected");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+
+        // Cross-origin host and port changes must be rejected with Blocked redirect.
+        for cross in [
+            "https://evil.example/steal",
+            "https://api.opensubtitles.com:8443/api/v1/subtitles",
+            "https://cdn.opensubtitles.com/sub.srt",
+        ] {
+            let dest = Url::parse(cross).unwrap();
+            let err = evaluate_authenticated_redirect(std::slice::from_ref(&https_origin), &dest)
+                .expect_err("Cross-origin authenticated redirect must be rejected");
+            assert!(err.contains("Blocked redirect"), "got: {err}");
+            assert!(err.contains("cross-origin"), "got: {err}");
+        }
+
+        // Public-to-private SSRF hops must be rejected with both Blocked redirect and SSRF.
+        for priv_dest in [
+            "https://127.0.0.1/admin",
+            "https://10.0.0.1/internal",
+            "https://[64:ff9b::127.0.0.1]/nat64",
+        ] {
+            let dest = Url::parse(priv_dest).unwrap();
+            let err = evaluate_authenticated_redirect(std::slice::from_ref(&https_origin), &dest)
+                .expect_err("Public-to-private SSRF redirect must be rejected");
+            assert!(err.contains("Blocked redirect"), "got: {err}");
+            assert!(err.contains("SSRF"), "got: {err}");
+        }
+
+        // Unsupported schemes and >5 hops must be rejected with Blocked redirect.
+        let file_dest = Url::parse("file:///etc/passwd").unwrap();
+        let err = evaluate_authenticated_redirect(std::slice::from_ref(&https_origin), &file_dest)
+            .expect_err("file:// redirect must be rejected");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+
+        let five_hops = vec![https_origin.clone(); 5];
+        let err = evaluate_authenticated_redirect(&five_hops, &https_origin)
+            .expect_err("6th redirect hop must be rejected");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+    }
+
+    #[test]
+    fn unauthenticated_ssrf_redirect_policy_allows_public_cdn_and_blocks_ssrf_and_downgrade() {
+        let https_origin = Url::parse("https://www.opensubtitles.com/download/123").unwrap();
+        let cdn_dest = Url::parse("https://cdn.opensubtitles.org/files/sub.srt").unwrap();
+        assert!(
+            evaluate_unauthenticated_ssrf_redirect(std::slice::from_ref(&https_origin), &cdn_dest)
+                .is_ok(),
+            "Unauthenticated cross-origin public CDN redirect should be allowed"
+        );
+
+        let downgrade = Url::parse("http://cdn.opensubtitles.org/files/sub.srt").unwrap();
+        let err =
+            evaluate_unauthenticated_ssrf_redirect(std::slice::from_ref(&https_origin), &downgrade)
+                .expect_err("HTTPS-to-HTTP downgrade must be rejected");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+
+        let ssrf = Url::parse("https://127.0.0.1/internal.srt").unwrap();
+        let err =
+            evaluate_unauthenticated_ssrf_redirect(std::slice::from_ref(&https_origin), &ssrf)
+                .expect_err("Public-to-private SSRF redirect must be rejected");
+        assert!(err.contains("Blocked redirect"), "got: {err}");
+        assert!(err.contains("SSRF"), "got: {err}");
     }
 
     #[test]

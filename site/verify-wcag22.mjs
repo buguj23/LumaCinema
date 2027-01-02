@@ -576,6 +576,149 @@ async function run() {
             `[${entry.file} @ ${vp.name}] Expected at least 1 overflowing scroll region to verify ArrowRight keyboard scrolling`
           );
         }
+
+        // 4b. WCAG 2.2 SC 2.4.11 Focus Not Obscured (Minimum) — scroll-padding-top token & reverse Tab (Shift+Tab)
+        const scrollPaddingAudit = await page.evaluate(() => {
+          const rootStyle = getComputedStyle(document.documentElement);
+          const header = document.querySelector("header");
+          return {
+            token: rootStyle.getPropertyValue("--sticky-header-offset").trim(),
+            scrollPaddingTop: parseFloat(rootStyle.scrollPaddingTop || "0"),
+            headerBottom: header ? header.getBoundingClientRect().bottom : 0,
+          };
+        });
+        assert(
+          Boolean(scrollPaddingAudit.token),
+          failures,
+          `[${entry.file} @ ${vp.name}] Missing :root --sticky-header-offset CSS custom property`
+        );
+        assert(
+          scrollPaddingAudit.scrollPaddingTop >= scrollPaddingAudit.headerBottom,
+          failures,
+          `[${entry.file} @ ${vp.name}] html scroll-padding-top (${scrollPaddingAudit.scrollPaddingTop}px) < sticky header bottom (${scrollPaddingAudit.headerBottom}px)`
+        );
+
+        const reverseFocusReady = await page.evaluate(() => {
+          window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+          const footerControls = Array.from(
+            document.querySelectorAll("footer a[href], footer button:not([disabled]), footer [tabindex='0']")
+          );
+          const lastFooterControl = footerControls[footerControls.length - 1];
+          if (!lastFooterControl) {
+            return false;
+          }
+          window.__sc2411Visited = new Set([lastFooterControl]);
+          lastFooterControl.focus({ preventScroll: true });
+          return document.activeElement === lastFooterControl;
+        });
+        assert(
+          reverseFocusReady,
+          failures,
+          `[${entry.file} @ ${vp.name}] Could not initialize reverse Tab focus from footer`
+        );
+
+        if (reverseFocusReady) {
+          let checkedControls = 0;
+          for (let step = 0; step < 200; step += 1) {
+            await page.keyboard.press("Shift+Tab");
+            await page.evaluate(
+              () =>
+                new Promise((resolve) => {
+                  let prevY = window.scrollY;
+                  let stableFrames = 0;
+                  let frames = 0;
+                  const waitUntilSettled = () => {
+                    frames += 1;
+                    const curY = window.scrollY;
+                    if (Math.abs(curY - prevY) < 0.5) {
+                      stableFrames += 1;
+                    } else {
+                      stableFrames = 0;
+                      prevY = curY;
+                    }
+                    if (stableFrames >= 4 || frames >= 150) {
+                      resolve();
+                    } else {
+                      requestAnimationFrame(waitUntilSettled);
+                    }
+                  };
+                  requestAnimationFrame(waitUntilSettled);
+                })
+            );
+
+            const focusMetrics = await page.evaluate(() => {
+              const active = document.activeElement;
+              const header = document.querySelector("header");
+              if (!active || active === document.body || active === document.documentElement || !header) {
+                return { done: true };
+              }
+              if (header.contains(active) || active.classList.contains("skip-link")) {
+                return { done: true };
+              }
+              if (window.__sc2411Visited && window.__sc2411Visited.has(active)) {
+                return { done: true };
+              }
+              window.__sc2411Visited?.add(active);
+
+              const rect = active.getBoundingClientRect();
+              const headerRect = header.getBoundingClientRect();
+              const viewportHeight = window.innerHeight;
+              const availableHeight = viewportHeight - headerRect.bottom;
+              const visibleTop = Math.max(rect.top, headerRect.bottom);
+              const visibleBottom = Math.min(rect.bottom, viewportHeight);
+              const visibleHeight = Math.max(0, visibleBottom - visibleTop);
+              const label = (
+                active.getAttribute("aria-label") ||
+                active.id ||
+                active.textContent ||
+                ""
+              )
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 60);
+
+              return {
+                done: false,
+                tag: active.tagName,
+                id: active.id || "",
+                label,
+                top: Math.round(rect.top * 10) / 10,
+                bottom: Math.round(rect.bottom * 10) / 10,
+                height: Math.round(rect.height * 10) / 10,
+                headerBottom: Math.round(headerRect.bottom * 10) / 10,
+                availableHeight: Math.round(availableHeight * 10) / 10,
+                visibleHeight: Math.round(visibleHeight * 10) / 10,
+              };
+            });
+
+            if (focusMetrics.done) {
+              break;
+            }
+            checkedControls += 1;
+            const descriptor = `${focusMetrics.tag}${focusMetrics.id ? `#${focusMetrics.id}` : ""} ("${focusMetrics.label}")`;
+            assert(
+              focusMetrics.visibleHeight > 0 && focusMetrics.bottom > focusMetrics.headerBottom,
+              failures,
+              `[${entry.file} @ ${vp.name}] SC 2.4.11 focus fully obscured by sticky header on Shift+Tab: ${descriptor} bottom=${focusMetrics.bottom}px <= headerBottom=${focusMetrics.headerBottom}px`
+            );
+            if (focusMetrics.height <= focusMetrics.availableHeight) {
+              assert(
+                focusMetrics.top >= focusMetrics.headerBottom - 1,
+                failures,
+                `[${entry.file} @ ${vp.name}] SC 2.4.11 focus overlaps sticky header on Shift+Tab: ${descriptor} top=${focusMetrics.top}px < headerBottom=${focusMetrics.headerBottom}px`
+              );
+            }
+          }
+
+          await page.evaluate(() => {
+            delete window.__sc2411Visited;
+          });
+          assert(
+            checkedControls >= 1,
+            failures,
+            `[${entry.file} @ ${vp.name}] Reverse Tab SC 2.4.11 check visited 0 controls outside header`
+          );
+        }
       }
 
       // Per-page structural & interactive checks (run once at 1280x800)
@@ -1173,7 +1316,7 @@ async function run() {
   }
 
   console.log(
-    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 SC 1.4.11 non-text contrast failures, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
+    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 SC 1.4.11 non-text contrast failures, 0 horizontal overflow, 0 SC 2.4.11 Shift+Tab header-obscured controls, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
   );
 }
 

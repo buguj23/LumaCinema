@@ -151,6 +151,8 @@ impl LibraryDb {
                     ON iptv_epg_programs(tvg_id, start_utc, end_utc);
                 CREATE INDEX IF NOT EXISTS idx_iptv_epg_end
                     ON iptv_epg_programs(end_utc);
+                CREATE INDEX IF NOT EXISTS idx_iptv_epg_source_url
+                    ON iptv_epg_programs(source_url);
 
                 CREATE TABLE IF NOT EXISTS app_settings (
                     key TEXT PRIMARY KEY,
@@ -179,7 +181,8 @@ impl LibraryDb {
                     end_sec REAL NOT NULL,
                     text TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_sub_cues_path ON subtitle_cues(media_path);
+                CREATE INDEX IF NOT EXISTS idx_sub_cues_path_start
+                    ON subtitle_cues(media_path, start_sec ASC);
 
                 CREATE TABLE IF NOT EXISTS subtitle_index_state (
                     media_path TEXT PRIMARY KEY,
@@ -198,7 +201,8 @@ impl LibraryDb {
                     note TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
-                CREATE INDEX IF NOT EXISTS idx_scrapbook_path ON scrapbook_frames(media_path);
+                CREATE INDEX IF NOT EXISTS idx_scrapbook_path_ts
+                    ON scrapbook_frames(media_path, timestamp_sec ASC, id DESC);
                 "#,
             )?;
 
@@ -339,6 +343,17 @@ impl LibraryDb {
             }
 
             if cur_ver < 13 {
+                tx.execute_batch(
+                    r#"
+                    DROP INDEX IF EXISTS idx_media_uhd_hdr;
+                    DROP INDEX IF EXISTS idx_media_favorite;
+                    DROP INDEX IF EXISTS idx_sub_cues_path;
+                    DROP INDEX IF EXISTS idx_scrapbook_path;
+                    "#,
+                )?;
+            }
+
+            if cur_ver < 14 {
                 let mut dirty_iptv: Vec<(i64, String, String)> = Vec::new();
                 if let Ok(mut stmt) = tx.prepare(
                     "SELECT id, user_agent, referrer FROM iptv_channels WHERE user_agent != '' OR referrer != ''",
@@ -372,10 +387,10 @@ impl LibraryDb {
                 r#"
                 CREATE INDEX IF NOT EXISTS idx_media_folder_root ON media_items(folder_root);
                 CREATE INDEX IF NOT EXISTS idx_media_last_played ON media_items(last_played_at DESC, id DESC);
-                CREATE INDEX IF NOT EXISTS idx_media_favorite ON media_items(is_favorite);
+                CREATE INDEX IF NOT EXISTS idx_media_fav_list ON media_items(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
                 CREATE INDEX IF NOT EXISTS idx_media_updated ON media_items(updated_at DESC);
                 CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags);
-                CREATE INDEX IF NOT EXISTS idx_media_uhd_hdr ON media_items(is_uhd_hdr);
+                CREATE INDEX IF NOT EXISTS idx_media_uhd_list ON media_items(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
                 CREATE INDEX IF NOT EXISTS idx_media_oklab_hue ON media_items(is_extra ASC, oklab_hue ASC, id ASC);
                 CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
                 CREATE INDEX IF NOT EXISTS idx_media_title_order ON media_items(is_extra ASC, title COLLATE NOCASE ASC, id ASC);
@@ -386,6 +401,18 @@ impl LibraryDb {
                 CREATE INDEX IF NOT EXISTS idx_media_accent_candidates
                     ON media_items(is_extra ASC, id DESC, accent_color, path, folder_root)
                     WHERE folder_root != '__remote__' AND accent_color != '';
+                CREATE INDEX IF NOT EXISTS idx_media_poster_path
+                    ON media_items(poster_path)
+                    WHERE poster_path != '';
+                CREATE INDEX IF NOT EXISTS idx_media_backdrop_path
+                    ON media_items(backdrop_path)
+                    WHERE backdrop_path != '';
+                CREATE INDEX IF NOT EXISTS idx_media_backing_path
+                    ON media_items(backing_path)
+                    WHERE backing_path != '';
+                CREATE INDEX IF NOT EXISTS idx_tickets_still_path
+                    ON tickets(still_path)
+                    WHERE still_path != '';
                 "#,
             )?;
 
@@ -583,7 +610,6 @@ impl LibraryDb {
                     [],
                 );
             }
-
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
