@@ -26,13 +26,14 @@ Item {
 
     BentoMotion {
         id: motionShell
+        objectName: "glassIslandMotion"
         anchors.fill: parent
-        active: root.motionActive && root.visible
+        active: root.motionActive ? root.visible : true
         enterScale: Theme.bentoEnterScale
-        enterOffsetX: root.enterOffsetX
-        enterOffsetY: root.enterOffsetY
-        enterDuration: Theme.durDrawerEnter
-        exitDuration: Theme.durDrawerExit
+        enterOffsetX: root.motionActive ? root.enterOffsetX : 0
+        enterOffsetY: root.motionActive ? root.enterOffsetY : 0
+        enterDuration: root.motionActive ? Theme.durDrawerEnter : 0
+        exitDuration: root.motionActive ? Theme.durDrawerExit : 0
 
         // Soft outer contact shadow halo (physical elevation without blur shader)
         Rectangle {

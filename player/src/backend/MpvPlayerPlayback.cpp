@@ -62,7 +62,7 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
     req.originalTarget = target;
     req.safePath = trimmedLogical.isEmpty() ? UrlSanitizer::redact(target)
                                             : UrlSanitizer::redact(trimmedLogical);
-    req.httpHeaders = httpHeaders;
+    req.httpHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(httpHeaders);
     req.sourceId = sourceId;
     req.resumeSec = (std::isfinite(resumeSec) && resumeSec > 0.0) ? resumeSec : 0.0;
     const double cleanStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
@@ -100,7 +100,7 @@ void MpvPlayerController::resetSessionMetadata(bool embedded) {
     // chapter, color or EOF state leaks from the previous session.
     m_lastError.clear();
     resetAbLoopSilent();
-    m_position = 0.0;
+    resetPositionState(0.0, /*emitSignals=*/false);
     m_duration = 0.0;
     m_rawDuration = 0.0;
     m_videoBitrateKbps = 0.0;
@@ -169,7 +169,7 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
         pathOrUrl, resumeSec, displayTitle, httpHeaders, sourceId, liveStream,
         clipStartSec, clipEndSec, logicalPath);
     resetSessionMetadata(false);
-    m_position = std::max(0.0, req.resumeSec);
+    resetPositionState(std::max(0.0, req.resumeSec), /*emitSignals=*/false);
     if (req.clipEndSec > req.clipStartSec) {
         m_duration = req.clipEndSec - req.clipStartSec;
     }
@@ -197,13 +197,7 @@ void MpvPlayerController::loadLiveChannel(const QString &url,
                                           const QString &channelName,
                                           const QString &userAgent,
                                           const QString &referrer) {
-    QStringList hdrs;
-    if (!userAgent.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("User-Agent: %1").arg(userAgent.trimmed());
-    }
-    if (!referrer.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("Referer: %1").arg(referrer.trimmed());
-    }
+    const QStringList hdrs = MpvAsyncHelpers::buildLiveChannelHeaders(userAgent, referrer);
     loadMedia(url, 0.0, channelName, hdrs, 0, true);
 }
 
@@ -234,9 +228,6 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
-
-    ensureInitialized();
-    if (!m_mpv) return;
 
     if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
         resetQueueState();
@@ -283,7 +274,7 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
     // Tier 0: Default Wayland single-window subsurface routing when Wayland + wl_subcompositor
     // are available (strictly capability-based; falls back cleanly to Tier 2 on failure).
     if (evaluateDefaultPlaybackRoute(req, forceEmbeddedFallback) == DefaultPlaybackRoute::WaylandSubsurface) {
-        m_position = std::max(0.0, req.resumeSec);
+        resetPositionState(std::max(0.0, req.resumeSec), /*emitSignals=*/false);
         m_session.setEmbeddedLoadedForCurrent(false);
         m_autoSubsurfaceLaunchPending = true;
         if (m_idleTrimTimer) m_idleTrimTimer->stop();
@@ -302,6 +293,9 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         }
         return;
     }
+
+    ensureInitialized();
+    if (!m_mpv) return;
 
     if (!m_renderContextReady && !m_isAudioOnly) {
         m_session.deferUntilRenderContextReady(req);
@@ -368,10 +362,10 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
                 m_mediaTitle = req.title;
                 m_isAudioOnly = req.audioOnly;
                 m_isLiveStream = req.liveStream;
-                m_position = std::max(0.0, req.resumeSec);
+                resetPositionState(std::max(0.0, req.resumeSec), /*emitSignals=*/false);
                 m_lastError = resolved.error.isEmpty() ? QStringLiteral("无法解析远程媒体流") : resolved.error;
                 emit mediaStateChanged();
-                emit positionChanged();
+                flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
                 emit errorOccurred(m_lastError);
                 showOsd(m_lastError);
                 return;
@@ -395,7 +389,12 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
 }
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume, std::optional<bool> paused) {
+    ensureInitialized();
     if (!m_mpv) return;
+    if (m_native) {
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (m_native->suppressMpv && !m_native->startingMpv) {
         m_native->generation = m_session.generation();
         m_native->pendingNative.reset();
@@ -424,12 +423,8 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
     mpvSetStringAsync("demuxer-max-back-bytes",
                       QStringLiteral("%1MiB").arg(cacheDec.demuxerMaxBackBytesMB));
 
-    if (!req.httpHeaders.isEmpty()) {
-        const QByteArray joined = req.httpHeaders.join(QLatin1Char(',')).toUtf8();
-        mpvSetStringAsync("http-header-fields", joined);
-    } else {
-        mpvSetStringAsync("http-header-fields", "");
-    }
+    const QStringList cleanHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(req.httpHeaders);
+    mpvSetStringListAsync("http-header-fields", cleanHeaders);
 
     const double clipStart = (!m_isLiveStream && std::isfinite(req.clipStartSec) && req.clipStartSec > 0.0)
                                  ? req.clipStartSec
@@ -483,7 +478,7 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
     emit mediaStateChanged();
     emit mediaInfoChanged();
     emit tracksChanged();
-    emit positionChanged();
+    flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
     emit bitrateChanged();
     emit playbackStateChanged();
 }
@@ -653,6 +648,11 @@ void MpvPlayerController::togglePause() {
 }
 
 void MpvPlayerController::setPaused(bool pause) {
+    if (m_native && !pause) {
+        m_native->desiredPaused = false;
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (nativePlaybackSelected() || nativeTransitionPending()) {
         if (pause) flushProgress();
         m_native->desiredPaused = m_paused = pause;
@@ -761,7 +761,7 @@ void MpvPlayerController::stop() {
     m_hdrFormatTag.clear();
     resetAbLoopSilent();
     emit resumeHintChanged();
-    m_position = 0.0;
+    resetPositionState(0.0, /*emitSignals=*/false);
     m_duration = 0.0;
     m_rawDuration = 0.0;
     m_videoBitrateKbps = 0.0;
@@ -788,7 +788,7 @@ void MpvPlayerController::stop() {
     emit playbackStateChanged();
     emit mediaInfoChanged();
     emit tracksChanged();
-    emit positionChanged();
+    flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
     emit bitrateChanged();
 #ifdef __GLIBC__
     // libmpv tears down decode/filter threads asynchronously after the stop command.
@@ -814,7 +814,7 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         emit playbackStateChanged();
     }
     if (nativePlaybackSelected() || nativeTransitionPending()) {
-        m_position = m_seekTarget = clamped;
+        m_seekTarget = clamped;
         m_seekPending = true;
 #if LUMA_HAS_NATIVE_PLACEBO
         if (nativePlaybackSelected()) m_native->engine->seekAbsolute(clamped);
@@ -823,7 +823,7 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         if (m_native->pendingMpv) m_native->pendingMpv->resumeSec = clamped;
         if (m_native->startingMpv) deferNativeUnsupported(QStringLiteral("seek during fallback"), [this, clamped] { seekAbsolute(clamped); });
         emit seekPendingChanged();
-        emit positionChanged();
+        applyPositionUpdate(clamped, /*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
         return;
     }
     auto *tx = activeTransport();
@@ -833,14 +833,14 @@ void MpvPlayerController::seekAbsolute(double seconds) {
     }
     m_seekTarget = clamped;
     m_seekPending = true;
+    m_forceNextPositionEmit = true;
     emit seekPendingChanged();
     if (m_seekPendingGuardTimer) {
         m_seekPendingGuardTimer->start();
     }
     tx->command({QStringLiteral("seek"), QString::number(mpvTarget, 'f', 3), QStringLiteral("absolute")});
     if (tx->isIpcTransport()) {
-        m_position = clamped;
-        emit positionChanged();
+        applyPositionUpdate(clamped, /*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
     }
 }
 
@@ -864,6 +864,7 @@ void MpvPlayerController::seekRelative(double deltaSeconds) {
     if (!tx->isIpcTransport()) {
         clearPreQueuedEntries(true);
     }
+    m_forceNextPositionEmit = true;
     tx->command({QStringLiteral("seek"), QString::number(deltaSeconds, 'f', 3), QStringLiteral("relative")});
     showOsd(deltaSeconds >= 0 ? QStringLiteral("快进 %1 秒").arg(static_cast<int>(std::round(deltaSeconds)))
                               : QStringLiteral("后退 %1 秒").arg(static_cast<int>(std::round(-deltaSeconds))));

@@ -534,6 +534,10 @@ pub fn unauthenticated_ssrf_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
+/// Evaluates redirects for untrusted public internet fetches (IPTV M3U/EPG feeds,
+/// server-supplied OpenSubtitles download links): allows cross-origin redirects to public
+/// hosts (e.g. HTTPS CDNs) while blocking private/loopback/LAN hosts, non-HTTP(S) schemes,
+/// redirect loops, and HTTPS-to-HTTP downgrades regardless of origin.
 pub(crate) fn evaluate_strict_public_redirect(
     previous: &[Url],
     dest: &Url,
@@ -547,7 +551,7 @@ pub(crate) fn evaluate_strict_public_redirect(
     if previous.iter().any(|u| u.scheme() == "https") && dest.scheme() == "http" {
         return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
     }
-    if should_bypass_proxy(dest) {
+    if is_private_or_loopback_host(dest) || should_bypass_proxy(dest) {
         return Err("Blocked SSRF redirect to private, loopback, or LAN-only address");
     }
     Ok(())
@@ -576,18 +580,24 @@ pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
             parsed.scheme()
         ));
     }
-    if parsed.host().is_none() || should_bypass_proxy(&parsed) {
+    if parsed.host().is_none()
+        || is_private_or_loopback_host(&parsed)
+        || should_bypass_proxy(&parsed)
+    {
         return Err("已拦截 SSRF：拒绝访问本机回环、内网保留或局域网地址".into());
     }
     Ok(parsed)
 }
 
-/// Shared public-only HTTP client for untrusted server-supplied or user-supplied public URLs.
-/// Always enforces `SsrfSafeDnsResolver` and `strict_public_redirect_policy()`.
+/// Hardened public-only HTTP client for untrusted server-supplied or user-supplied public URLs
+/// (OpenSubtitles file downloads, IPTV M3U/EPG feeds). Ignores system HTTP(S)/ALL_PROXY so
+/// proxies cannot bypass connect-time DNS IP validation, enforces `SsrfSafeDnsResolver`, and
+/// applies `strict_public_redirect_policy()`.
 pub fn public_fetch_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
+            .no_proxy()
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
@@ -598,6 +608,23 @@ pub fn public_fetch_client() -> &'static reqwest::Client {
     })
 }
 
+/// Hardened HTTP client for authenticated public API calls (e.g. OpenSubtitles REST API):
+/// ignores system proxies, enforces connect-time `SsrfSafeDnsResolver`, and restricts
+/// redirects to same-origin so API keys cannot leak across origins.
+pub fn public_api_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(12))
+            .pool_max_idle_per_host(4)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .redirect(authenticated_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
 fn has_proxy_env() -> bool {
     [
         "HTTP_PROXY",
@@ -1087,6 +1114,163 @@ mod tests {
         assert!(ok_resp.status().is_success());
 
         origin_srv.await.unwrap();
+        canary_srv.abort();
+    }
+
+    #[test]
+    fn public_redirect_policy_allows_cross_origin_https_cdn_and_blocks_private_or_downgrade() {
+        let origin = Url::parse("https://api.opensubtitles.com/download/12345").unwrap();
+
+        // Cross-origin redirects to public HTTPS CDNs must succeed
+        for allowed in [
+            "https://cdn.opensubtitles.org/files/sub.srt",
+            "https://dl.example-cdn.net/assets/movie.ass",
+        ] {
+            let dest = Url::parse(allowed).unwrap();
+            assert!(
+                evaluate_strict_public_redirect(std::slice::from_ref(&origin), &dest).is_ok(),
+                "Expected public HTTPS CDN redirect to {allowed} to be allowed"
+            );
+        }
+
+        // HTTPS-to-HTTP downgrade must be blocked (direct or after a prior HTTPS hop)
+        let http_dest = Url::parse("http://cdn.opensubtitles.org/files/sub.srt").unwrap();
+        let err = evaluate_strict_public_redirect(std::slice::from_ref(&origin), &http_dest)
+            .expect_err("HTTPS-to-HTTP downgrade must be rejected");
+        assert!(err.contains("downgrade"), "Got: {err}");
+
+        let http_start = Url::parse("http://public.example.com/start").unwrap();
+        let https_hop = Url::parse("https://cdn.example.com/hop").unwrap();
+        let err_chain = evaluate_strict_public_redirect(&[http_start, https_hop], &http_dest)
+            .expect_err("Multi-hop HTTPS-to-HTTP downgrade must be rejected");
+        assert!(err_chain.contains("downgrade"), "Got: {err_chain}");
+
+        // Private, loopback, CGNAT, link-local, metadata, NAT64, and LAN domains must be blocked
+        for blocked in [
+            "https://127.0.0.1/secret",
+            "https://[::1]/secret",
+            "https://localhost/secret",
+            "https://10.0.0.1/internal",
+            "https://172.16.5.4/internal",
+            "https://192.168.1.10/nas",
+            "https://100.64.0.1/cgnat",
+            "https://169.254.169.254/latest/meta-data",
+            "https://[fe80::1]/linklocal",
+            "https://[64:ff9b::127.0.0.1]/nat64",
+            "https://nas.local/file.srt",
+            "https://media.lan/file.srt",
+            "https://intranet/file.srt",
+        ] {
+            let dest = Url::parse(blocked).unwrap();
+            let err = evaluate_strict_public_redirect(std::slice::from_ref(&origin), &dest)
+                .expect_err(&format!("Private/LAN redirect must be rejected: {blocked}"));
+            assert!(
+                err.contains("SSRF"),
+                "Expected SSRF error for {blocked}, got: {err}"
+            );
+        }
+
+        // Non-HTTP(S) schemes must be rejected
+        let file_dest = Url::parse("file:///etc/passwd").unwrap();
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&origin), &file_dest).is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn public_fetch_client_blocks_loopback_at_connect_time_and_allows_public_cross_origin_redirect()
+     {
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let err = public_fetch_client()
+            .get(format!("http://localhost:{canary_port}/secret"))
+            .send()
+            .await
+            .expect_err("public_fetch_client must reject localhost via SsrfSafeDnsResolver");
+        let sanitized = format_reqwest_error(err);
+        assert!(
+            sanitized.contains("SSRF"),
+            "Expected SSRF error, got: {sanitized}"
+        );
+        assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
+
+        // Verify strict_public_redirect_policy allows a cross-origin redirect to a second public host
+        struct MockTwoPublicHostsResolver;
+        impl reqwest::dns::Resolve for MockTwoPublicHostsResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    if matches!(host.as_str(), "origin.public.test" | "cdn.public.test") {
+                        let iter: reqwest::dns::Addrs =
+                            Box::new(std::iter::once(SocketAddr::from(([127, 0, 0, 1], 0))));
+                        return Ok(iter);
+                    }
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Blocked SSRF unexpected host: {host}"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                })
+            }
+        }
+
+        let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn.local_addr().unwrap().port();
+        let cdn_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = cdn.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let body = "1\n00:00:01,000 --> 00:00:02,000\nCDN OK\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://cdn.public.test:{cdn_port}/sub.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let test_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MockTwoPublicHostsResolver))
+            .redirect(strict_public_redirect_policy())
+            .build()
+            .unwrap();
+        let resp = test_client
+            .get(format!("http://origin.public.test:{origin_port}/download"))
+            .send()
+            .await
+            .expect("Cross-origin redirect between public hosts must succeed");
+        assert!(resp.status().is_success());
+        let body = resp.text().await.unwrap();
+        assert!(body.contains("CDN OK"));
+
+        origin_srv.await.unwrap();
+        cdn_srv.await.unwrap();
         canary_srv.abort();
     }
 

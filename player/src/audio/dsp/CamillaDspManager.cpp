@@ -811,7 +811,7 @@ void CamillaDspManager::onRouteTopologyChanged() {
 }
 
 bool CamillaDspManager::shouldPollTelemetry() const {
-    return m_status.wsConnected && (m_playbackActive || m_telemetryUiActive);
+    return m_status.wsConnected && m_telemetryUiActive;
 }
 
 void CamillaDspManager::syncPollTimer(bool pollImmediatelyOnStart) {

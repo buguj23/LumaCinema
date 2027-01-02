@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Shapes
 import LumaCinema
 
 // LumaCinema v0.7 — 1:1 Port of chthollyphile/folia-major (wall.css + Lattice.css + blockTemplates.ts)
@@ -298,28 +299,60 @@ Item {
     // =========================================================================
     Rectangle { anchors.fill: parent; color: foliaWall.wallBg }
 
-    // Top-left & bottom-right quiet radial washes (wall.css lines 24-27)
-    Canvas {
+    // Top-left & bottom-right quiet radial washes (native QtQuick.Shapes radial gradients)
+    Shape {
         id: bgWashCanvas
         anchors.fill: parent
-        onWidthChanged: requestPaint()
-        onHeightChanged: requestPaint()
-        Connections {
-            target: Theme
-            function onDarkModeChanged() { bgWashCanvas.requestPaint() }
-        }
-        onPaint: {
-            var ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            var g1 = ctx.createRadialGradient(width * 0.14, height * 0.12, 0, width * 0.14, height * 0.12, Math.max(width, height) * 0.34)
-            g1.addColorStop(0.0, foliaWall.daylight ? "rgba(201,74,56,0.08)" : "rgba(253,92,71,0.14)")
-            g1.addColorStop(1.0, "rgba(0,0,0,0)")
-            ctx.fillStyle = g1; ctx.fillRect(0, 0, width, height)
+        readonly property real maxDim: Math.max(1, Math.max(width, height))
 
-            var g2 = ctx.createRadialGradient(width * 0.86, height * 0.82, 0, width * 0.86, height * 0.82, Math.max(width, height) * 0.38)
-            g2.addColorStop(0.0, foliaWall.daylight ? "rgba(106,72,255,0.08)" : "rgba(106,72,255,0.18)")
-            g2.addColorStop(1.0, "rgba(0,0,0,0)")
-            ctx.fillStyle = g2; ctx.fillRect(0, 0, width, height)
+        ShapePath {
+            strokeColor: "transparent"
+            strokeWidth: 0
+            fillGradient: RadialGradient {
+                centerX: bgWashCanvas.width * 0.14
+                centerY: bgWashCanvas.height * 0.12
+                centerRadius: bgWashCanvas.maxDim * 0.34
+                focalX: bgWashCanvas.width * 0.14
+                focalY: bgWashCanvas.height * 0.12
+                focalRadius: 0
+                GradientStop {
+                    position: 0.0
+                    color: foliaWall.daylight
+                           ? Qt.rgba(201 / 255, 74 / 255, 56 / 255, 0.08)
+                           : Qt.rgba(253 / 255, 92 / 255, 71 / 255, 0.14)
+                }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0) }
+            }
+            startX: 0; startY: 0
+            PathLine { x: bgWashCanvas.width; y: 0 }
+            PathLine { x: bgWashCanvas.width; y: bgWashCanvas.height }
+            PathLine { x: 0; y: bgWashCanvas.height }
+            PathLine { x: 0; y: 0 }
+        }
+
+        ShapePath {
+            strokeColor: "transparent"
+            strokeWidth: 0
+            fillGradient: RadialGradient {
+                centerX: bgWashCanvas.width * 0.86
+                centerY: bgWashCanvas.height * 0.82
+                centerRadius: bgWashCanvas.maxDim * 0.38
+                focalX: bgWashCanvas.width * 0.86
+                focalY: bgWashCanvas.height * 0.82
+                focalRadius: 0
+                GradientStop {
+                    position: 0.0
+                    color: foliaWall.daylight
+                           ? Qt.rgba(106 / 255, 72 / 255, 255 / 255, 0.08)
+                           : Qt.rgba(106 / 255, 72 / 255, 255 / 255, 0.18)
+                }
+                GradientStop { position: 1.0; color: Qt.rgba(0, 0, 0, 0) }
+            }
+            startX: 0; startY: 0
+            PathLine { x: bgWashCanvas.width; y: 0 }
+            PathLine { x: bgWashCanvas.width; y: bgWashCanvas.height }
+            PathLine { x: 0; y: bgWashCanvas.height }
+            PathLine { x: 0; y: 0 }
         }
     }
 

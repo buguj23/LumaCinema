@@ -5,7 +5,7 @@ import LumaCinema
 // In-Player Live TV Channel Switcher Bento Drawer with inline search & group filter
 BentoDrawerFrame {
     id: drawer
-    height: Math.min(520, Math.min(maxDrawerHeight, Math.max(220, filteredChannels.length * 42 + 140)))
+    height: Math.min(520, Math.min(maxDrawerHeight, Math.max(220, Hub.playerIptvModel.count * 42 + 140)))
 
     property string searchQuery: ""
     property string selectedGroup: "全部"
@@ -20,21 +20,23 @@ BentoDrawerFrame {
         return (hh < 10 ? "0" : "") + hh + ":" + (mm < 10 ? "0" : "") + mm
     }
 
-    readonly property var filteredChannels: {
-        var q = searchQuery.trim().toLowerCase()
-        var g = selectedGroup
-        var out = []
-        for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-            let ch = Hub.iptvChannels[i]
-            if (g !== "全部" && g !== "" && (ch.groupName || "") !== g) continue
-            if (q.length > 0) {
-                let n = (ch.name || "").toLowerCase()
-                let gn = (ch.groupName || "").toLowerCase()
-                if (n.indexOf(q) < 0 && gn.indexOf(q) < 0) continue
-            }
-            out.push(ch)
+    function triggerServerRefresh() {
+        Hub.refreshPlayerIptv(selectedGroup === "全部" ? "" : selectedGroup, searchQuery)
+    }
+
+    onOpenChanged: {
+        if (open) {
+            searchDebounce.stop()
+            triggerServerRefresh()
         }
-        return out
+    }
+
+    Timer {
+        id: searchDebounce
+        interval: 180
+        onTriggered: {
+            if (drawer.open) drawer.triggerServerRefresh()
+        }
     }
 
     signal channelPicked(string url, string name, string userAgent, string referrer)
@@ -47,7 +49,7 @@ BentoDrawerFrame {
         Row {
             width: parent.width
             Text {
-                text: "电视直播频道 (" + drawer.filteredChannels.length + "/" + Hub.iptvChannels.length + ")"
+                text: "电视直播频道 (" + Hub.playerIptvModel.count + "/" + Hub.playerIptvTotal + ")"
                 color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 14; font.weight: Font.DemiBold
                 width: parent.width - 48; elide: Text.ElideRight; anchors.verticalCenter: parent.verticalCenter
             }
@@ -72,7 +74,10 @@ BentoDrawerFrame {
                     activeFocusOnTab: true
                     Accessible.role: Accessible.EditableText
                     Accessible.name: "搜索直播频道"
-                    onTextChanged: drawer.searchQuery = text
+                    onTextChanged: {
+                        drawer.searchQuery = text
+                        searchDebounce.restart()
+                    }
                     Text {
                         visible: chSearch.text.length === 0
                         text: "搜索频道"
@@ -110,7 +115,14 @@ BentoDrawerFrame {
                             Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
                             Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
                             Text { id: gLbl; anchors.centerIn: parent; text: rectangleObj94.modelData; color: rectangleObj94.sel ? "#ffffff" : "#cfd5e0"; font.pixelSize: 11 }
-                            MouseArea { id: grpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor; onClicked: drawer.selectedGroup = rectangleObj94.modelData }
+                            MouseArea {
+                                id: grpMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    drawer.selectedGroup = rectangleObj94.modelData
+                                    searchDebounce.stop()
+                                    drawer.triggerServerRefresh()
+                                }
+                            }
                         }
                     }
                 }
@@ -118,34 +130,43 @@ BentoDrawerFrame {
         }
 
         Text {
-            visible: drawer.filteredChannels.length === 0
+            visible: Hub.playerIptvModel.count === 0 && !Hub.playerIptvLoading
             width: parent.width
             topPadding: 20
             horizontalAlignment: Text.AlignHCenter
             wrapMode: Text.Wrap
-            text: Hub.iptvChannels.length === 0
+            text: Hub.iptvTotal === 0
                   ? "尚未导入直播频道，请先在「电视直播」页导入 M3U 订阅"
                   : "当前筛选条件下没有匹配的频道"
             color: "#9aa2b1"; font.pixelSize: 12
         }
 
         ListView {
-            visible: drawer.filteredChannels.length > 0
+            id: drawerChanList
+            visible: Hub.playerIptvModel.count > 0
             width: parent.width
             height: Math.max(80, parent.height - (Hub.iptvGroups.length > 1 ? 104 : 72))
             spacing: 4
             clip: true
             boundsBehavior: Flickable.StopAtBounds
-            model: drawer.filteredChannels
+            model: Hub.playerIptvModel
+
+            onContentYChanged: {
+                if (Hub.playerIptvHasMore && !Hub.playerIptvLoading
+                        && contentHeight > 0
+                        && (contentY + height) >= (contentHeight - 280)) {
+                    Hub.loadMorePlayerIptv()
+                }
+            }
 
             delegate: BentoMotion {
                 id: rectangleObj137
                 required property int index
-                required property var modelData
-                readonly property bool isCurrent: modelData.url === Player.currentPath
-                readonly property string nowTitle: String(modelData.nowTitle || "")
-                readonly property string nextTitle: String(modelData.nextTitle || "")
-                readonly property string nextStartText: drawer.formatEpgTime(modelData.nextStart)
+                required property var itemData
+                readonly property bool isCurrent: itemData.url === Player.currentPath
+                readonly property string nowTitle: String(itemData.nowTitle || "")
+                readonly property string nextTitle: String(itemData.nextTitle || "")
+                readonly property string nextStartText: drawer.formatEpgTime(itemData.nextStart)
                 readonly property bool hasNow: nowTitle.length > 0
                 readonly property bool hasNext: nextTitle.length > 0
                 readonly property bool hasEpg: hasNow || hasNext
@@ -180,13 +201,13 @@ BentoDrawerFrame {
                             spacing: 8
                             VectorIcon { name: rectangleObj137.isCurrent ? "play" : "tv"; size: 13; color: rectangleObj137.isCurrent ? "#93c5fd" : "#b4bac6"; anchors.verticalCenter: parent.verticalCenter }
                             Text {
-                                text: rectangleObj137.modelData.name
+                                text: rectangleObj137.itemData.name
                                 color: "#ffffff"; font.family: Theme.fontSans; font.pixelSize: 12; font.weight: rectangleObj137.isCurrent ? Font.DemiBold : Font.Normal
                                 elide: Text.ElideRight; maximumLineCount: 1
                                 width: Math.max(60, chCol.width - 82); anchors.verticalCenter: parent.verticalCenter
                             }
                             Text {
-                                text: rectangleObj137.modelData.groupName || ""
+                                text: rectangleObj137.itemData.groupName || ""
                                 color: "#9aa2b1"; font.pixelSize: 10; horizontalAlignment: Text.AlignRight; elide: Text.ElideRight; maximumLineCount: 1
                                 width: 56; anchors.verticalCenter: parent.verticalCenter
                             }
@@ -237,7 +258,7 @@ BentoDrawerFrame {
                     MouseArea {
                         id: chMa
                         anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                        onClicked: drawer.channelPicked(rectangleObj137.modelData.url, rectangleObj137.modelData.name, rectangleObj137.modelData.userAgent || "", rectangleObj137.modelData.referrer || "")
+                        onClicked: drawer.channelPicked(rectangleObj137.itemData.url, rectangleObj137.itemData.name, rectangleObj137.itemData.userAgent || "", rectangleObj137.itemData.referrer || "")
                     }
                 }
             }

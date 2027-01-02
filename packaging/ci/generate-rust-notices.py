@@ -93,7 +93,12 @@ def find_crate_license_files(manifest_path: Path) -> list[Path]:
     return found
 
 
-def render_multi_notices(components_metadata: list[tuple[str, dict]]) -> str:
+def render_multi_notices(
+    components_metadata: list[tuple[str, dict]],
+    *,
+    header: str = NOTICE_HEADER,
+    source_label: str | None = None,
+) -> str:
     """Render a deterministic, human-auditable notice bundle from one or more components."""
     if not components_metadata:
         raise ValueError("No components provided to render_multi_notices")
@@ -190,17 +195,24 @@ def render_multi_notices(components_metadata: list[tuple[str, dict]]) -> str:
         )
 
     sorted_components = ", ".join(sorted(component_names))
+    resolved_header = header.strip() or NOTICE_HEADER
     out: list[str] = [
-        NOTICE_HEADER,
-        "=" * len(NOTICE_HEADER),
+        resolved_header,
+        "=" * len(resolved_header),
         "",
         "Generated deterministically by packaging/ci/generate-rust-notices.py.",
-        f"Components covered: {sorted_components}",
-        f"Resolved third-party crates: {len(crate_entries)}",
-        f"Unique license/notice texts: {len(unique_texts)}",
-        "",
-        "Distinct SPDX license expressions across resolved crates:",
     ]
+    if source_label and source_label.strip():
+        out.append(f"Source: {source_label.strip()}")
+    out.extend(
+        [
+            f"Components covered: {sorted_components}",
+            f"Resolved third-party crates: {len(crate_entries)}",
+            f"Unique license/notice texts: {len(unique_texts)}",
+            "",
+            "Distinct SPDX license expressions across resolved crates:",
+        ]
+    )
     for expr in distinct_expressions:
         out.append(f"  - {expr}")
 
@@ -261,9 +273,19 @@ def render_multi_notices(components_metadata: list[tuple[str, dict]]) -> str:
     return "\n".join(out)
 
 
-def render_notices(metadata: dict, *, component_name: str = "luma-hub") -> str:
+def render_notices(
+    metadata: dict,
+    *,
+    component_name: str = "luma-hub",
+    header: str = NOTICE_HEADER,
+    source_label: str | None = None,
+) -> str:
     """Backward-compatible single-component notice renderer."""
-    return render_multi_notices([(component_name, metadata)])
+    return render_multi_notices(
+        [(component_name, metadata)],
+        header=header,
+        source_label=source_label,
+    )
 
 
 def parse_lockfile_third_party_crates(lockfile_path: Path) -> list[tuple[str, str]]:
@@ -349,12 +371,14 @@ def parse_notice_text_ids(notice_text: str) -> set[str]:
 def check_lockfile_consistency(
     lockfiles: Path | list[tuple[str, Path]],
     notice_path: Path,
+    *,
+    expected_header: str = NOTICE_HEADER,
 ) -> list[str]:
     """Compare third-party crate list(s) in Cargo.lock file(s) against the committed notice file."""
     if not notice_path.is_file():
         return [f"Missing Rust third-party notice file: {notice_path}"]
     notice_text = notice_path.read_text(encoding="utf-8")
-    if not notice_text.startswith(NOTICE_HEADER):
+    if not notice_text.startswith(expected_header):
         return [f"Invalid notice header in {notice_path}"]
 
     inventory = parse_notice_inventory(notice_text)
@@ -434,12 +458,14 @@ def check_hybrid_components(
     manifest_metadata: list[tuple[str, dict]],
     lockfile_components: list[tuple[str, Path]],
     notice_path: Path,
+    *,
+    expected_header: str = NOTICE_HEADER,
 ) -> list[str]:
     """Verify full metadata fidelity for manifest components and lockfile parity for lock-only components."""
     if not notice_path.is_file():
         return [f"Missing Rust third-party notice file: {notice_path}"]
     notice_text = notice_path.read_text(encoding="utf-8")
-    if not notice_text.startswith(NOTICE_HEADER):
+    if not notice_text.startswith(expected_header):
         return [f"Invalid notice header in {notice_path}"]
 
     inventory = parse_notice_inventory(notice_text)
@@ -546,6 +572,18 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Output notice file path (default: {DEFAULT_OUTPUT})",
     )
     parser.add_argument(
+        "--header",
+        type=str,
+        default=None,
+        help=f"Optional custom notice header line (default: {NOTICE_HEADER!r})",
+    )
+    parser.add_argument(
+        "--source-label",
+        type=str,
+        default=None,
+        help="Optional source provenance label line inserted under the notice header",
+    )
+    parser.add_argument(
         "--metadata-json",
         action="append",
         default=None,
@@ -591,13 +629,19 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    resolved_header = (args.header or NOTICE_HEADER).strip() or NOTICE_HEADER
+
     if args.check_lockfile_only:
         try:
             lock_components = resolve_lockfile_components(args)
         except ValueError as exc:
             print(f"[FAIL] {exc}", file=sys.stderr)
             return 1
-        errors = check_lockfile_consistency(lock_components, args.output)
+        errors = check_lockfile_consistency(
+            lock_components,
+            args.output,
+            expected_header=resolved_header,
+        )
         if errors:
             for err in errors:
                 print(f"[FAIL] {err}", file=sys.stderr)
@@ -660,6 +704,7 @@ def main(argv: list[str] | None = None) -> int:
                 metadata_components,
                 lockfile_only_components,
                 args.output,
+                expected_header=resolved_header,
             )
             if errors:
                 for err in errors:
@@ -679,7 +724,11 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        rendered = render_multi_notices(metadata_components)
+        rendered = render_multi_notices(
+            metadata_components,
+            header=resolved_header,
+            source_label=args.source_label,
+        )
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"[FAIL] Rust notice rendering failed: {exc}", file=sys.stderr)
         return 1

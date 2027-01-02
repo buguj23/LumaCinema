@@ -31,8 +31,16 @@ constexpr int kHistoryPageSize = 200;
 HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
+      m_iptvModel(new IptvChannelModel(this)),
+      m_playerIptvModel(new IptvChannelModel(this)),
       m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
     m_libraryModel->setServerOrdered(true);
+    m_iptvModel->setFetchCallbacks(
+        [this]() { return m_iptvPager.hasMore && !m_iptvPager.loading; },
+        [this]() { loadMoreIptv(); });
+    m_playerIptvModel->setFetchCallbacks(
+        [this]() { return m_playerIptvPager.hasMore && !m_playerIptvPager.loading; },
+        [this]() { loadMorePlayerIptv(); });
     const QString envSock = qEnvironmentVariable("LUMA_HUB_SOCKET").trimmed();
     m_socketPath = !envSock.isEmpty()
                        ? envSock
@@ -62,6 +70,15 @@ HubClient::HubClient(QObject *parent)
     connect(m_sortRefreshTimer, &QTimer::timeout, this, [this]() {
         if (!m_connected) return;
         refreshCurrentLibrary();
+    });
+
+    m_iptvImportEpgTimer = new QTimer(this);
+    m_iptvImportEpgTimer->setSingleShot(true);
+    m_iptvImportEpgTimer->setInterval(3000);
+    connect(m_iptvImportEpgTimer, &QTimer::timeout, this, [this]() {
+        if (m_iptvRequest.isCurrent(m_iptvImportEpgSeq)) {
+            refreshIptv(m_iptvPager.group, m_iptvPager.query);
+        }
     });
 
     m_reconnectTimer = new QTimer(this);
@@ -104,6 +121,7 @@ HubClient::~HubClient() {
     if (m_progressRetryTimer) m_progressRetryTimer->stop();
     if (m_thumbPollTimer) m_thumbPollTimer->stop();
     if (m_sortRefreshTimer) m_sortRefreshTimer->stop();
+    if (m_iptvImportEpgTimer) m_iptvImportEpgTimer->stop();
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -153,6 +171,10 @@ bool HubClient::isWatchdogTimerActiveForTest() const {
     return m_watchdogTimer && m_watchdogTimer->isActive();
 }
 
+bool HubClient::isThumbPollTimerActiveForTest() const {
+    return m_thumbPollTimer && m_thumbPollTimer->isActive();
+}
+
 void HubClient::setBackgroundIdle(bool idle) {
     if (m_backgroundIdle == idle) {
         return;
@@ -162,12 +184,26 @@ void HubClient::setBackgroundIdle(bool idle) {
         if (m_watchdogTimer) {
             m_watchdogTimer->stop();
         }
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
     } else if (m_connState == ConnState::Ready) {
         if (m_watchdogTimer) {
             m_watchdogTimer->start(m_watchdogIntervalMs);
         }
         if (!m_pingInFlight) {
             sendPing(true);
+        }
+        if (m_pendingThumbs > 0) {
+            m_thumbPollFailures = 0;
+            m_thumbPollResumeOnReconnect = false;
+            if (m_thumbPollTimer) {
+                m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
+                if (!m_thumbPollTimer->isActive()) {
+                    m_thumbPollTimer->start();
+                }
+            }
+            pollThumbStatus();
         }
     }
 }
@@ -595,7 +631,7 @@ void HubClient::startThumbPolling(int initialPending) {
     m_thumbPollFailures = 0;
     m_thumbPollResumeOnReconnect = false;
     emit thumbStatusChanged();
-    if (initialPending > 0) {
+    if (initialPending > 0 && !m_backgroundIdle) {
         m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
         if (!m_thumbPollTimer->isActive()) {
             m_thumbPollTimer->start();
@@ -673,6 +709,12 @@ void HubClient::refreshLoadedLibraryArtwork() {
 }
 
 void HubClient::pollThumbStatus() {
+    if (m_backgroundIdle) {
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
+        return;
+    }
     callRpcAsync(QStringLiteral("library.thumb_status"), {}, 3000, [this](bool ok, const QVariantMap &res) {
         if (!ok) {
             // Bounded backoff retry (P2-01): NEVER stop permanently on a single transient timeout
@@ -681,7 +723,7 @@ void HubClient::pollThumbStatus() {
             if (m_thumbPollFailures >= 5) {
                 m_thumbPollTimer->stop();
                 m_thumbPollResumeOnReconnect = true;
-            } else {
+            } else if (!m_backgroundIdle) {
                 const int backoff = std::min(10000, m_thumbPollBaseIntervalMs * (1 << std::min(m_thumbPollFailures, 4)));
                 m_thumbPollTimer->setInterval(backoff);
                 if (!m_thumbPollTimer->isActive()) {
@@ -761,7 +803,7 @@ void HubClient::sendPing(bool isWatchdog) {
 
 void HubClient::refreshAll() {
     // Startup lazy loading (P1-11): fetch only what the initial home view needs.
-    // Favorites, scrapbook, remote sources, IPTV, MCP info, cache stats, and folder
+    // Favorites, scrapbook, remote sources, IPTV, cache stats, and folder
     // browser load on demand when the user navigates to those routes via syncRouteData().
     refreshSettings();
     refreshCurrentLibrary();
@@ -935,7 +977,7 @@ void HubClient::dispatchDirtyProgress() {
                              if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
                                  m_pendingThumbs = std::max(m_pendingThumbs, 1);
                                  emit thumbStatusChanged();
-                                 if (!m_thumbPollTimer->isActive()) {
+                                 if (!m_backgroundIdle && !m_thumbPollTimer->isActive()) {
                                      m_thumbPollTimer->start();
                                  }
                              }
