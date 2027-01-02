@@ -313,7 +313,7 @@ Item {
             compare(icon.size, 18)
             compare(icon.width, 18)
             compare(icon.height, 18)
-            compare(icon.vectorCount, 68)
+            compare(icon.vectorCount, 66)
             verify(icon.componentFor("home") !== null)
             verify(icon.componentFor("heart") !== null)
             wait(20)

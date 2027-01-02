@@ -48,6 +48,7 @@
 #include <QLocalSocket>
 #include <QPixmapCache>
 #include <QProcess>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -474,22 +475,103 @@ void testRoundedImageProviderBoundsAndScaledClipRect() {
     const QRgb p3Center = p3Out.pixel(100, 150);
     expect(qGreen(p3Center) > 160 && qRed(p3Center) < 120,
            "RoundedImageProvider Display P3 conversion preserves green center region");
+
+    // 5. Zero-radius fast path returns exact output parity for sRGB and Display P3 without QPainter pass.
+    const QString exactPath = tmp.filePath(QStringLiteral("exact_zero_radius.png"));
+    QImage exactSrc(200, 300, QImage::Format_ARGB32);
+    exactSrc.fill(QColor(210, 45, 30));
+    {
+        QPainter p(&exactSrc);
+        p.fillRect(QRect(40, 60, 120, 180), QColor(30, 195, 70));
+    }
+    exactSrc.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    expect(exactSrc.save(exactPath), "Saved exact-size test image for zero-radius fast path");
+    const QString encExact = QString::fromLatin1(QUrl::toPercentEncoding(exactPath));
+
+    provider.setTargetDisplayP3(false);
+    QSize zeroSrgbSize;
+    const QImage zeroSrgb = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-0"),
+        &zeroSrgbSize,
+        QSize(200, 300));
+    expect(!zeroSrgb.isNull()
+               && zeroSrgb.size() == QSize(200, 300)
+               && zeroSrgbSize == QSize(200, 300),
+           "RoundedImageProvider zero-radius fast path returns exact dimensions for sRGB");
+    expect(zeroSrgb.pixel(0, 0) == exactSrc.pixel(0, 0)
+               && zeroSrgb.pixel(100, 150) == exactSrc.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path preserves exact sRGB corner and center pixels");
+
+    provider.setTargetDisplayP3(true);
+    QSize zeroP3Size;
+    const QImage zeroP3 = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-1"),
+        &zeroP3Size,
+        QSize(200, 300));
+    QImage expectedP3 = exactSrc;
+    expectedP3.convertToColorSpace(QColorSpace(QColorSpace::DisplayP3));
+    expect(!zeroP3.isNull()
+               && zeroP3.size() == QSize(200, 300)
+               && zeroP3Size == QSize(200, 300)
+               && zeroP3.colorSpace() == QColorSpace(QColorSpace::DisplayP3),
+           "RoundedImageProvider zero-radius fast path converts to Display P3 color space");
+    expect(zeroP3.pixel(0, 0) == expectedP3.pixel(0, 0)
+               && zeroP3.pixel(100, 150) == expectedP3.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path matches Display P3 converted pixels");
+
+    // Zero-radius with center-crop still falls back to QPainter crop path cleanly.
+    provider.setTargetDisplayP3(false);
+    QSize zeroCroppedSize;
+    const QImage zeroCropped = provider.requestImage(
+        QStringLiteral("0/200x300/") + encWide + QStringLiteral("?v=2-2"),
+        &zeroCroppedSize,
+        QSize(200, 300));
+    expect(!zeroCropped.isNull()
+               && zeroCropped.size() == QSize(200, 300)
+               && zeroCroppedSize == QSize(200, 300)
+               && qAlpha(zeroCropped.pixel(0, 0)) == 255
+               && qGreen(zeroCropped.pixel(100, 150)) > 180,
+           "RoundedImageProvider zero-radius center-crop retains opaque corners and green center band");
 }
 
 void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
-    // 1. Bounded QPixmapCache limit scaled by DPR (32-64 MiB in KiB)
+    struct EnvRestoreGuard {
+        bool hadValue = qEnvironmentVariableIsSet("QML_PIXMAP_CACHE_SIZE");
+        QByteArray originalValue = qgetenv("QML_PIXMAP_CACHE_SIZE");
+        ~EnvRestoreGuard() {
+            if (hadValue) {
+                qputenv("QML_PIXMAP_CACHE_SIZE", originalValue);
+            } else {
+                qunsetenv("QML_PIXMAP_CACHE_SIZE");
+            }
+        }
+    } envGuard;
+
+    // 1. Bounded QPixmapCache & QML_PIXMAP_CACHE_SIZE limit scaled by DPR (32-64 MiB)
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.0) == 32 * 1024
-               && QPixmapCache::cacheLimit() == 32 * 1024,
-           "QPixmapCache limit at DPR 1.0 is bounded to 32 MiB (32768 KiB)");
+               && QPixmapCache::cacheLimit() == 32 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(32LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.0 are bounded to 32 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.5) == 48 * 1024
-               && QPixmapCache::cacheLimit() == 48 * 1024,
-           "QPixmapCache limit at DPR 1.5 is bounded to 48 MiB (49152 KiB)");
+               && QPixmapCache::cacheLimit() == 48 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(48LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.5 are bounded to 48 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(2.0) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit at DPR 2.0 is bounded to 64 MiB (65536 KiB)");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(64LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 2.0 are bounded to 64 MiB");
+
+    // Existing user-provided QML_PIXMAP_CACHE_SIZE must not be overridden.
+    qputenv("QML_PIXMAP_CACHE_SIZE", "12345678");
     expect(DesktopBridge::configurePixmapCacheLimit(3.5) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit clamps high DPR to 64 MiB ceiling");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray("12345678"),
+           "QPixmapCache clamps high DPR to 64 MiB while preserving user QML_PIXMAP_CACHE_SIZE");
 
     // 2. Non-blocking DesktopBridge::fileRevision + async update notification
     QTemporaryDir tmp;
@@ -554,6 +636,16 @@ void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
            "DesktopBridge fileRevisionChanged carries updated path and mtime-size token");
     expect(bridge.fileRevision(artPath) == lastChangedRev,
            "DesktopBridge::fileRevision immediately returns updated token from cache");
+
+    // 3. trimPixmapCache() is safe with no attached window, with an attached QQuickWindow, and after window destruction.
+    bridge.trimPixmapCache();
+    {
+        QQuickWindow testWin;
+        bridge.setWindow(&testWin);
+        bridge.trimPixmapCache();
+    }
+    bridge.trimPixmapCache();
+    expect(true, "DesktopBridge::trimPixmapCache succeeds without window, with QQuickWindow, and after window teardown");
 }
 
 void testMediaHelpersShadersAndSubtitles() {
@@ -6695,10 +6787,277 @@ void testHubClientRouteCacheEvictionAndBackgroundIdle() {
     QFile::remove(sockPath);
 }
 
+void testMpvIpcTransportLinearReadCursorAndFraming() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
+        QElapsedTimer t;
+        t.start();
+        while (!pred() && t.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(2);
+        }
+        return pred();
+    };
+
+    // 1. Multi-line bursts, split frames across chunks, CRLF and whitespace trimming
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport framing test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-framing.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC framing server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock framing server");
+
+        QStringList receivedOrder;
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int, const QString &name, const QJsonValue &data) {
+                             receivedOrder.append(name + QLatin1Char('=') + data.toString());
+                         });
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            receivedOrder.append(QStringLiteral("file-loaded"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() {
+            ++seekCount;
+            receivedOrder.append(QStringLiteral("seek"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() {
+            ++restartCount;
+            receivedOrder.append(QStringLiteral("playback-restart"));
+        });
+
+        // Multi-line burst with CRLF, leading/trailing spaces/tabs, and blank lines
+        const QByteArray burst =
+            "  \t {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 1\"} \t\r\n"
+            "\r\n"
+            "   \t  \n"
+            "\t{\"event\":\"file-loaded\"}\r\n"
+            "  {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 2\"}  \n";
+        serverClient->write(burst);
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return receivedOrder.size() == 3; }),
+               "MpvIpcTransport dispatches CRLF/whitespace-trimmed multi-line burst in FIFO order");
+        expect(receivedOrder == QStringList({
+                   QStringLiteral("sub-text=Line 1"),
+                   QStringLiteral("file-loaded"),
+                   QStringLiteral("sub-text=Line 2"),
+               }) && fileLoadedCount == 1,
+               "MpvIpcTransport preserves exact FIFO order and skips blank lines");
+
+        // Split frames across chunks: partial line without newline must be buffered
+        serverClient->write("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-te");
+        serverClient->flush();
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(receivedOrder.size() == 3,
+               "MpvIpcTransport buffers partial trailing frame without premature dispatch");
+
+        // Complete first split frame and start a second split frame in the same chunk
+        serverClient->write("xt\",\"data\":\"Split A\"}\r\n{\"event\":\"se");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 4; }),
+               "MpvIpcTransport completes first split frame while preserving second partial fragment");
+        expect(receivedOrder.last() == QStringLiteral("sub-text=Split A") && seekCount == 0,
+               "MpvIpcTransport dispatches completed split frame accurately");
+
+        // Finish second split frame plus a third frame
+        serverClient->write("ek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 6; }),
+               "MpvIpcTransport dispatches second split frame and subsequent frame");
+        expect(seekCount == 1 && restartCount == 1
+                   && receivedOrder[4] == QStringLiteral("seek")
+                   && receivedOrder[5] == QStringLiteral("playback-restart"),
+               "MpvIpcTransport maintains FIFO order across split frame boundaries");
+
+        transport.disconnectSocket();
+    }
+
+    // 2. Oversized buffer clearing at kMaxReadBufferBytes (2 MiB) and recovery
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport overflow test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-overflow.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC overflow server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock overflow server");
+
+        int seekCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+
+        // Write > 2 MiB without any newline to trigger kMaxReadBufferBytes clearing
+        const QByteArray oversized(2 * 1024 * 1024 + 4096, 'x');
+        serverClient->write(oversized);
+        serverClient->flush();
+        expect(waitUntil([&]() { return serverClient->bytesToWrite() == 0; }, 5000),
+               "Mock overflow server drains >2 MiB payload");
+        for (int i = 0; i < 15; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(seekCount == 0 && transport.isConnected(),
+               "MpvIpcTransport clears oversized read buffer without disconnecting");
+
+        // Subsequent valid newline-terminated frame must still be parsed cleanly
+        serverClient->write("{\"event\":\"seek\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return seekCount == 1; }),
+               "MpvIpcTransport recovers cleanly after kMaxReadBufferBytes overflow clear");
+
+        transport.disconnectSocket();
+    }
+
+    // 3. Re-entrant disconnectSocket() during multi-line burst stops dispatch cleanly
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport re-entrancy test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-reentrant.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC re-entrancy server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock re-entrancy server");
+
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            transport.disconnectSocket();
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() { ++restartCount; });
+
+        serverClient->write("{\"event\":\"file-loaded\"}\n{\"event\":\"seek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return fileLoadedCount == 1; }),
+               "MpvIpcTransport dispatches first event before re-entrant disconnectSocket()");
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(fileLoadedCount == 1 && seekCount == 0 && restartCount == 0
+                   && !transport.isActive() && !transport.isConnected(),
+               "MpvIpcTransport stops dispatching remaining burst lines after re-entrant disconnectSocket()");
+    }
+
+    // 4. Repeatable 2,000-line (~500 KiB) JSON burst benchmark
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport burst benchmark");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-bench.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC benchmark server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock benchmark server");
+
+        constexpr int kLineCount = 2000;
+        const QByteArray pad(180, 'p');
+        QByteArray burst;
+        burst.reserve(kLineCount * 260);
+        for (int i = 0; i < kLineCount; ++i) {
+            burst.append("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"seq-");
+            burst.append(QByteArray::number(i));
+            burst.append('-');
+            burst.append(pad);
+            burst.append("\"}\n");
+        }
+        expect(burst.size() >= 480 * 1024 && burst.size() <= 600 * 1024,
+               "MpvIpcTransport benchmark payload is ~500 KiB for 2,000 JSON lines");
+
+        int receivedCount = 0;
+        bool fifoIntact = true;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int propId, const QString &name, const QJsonValue &data) {
+                             if (propId != 34 || name != QLatin1String("sub-text")) {
+                                 fifoIntact = false;
+                             } else {
+                                 const QString expectedPrefix =
+                                     QStringLiteral("seq-") + QString::number(receivedCount) + QLatin1Char('-');
+                                 if (!data.toString().startsWith(expectedPrefix)) {
+                                     fifoIntact = false;
+                                 }
+                             }
+                             ++receivedCount;
+                         });
+
+        QElapsedTimer benchTimer;
+        benchTimer.start();
+        serverClient->write(burst);
+        serverClient->flush();
+
+        const bool completed = waitUntil([&]() { return receivedCount == kLineCount; }, 5000);
+        const qint64 elapsedMs = benchTimer.elapsed();
+        std::cout << "[BENCH] MpvIpcTransport 2000-line (" << burst.size()
+                  << " bytes) JSON burst parsed in " << elapsedMs << " ms" << std::endl;
+
+        expect(completed && receivedCount == kLineCount && fifoIntact,
+               "MpvIpcTransport emits all 2,000 propertyChanged signals in exact FIFO order");
+        expect(elapsedMs < 2000,
+               "MpvIpcTransport parses 2,000-line (~500 KiB) JSON burst in linear time (<2000 ms)");
+
+        transport.disconnectSocket();
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
-    QCoreApplication app(argc, argv);
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QGuiApplication app(argc, argv);
     testUrlSanitizer();
     testSafeDispatch();
     testHwDecRouter();
@@ -6744,6 +7103,7 @@ int main(int argc, char *argv[]) {
     testAsyncDisplayColorProbeAndStaleGeneration();
     testAsyncMpvPropertyHelpersAndWorkerCancellation();
     testUnifiedMpvIpcTransportAndAdapters();
+    testMpvIpcTransportLinearReadCursorAndFraming();
     testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
     testHubClientWorkerJsonParsingAndOrdering();
     testHubClientUnifiedLibraryAndCompactCatalog();
