@@ -77,11 +77,8 @@ Item {
                     enterDuration: Theme.durDrawerEnter
                     exitDuration: Theme.durDrawerExit
 
-                    Rectangle {
+                    BentoTile {
                         anchors.fill: parent
-                        radius: 16
-                        color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
-                        border.width: 1; border.color: Theme.cardRim
 
                         Column {
                             id: favEmptyCol

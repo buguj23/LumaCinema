@@ -168,9 +168,9 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString effectiveTargetPrimaries READ effectiveTargetPrimaries NOTIFY colorManagementChanged)
     Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
     Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
-    Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
-    Q_PROPERTY(bool rifeAvailable READ rifeAvailable CONSTANT)
-    Q_PROPERTY(bool nvofAvailable READ nvofAvailable CONSTANT)
+    Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable NOTIFY enhanceChanged)
+    Q_PROPERTY(bool rifeAvailable READ rifeAvailable NOTIFY enhanceChanged)
+    Q_PROPERTY(bool nvofAvailable READ nvofAvailable NOTIFY enhanceChanged)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -652,6 +652,10 @@ public:
     static QString resolveNvofPluginPathForTest() { return resolveNvofPluginPath(); }
     static int nvofResolveScanCountForTest();
     static void clearNvofPluginPathCacheForTest();
+    static int vapourSynthFsScanCountForTest();
+    static void resetVapourSynthFsScanCountForTest();
+    static int customShaderScanCountForTest();
+    static void resetCustomShaderScanCountForTest();
     int vapourSynthProbeStateForTest() const { return m_vsProbeState ? m_vsProbeState->load(std::memory_order_acquire) : 0; }
     void feedTimePosForTest(double rawPos);
     void flushPositionForTest(bool forceEmitSeconds = false) { flushPositionSignals(true, forceEmitSeconds); }
@@ -731,6 +735,9 @@ private:
     void mpvSetStringAsync(const char *prop,
                            const QString &value,
                            std::function<void(int)> onReply = {});
+    void mpvSetStringListAsync(const char *prop,
+                               const QStringList &values,
+                               std::function<void(int)> onReply = {});
     void mpvGetAsync(const char *prop,
                      int format,
                      std::function<void(int, const QVariant &)> onReply);
@@ -768,11 +775,10 @@ private:
     void syncViewportHoleState();
     QString buildH273ColorUserData() const;
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
-    static bool probeMvtoolsAvailable();
-    static bool probeRifeAvailable();
     static QString resolveNvofPluginPath();
-    bool probeNvofAvailable() const;
     void probeVapourSynthCapabilitiesAsync();
+    void refreshCustomShadersAsync();
+    void applyDiscoveredCustomShaders(const QStringList &found);
     bool isVsInterpolationActive() const;
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
@@ -947,7 +953,9 @@ private:
     bool m_mvtoolsAvailable = false;
     bool m_rifeAvailable = false;
     bool m_nvofAvailable = false;
+    bool m_vsNvofPluginReady = false;
     std::shared_ptr<std::atomic<int>> m_vsProbeState = std::make_shared<std::atomic<int>>(0); // 0=Idle, 1=InFlight, 2=Done
+    std::shared_ptr<std::atomic<bool>> m_customShadersScanned = std::make_shared<std::atomic<bool>>(false);
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

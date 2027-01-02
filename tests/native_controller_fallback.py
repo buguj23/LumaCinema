@@ -309,21 +309,22 @@ def main() -> int:
 
             last_fallback_observation: dict = {}
 
-            def mpv_recovered() -> dict | None:
+            def mpv_recovered(expected_phase: str | None = None) -> dict | None:
                 report = pipeline()
                 status = call("player_command", {"action": "status"})
                 video = report.get("video", {})
                 native = video.get("nativeEngine", {})
                 last_fallback_observation.clear()
                 last_fallback_observation.update({"video": video, "status": status})
+                allowed_phases = (expected_phase,) if expected_phase else ("paused", "playing")
                 if (not native.get("selected") and not native.get("transitionPending")
                         and video.get("engine") == "libmpv_gl_interop"
-                        and video.get("sessionPhase") in ("paused", "playing")):
+                        and video.get("sessionPhase") in allowed_phases):
                     return {"pipeline": report, "status": status}
                 return None
 
             try:
-                recovered = wait_for(mpv_recovered, "mpv fallback session", 18)
+                recovered = wait_for(lambda: mpv_recovered("paused"), "mpv fallback session", 18)
             except AssertionError as error:
                 raise AssertionError(f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}")
             status = recovered["status"]
@@ -353,7 +354,11 @@ def main() -> int:
             call("player_command", {"action": "load", "path": str(media)})
             wait_for(native_presenting, "native presentation for Phase 2 DSP check", 20)
             call("player_command", {"action": "set_night_mode", "enabled": True})
-            dsp_recovered = wait_for(mpv_recovered, "mpv fallback after PipeWire Night Mode DSP", 18)
+            last_fallback_observation.clear()
+            try:
+                dsp_recovered = wait_for(lambda: mpv_recovered("playing"), "mpv fallback after PipeWire Night Mode DSP", 18)
+            except AssertionError as error:
+                raise AssertionError(f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}")
             dsp_status = wait_for(
                 lambda: (cur if cur.get("hasVideoFrame") and cur.get("nightModeEnabled") else None)
                 if (cur := call("player_command", {"action": "status"})) else None,
@@ -369,11 +374,31 @@ def main() -> int:
             call("player_command", {"action": "load", "path": str(short_media)})
             wait_for(native_presenting, "native presentation on short 1.5s clip", 20)
             call("player_command", {"action": "set_speed", "value": 2.0})
-            wait_for(mpv_recovered, "mpv fallback on short 1.5s clip", 15)
-            eof_state = wait_for(
-                lambda: (cur if cur.get("eofReached") else None)
-                if (cur := call("player_command", {"action": "status"})) else None,
-                "real EOF delivery after fallback on short clip", 10)
+            last_fallback_observation.clear()
+            try:
+                wait_for(lambda: mpv_recovered("playing"), "mpv fallback on short 1.5s clip", 15)
+            except AssertionError as error:
+                raise AssertionError(f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}")
+            last_eof_status: dict = {}
+
+            def short_clip_eof() -> dict | None:
+                cur = call("player_command", {"action": "status"})
+                last_eof_status.clear()
+                last_eof_status.update(cur)
+                return cur if cur.get("eofReached") else None
+
+            try:
+                eof_state = wait_for(
+                    short_clip_eof,
+                    "real EOF delivery after fallback on short clip", 10)
+            except AssertionError as error:
+                diag = {
+                    "paused": last_eof_status.get("paused"),
+                    "position": last_eof_status.get("position"),
+                    "eofReached": last_eof_status.get("eofReached"),
+                    "status": last_eof_status,
+                }
+                raise AssertionError(f"{error}; last status: {json.dumps(diag, sort_keys=True)}")
 
             # Phase 4: Rapid media reload mid-fallback transition proves generation isolation
             # and clean settlement with zero error and zero hung transitionPending.
@@ -411,7 +436,7 @@ def main() -> int:
                 last_fallback_observation.clear()
                 call("player_command", {"action": "load", "path": str(dovi_p7_media)})
                 try:
-                    p7_recovered = wait_for(mpv_recovered, "mpv fallback for Dolby Vision Profile 7 FEL", 18)
+                    p7_recovered = wait_for(lambda: mpv_recovered("playing"), "mpv fallback for Dolby Vision Profile 7 FEL", 18)
                 except AssertionError as error:
                     raise AssertionError(
                         f"{error}; last diagnostics: {json.dumps(last_fallback_observation, sort_keys=True)}"

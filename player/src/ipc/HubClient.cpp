@@ -181,6 +181,10 @@ bool HubClient::isWatchdogTimerActiveForTest() const {
     return m_watchdogTimer && m_watchdogTimer->isActive();
 }
 
+bool HubClient::isThumbPollTimerActiveForTest() const {
+    return m_thumbPollTimer && m_thumbPollTimer->isActive();
+}
+
 void HubClient::setBackgroundIdle(bool idle) {
     if (m_backgroundIdle == idle) {
         return;
@@ -190,6 +194,9 @@ void HubClient::setBackgroundIdle(bool idle) {
         if (m_watchdogTimer) {
             m_watchdogTimer->stop();
         }
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
         evictAllSecondaryCaches();
     } else if (m_connState == ConnState::Ready) {
         if (m_watchdogTimer) {
@@ -197,6 +204,17 @@ void HubClient::setBackgroundIdle(bool idle) {
         }
         if (!m_pingInFlight) {
             sendPing(true);
+        }
+        if (m_pendingThumbs > 0) {
+            m_thumbPollFailures = 0;
+            m_thumbPollResumeOnReconnect = false;
+            if (m_thumbPollTimer) {
+                m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
+                if (!m_thumbPollTimer->isActive()) {
+                    m_thumbPollTimer->start();
+                }
+            }
+            pollThumbStatus();
         }
     }
 }
@@ -940,7 +958,7 @@ void HubClient::startThumbPolling(int initialPending) {
     m_thumbPollFailures = 0;
     m_thumbPollResumeOnReconnect = false;
     emit thumbStatusChanged();
-    if (initialPending > 0) {
+    if (initialPending > 0 && !m_backgroundIdle) {
         m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
         if (!m_thumbPollTimer->isActive()) {
             m_thumbPollTimer->start();
@@ -978,6 +996,12 @@ void HubClient::refreshLoadedLibraryArtwork() {
 }
 
 void HubClient::pollThumbStatus() {
+    if (m_backgroundIdle) {
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
+        return;
+    }
     callRpcAsync(QStringLiteral("library.thumb_status"), {}, 3000, [this](bool ok, const QVariantMap &res) {
         if (!ok) {
             // Bounded backoff retry (P2-01): NEVER stop permanently on a single transient timeout
@@ -986,7 +1010,7 @@ void HubClient::pollThumbStatus() {
             if (m_thumbPollFailures >= 5) {
                 m_thumbPollTimer->stop();
                 m_thumbPollResumeOnReconnect = true;
-            } else {
+            } else if (!m_backgroundIdle) {
                 const int backoff = std::min(10000, m_thumbPollBaseIntervalMs * (1 << std::min(m_thumbPollFailures, 4)));
                 m_thumbPollTimer->setInterval(backoff);
                 if (!m_thumbPollTimer->isActive()) {
@@ -1233,7 +1257,7 @@ void HubClient::dispatchDirtyProgress() {
                              if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
                                  m_pendingThumbs = std::max(m_pendingThumbs, 1);
                                  emit thumbStatusChanged();
-                                 if (!m_thumbPollTimer->isActive()) {
+                                 if (!m_backgroundIdle && !m_thumbPollTimer->isActive()) {
                                      m_thumbPollTimer->start();
                                  }
                              }

@@ -1012,6 +1012,85 @@ void testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle() {
     DirectHdrLauncher::clearMpvProbeCache();
 }
 
+void testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc() {
+    std::cout << "\n[TEST] Lazy libmpv/Vulkan init, consolidated async VS/shader probes, and Route A zero-eager-alloc\n";
+    MpvPlayerController::clearNvofPluginPathCacheForTest();
+    MpvPlayerController::resetVapourSynthFsScanCountForTest();
+    MpvPlayerController::resetCustomShaderScanCountForTest();
+
+    VulkanTelemetry vk(nullptr);
+    PipeWireController pw(nullptr);
+    MpvPlayerController ctrl(&vk, &pw, nullptr, nullptr);
+
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "MpvPlayerController constructor does not eagerly initialize libmpv");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous VapourSynth filesystem scans");
+    expect(MpvPlayerController::customShaderScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous custom shader directory scans");
+
+    VideoViewportItem vp;
+    ctrl.attachViewport(&vp);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "attachViewport() does not eagerly initialize embedded libmpv");
+    expect(vp.bridge() != nullptr && vp.bridge()->mpv.load(std::memory_order_acquire) == nullptr,
+           "attachViewport() leaves VideoViewportItem bridge mpv handle null until embedded playback starts");
+    expect(!vp.renderReady(),
+           "attachViewport() does not eagerly initialize Tier-2 render context or VulkanRingInterop");
+
+    // Consolidated async VapourSynth + custom shader probes run off the constructor path.
+    ctrl.ensureVapourSynthProbed();
+    const bool asyncProbesDone = waitForCondition([&]() {
+        return ctrl.vapourSynthProbeStateForTest() == 2
+               && MpvPlayerController::customShaderScanCountForTest() >= 1;
+    }, 5000);
+    expect(asyncProbesDone,
+           "ensureVapourSynthProbed() completes async VapourSynth and custom shader discovery");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 1,
+           "ensureVapourSynthProbed() consolidates VapourSynth filesystem enumeration into a single scan");
+
+    // Route A WaylandSubsurface launch attempt does not allocate libmpv prior to Tier-2 fallback;
+    // when fallback triggers, libmpv is lazily initialized and attached to the viewport bridge.
+    QTemporaryDir tmp;
+    const QString videoPath = tmp.filePath(QStringLiteral("lazy_route_test.mkv"));
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=green:s=64x64:d=1"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    if (tmp.isValid() && ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath)) {
+        DirectHdrLauncher::clearMpvProbeCache();
+        bool mpvNullAtRouteAProbe = false;
+        DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+            mpvNullAtRouteAProbe = (ctrl.rawHandle() == nullptr);
+            if (diagOut) *diagOut = QStringLiteral("stock mpv unavailable for lazy fallback test");
+            return {};
+        });
+
+        ctrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+        ctrl.setRenderContextReady(true);
+        ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Lazy Route Fallback"));
+
+        const bool lazyFallbackReady = waitForCondition([&]() {
+            return ctrl.rawHandle() != nullptr
+                   && ctrl.engineActive()
+                   && ctrl.hasMedia()
+                   && vp.bridge()->mpv.load(std::memory_order_acquire) == ctrl.rawHandle();
+        }, 4000);
+        expect(mpvNullAtRouteAProbe,
+               "WaylandSubsurface Route A attempt does not allocate embedded libmpv prior to fallback");
+        expect(lazyFallbackReady,
+               "Tier-2 fallback lazily initializes libmpv and attaches handle to VideoViewportItem bridge");
+
+        ctrl.stop();
+        ctrl.setDefaultPlaybackRouteOverrideForTest(std::nullopt);
+        DirectHdrLauncher::setMpvProbeFnForTest({});
+        DirectHdrLauncher::clearMpvProbeCache();
+    }
+
+    ctrl.attachViewport(nullptr);
+}
+
 void testPositionSignalThrottlingAndImmediateFlushes() {
     std::cout << "\n[TEST] MpvPlayerController positionChanged throttling, positionSeconds, lyric sync, and immediate flushes\n";
     QTemporaryDir tmp;
@@ -1123,6 +1202,7 @@ void testPositionSignalThrottlingAndImmediateFlushes() {
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
+    testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc();
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();

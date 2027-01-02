@@ -231,8 +231,10 @@ Window {
 
     function buildIptvHeaders(userAgent, referrer) {
         var h = []
-        if (userAgent && String(userAgent).length > 0) h.push("User-Agent: " + String(userAgent))
-        if (referrer && String(referrer).length > 0) h.push("Referer: " + String(referrer))
+        var cleanUa = userAgent ? String(userAgent).replace(/[\r\n\x00-\x1f\x7f]/g, "").trim() : ""
+        var cleanRef = referrer ? String(referrer).replace(/[\r\n\x00-\x1f\x7f]/g, "").trim() : ""
+        if (cleanUa.length > 0) h.push("User-Agent: " + cleanUa)
+        if (cleanRef.length > 0) h.push("Referer: " + cleanRef)
         return h
     }
 

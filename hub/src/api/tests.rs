@@ -2149,7 +2149,7 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         cached_entries, 0,
         "Rejected subtitles.download must not write any cache file"
     );
-    os_api_srv.await.unwrap();
+    os_api_srv.abort();
     canary_srv.abort();
 
     let _ = std::fs::remove_dir_all(&base);
@@ -3280,6 +3280,148 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
 }
 
 #[tokio::test]
+async fn test_inactivity_reclaim_runs_once_with_open_client_and_ignores_ping() {
+    let base = std::env::temp_dir().join(format!(
+        "luma_hub_inactivity_reclaim_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    let sock_dir = base.join("sock");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    let sock_path = sock_dir.join("hub.sock");
+    let reclaim_count = Arc::new(AtomicUsize::new(0));
+    let quiet_window = Duration::from_millis(140);
+    let srv = tokio::spawn(run_unix_rpc_server_with_reclaim_delay(
+        sock_path.clone(),
+        db.clone(),
+        thumb_dir.clone(),
+        None,
+        quiet_window,
+        reclaim_count.clone(),
+    ));
+
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(stream) = UnixStream::connect(&sock_path).await {
+            client = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = client.expect("connect to test Unix RPC server");
+    let mut reader = BufReader::new(stream);
+
+    async fn send_rpc(reader: &mut BufReader<UnixStream>, id: u64, method: &str) -> String {
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{}}}}\n"
+        );
+        reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        resp_line
+    }
+
+    // 1. Send a substantive RPC while keeping the persistent socket open.
+    //    Send hub.ping mid-window: it must NOT prevent or reset the inactivity reclaim timer.
+    let list_resp = send_rpc(&mut reader, 1, "library.list").await;
+    assert!(list_resp.contains("\"items\""), "got: {list_resp}");
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 0);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let ping_resp = send_rpc(&mut reader, 2, "hub.ping").await;
+    assert!(ping_resp.contains("\"status\":\"ok\""), "got: {ping_resp}");
+
+    // Reclaim should still fire on the original 140ms schedule even though hub.ping arrived at 60ms.
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(
+        "inactivity reclaim must run while persistent client stays connected and sends hub.ping",
+    );
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 1);
+
+    // 2. Staying completely idle (and sending another hub.ping) must NOT repeat reclaim.
+    let ping_resp2 = send_rpc(&mut reader, 3, "hub.ping").await;
+    assert!(
+        ping_resp2.contains("\"status\":\"ok\""),
+        "got: {ping_resp2}"
+    );
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "inactivity reclaim must run exactly once until another substantive RPC arrives"
+    );
+
+    // 3. Another substantive RPC after reclaim arms a new debounced one-shot reclaim,
+    //    and a follow-up substantive RPC before expiry debounces it cleanly.
+    let _ = send_rpc(&mut reader, 4, "library.list").await;
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "reclaim must not fire before quiet window elapses"
+    );
+    let _ = send_rpc(&mut reader, 5, "library.list").await;
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "second substantive RPC must debounce the inactivity timer"
+    );
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("debounced inactivity reclaim must fire once after second substantive RPC settles");
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 2);
+
+    // 4. Disconnecting after inactivity reclaim already ran must skip redundant drain reclaim.
+    drop(reader);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        2,
+        "connection drain must skip redundant reclaim when memory was already reclaimed since last substantive RPC"
+    );
+
+    // 5. Reconnect, send a substantive RPC, and disconnect immediately BEFORE quiet window:
+    //    drain reclaim must run immediately and cancel the pending timer (total = 3, never 4).
+    let stream2 = UnixStream::connect(&sock_path)
+        .await
+        .expect("reconnect to test Unix RPC server");
+    let mut reader2 = BufReader::new(stream2);
+    let _ = send_rpc(&mut reader2, 6, "library.list").await;
+    drop(reader2);
+
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection drain before quiet window must still trigger immediate reclaim");
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        3,
+        "pending inactivity timer must be cancelled on immediate drain reclaim"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn subtitles_search_runs_providers_concurrently_with_deterministic_order() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
@@ -3290,8 +3432,6 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
     let thumb_dir = base.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).unwrap();
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
-    let mcp = test_mcp_info();
-
     // Mock Jellyfin server: 200ms delay on both /Items and /RemoteSearch/Subtitles
     let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jf_addr = jf_listener.local_addr().unwrap();
@@ -3415,60 +3555,55 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
         )
         .unwrap()
         .id;
+    let jf_src = db.get_source(jf_sid).unwrap();
 
-    let set_resp = dispatch_rpc(
-        &json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "subtitles.config_set",
-            "params": {
-                "apiKey": "MockOsApiKey123",
-                "baseUrl": format!("http://{os_addr}")
-            }
-        })
-        .to_string(),
-        &db,
-        &thumb_dir,
-        &mcp,
-    )
-    .await;
-    assert_eq!(set_resp["result"]["ok"], true);
+    let make_providers = || -> Vec<Box<dyn crate::providers::subtitles::SubtitleProvider>> {
+        vec![
+            Box::new(crate::providers::subtitles::JellyfinEmbySubtitleProvider {
+                source: jf_src.clone(),
+            }),
+            Box::new(
+                crate::providers::subtitles::OpenSubtitlesProvider::new_local_fixture(
+                    format!("http://{os_addr}"),
+                    Some("MockOsApiKey123".to_string()),
+                ),
+            ),
+        ]
+    };
 
-    let req_json = json!({
-        "jsonrpc": "2.0",
-        "id": 2,
-        "method": "subtitles.search",
-        "params": {
-            "query": "Interstellar",
-            "language": "en",
-            "sourceId": jf_sid,
-            "itemId": "item-par-1",
-            "provider": "all"
-        }
-    })
-    .to_string();
+    let search_req = crate::providers::subtitles::SubtitleSearchRequest {
+        query: "Interstellar".to_string(),
+        language: "en".to_string(),
+        media_path: String::new(),
+        season: None,
+        episode: None,
+        movie_hash: None,
+        item_id: Some("item-par-1".to_string()),
+        limit: 20,
+    };
 
     // 1. Both providers delayed by 200ms -> parallel fan-out finishes in < 320ms
     let started = std::time::Instant::now();
-    let resp = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    let outcomes = subtitles::search_subtitle_providers(make_providers(), search_req.clone()).await;
     let elapsed = started.elapsed();
 
     assert!(
         elapsed < Duration::from_millis(320),
         "Expected concurrent subtitles.search across two 200ms providers to finish in < 320ms, took {elapsed:?}"
     );
-    assert_eq!(resp["result"]["ok"], true);
 
-    let providers = resp["result"]["providers"].as_array().unwrap();
-    let provider_ids: Vec<&str> = providers
-        .iter()
-        .map(|p| p["provider"].as_str().unwrap())
-        .collect();
+    let provider_ids: Vec<&str> = outcomes.iter().map(|p| p.provider.as_str()).collect();
     assert_eq!(provider_ids, vec!["jellyfin", "opensubtitles"]);
 
-    let results = resp["result"]["results"].as_array().unwrap();
+    let mut results: Vec<_> = outcomes.into_iter().flat_map(|o| o.candidates).collect();
+    results.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.download_count.cmp(&a.download_count))
+    });
     assert_eq!(results.len(), 3);
-    let ids_first_run: Vec<&str> = results.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    let ids_first_run: Vec<String> = results.iter().map(|c| c.id.clone()).collect();
     assert_eq!(ids_first_run[0], "stream:ms-par-1:1"); // score 120.0
     assert_eq!(ids_first_run[1], "9991"); // OpenSubtitles hash match + downloads + rating (~109.0)
     assert_eq!(ids_first_run[2], "remote:jf-rem-1"); // Jellyfin remote (~86.0)
@@ -3476,21 +3611,17 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
     // 2. Make OpenSubtitles finish much faster (20ms) than Jellyfin (200ms):
     //    providers metadata order and sorted candidate IDs must remain identical.
     os_delay_ms.store(20, Ordering::Relaxed);
-    let resp2 = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
-    assert_eq!(resp2["result"]["ok"], true);
-    let provider_ids2: Vec<&str> = resp2["result"]["providers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["provider"].as_str().unwrap())
-        .collect();
+    let outcomes2 = subtitles::search_subtitle_providers(make_providers(), search_req).await;
+    let provider_ids2: Vec<&str> = outcomes2.iter().map(|p| p.provider.as_str()).collect();
     assert_eq!(provider_ids2, vec!["jellyfin", "opensubtitles"]);
-    let ids_second_run: Vec<&str> = resp2["result"]["results"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| c["id"].as_str().unwrap())
-        .collect();
+    let mut results2: Vec<_> = outcomes2.into_iter().flat_map(|o| o.candidates).collect();
+    results2.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| b.download_count.cmp(&a.download_count))
+    });
+    let ids_second_run: Vec<String> = results2.iter().map(|c| c.id.clone()).collect();
     assert_eq!(ids_second_run, ids_first_run);
 
     jf_srv.abort();
@@ -3752,5 +3883,127 @@ async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
 
     post_bind.abort();
     srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn api_subtitles_config_set_rejects_private_or_loopback_base_url() {
+    let base = std::env::temp_dir().join(format!("luma_api_sub_ssrf_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    for blocked in [
+        "http://127.0.0.1:8080",
+        "http://localhost:9000",
+        "http://[::1]:8080",
+        "http://10.0.0.1",
+        "http://192.168.1.10",
+        "http://169.254.169.254",
+        "http://nas.local",
+        "file:///etc/passwd",
+    ] {
+        let resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "subtitles.config_set",
+                "params": { "baseUrl": blocked }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["ok"], false,
+            "subtitles.config_set must reject {blocked}: {resp}"
+        );
+    }
+
+    // Valid public HTTPS URL succeeds
+    let ok_resp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "subtitles.config_set",
+            "params": { "baseUrl": "https://api.opensubtitles.com" }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+    )
+    .await;
+    assert_eq!(ok_resp["result"]["ok"], true);
+    assert_eq!(
+        ok_resp["result"]["baseUrl"],
+        "https://api.opensubtitles.com"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn api_iptv_import_and_list_strip_crlf_and_nul_headers() {
+    let base = std::env::temp_dir().join(format!("luma_api_iptv_hdr_clean_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    let m3u = concat!(
+        "#EXTM3U\n",
+        "#EXTINF:-1,Inert Test Channel\n",
+        "#KODIPROP:inputstream.adaptive.stream_headers=",
+        "User-Agent=Mozilla%2F5.0%20(KHTML%2C%20like%20Gecko)%0D%0AX-Inert-Header%3A%201%00&",
+        "Referer=https%3A%2F%2Fexample.invalid%2F%0D%0AX-Ref%3A%201\n",
+        "http://198.51.100.10/inert.m3u8\n"
+    );
+
+    let imp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "iptv.import",
+            "params": { "source": m3u }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+    )
+    .await;
+    assert_eq!(imp["result"]["ok"], true);
+    assert_eq!(imp["result"]["imported"], 1);
+
+    let listed = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "iptv.list",
+            "params": { "limit": 10 }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+    )
+    .await;
+    assert_eq!(listed["result"]["ok"], true);
+    let ch = &listed["result"]["channels"][0];
+    let ua = ch["userAgent"].as_str().unwrap();
+    let rf = ch["referrer"].as_str().unwrap();
+    assert!(
+        !ua.chars().any(char::is_control),
+        "UA had control chars: {ua:?}"
+    );
+    assert!(
+        !rf.chars().any(char::is_control),
+        "Ref had control chars: {rf:?}"
+    );
+    assert!(
+        ua.contains("(KHTML, like Gecko)"),
+        "Valid comma in UA must remain intact: {ua}"
+    );
+
     let _ = std::fs::remove_dir_all(&base);
 }

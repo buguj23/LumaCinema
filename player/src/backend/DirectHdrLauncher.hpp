@@ -139,6 +139,12 @@ public:
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
     uint64_t droppedFrames() const { return m_droppedFrames; }
     QString lastHwdecReason() const { return m_hwdecReason; }
+    void injectIpcPropertyForTest(int propertyId, const QString &propertyName, const QJsonValue &data) {
+        const bool wasActive = m_active;
+        m_active = true;
+        handleIpcPropertyChanged(propertyId, propertyName, data);
+        m_active = wasActive;
+    }
 
     // VapourSynth interpolation filters operate on the whole filter graph and, on
     // precise seeks, mpv has to run them over every frame from the preceding GOP
@@ -600,6 +606,9 @@ public:
     void setSpeedAsync(double spd);
     bool captureWindowScreenshotSync(const QString &outputPath, int timeoutMs = 3000);
 
+    static QString sanitizeHeaderValue(const QString &raw);
+    static QByteArray buildHeaderConfigPayload(const QStringList &httpHeaders);
+
     // Lightweight deterministic test hooks for unit tests
     using MpvProbeFn = std::function<QString(QString *diagOut, MpvVersion *verOut)>;
     static void setMpvProbeFnForTest(MpvProbeFn fn);
@@ -628,7 +637,6 @@ private:
                              const QString &mpvBin,
                              MpvVersion mpvVer,
                              QString *errorOut = nullptr);
-    static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
     void resetPlaybackTelemetry();

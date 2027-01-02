@@ -61,6 +61,7 @@ struct NativePlaybackState {
     bool fallbackRetryUsed = false;
     double fallbackPosition = 0.0;
     bool pauseAfterFallbackSeek = false;
+    uint64_t pauseAfterFallbackSeekGeneration = 0;
 };
 
 }

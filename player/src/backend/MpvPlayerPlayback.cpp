@@ -62,7 +62,7 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
     req.originalTarget = target;
     req.safePath = trimmedLogical.isEmpty() ? UrlSanitizer::redact(target)
                                             : UrlSanitizer::redact(trimmedLogical);
-    req.httpHeaders = httpHeaders;
+    req.httpHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(httpHeaders);
     req.sourceId = sourceId;
     req.resumeSec = (std::isfinite(resumeSec) && resumeSec > 0.0) ? resumeSec : 0.0;
     const double cleanStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
@@ -197,13 +197,7 @@ void MpvPlayerController::loadLiveChannel(const QString &url,
                                           const QString &channelName,
                                           const QString &userAgent,
                                           const QString &referrer) {
-    QStringList hdrs;
-    if (!userAgent.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("User-Agent: %1").arg(userAgent.trimmed());
-    }
-    if (!referrer.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("Referer: %1").arg(referrer.trimmed());
-    }
+    const QStringList hdrs = MpvAsyncHelpers::buildLiveChannelHeaders(userAgent, referrer);
     loadMedia(url, 0.0, channelName, hdrs, 0, true);
 }
 
@@ -234,9 +228,6 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
     if (pathOrUrl.trimmed().isEmpty()) {
         return;
     }
-
-    ensureInitialized();
-    if (!m_mpv) return;
 
     if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
         resetQueueState();
@@ -302,6 +293,9 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         }
         return;
     }
+
+    ensureInitialized();
+    if (!m_mpv) return;
 
     if (!m_renderContextReady && !m_isAudioOnly) {
         m_session.deferUntilRenderContextReady(req);
@@ -395,7 +389,12 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
 }
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume, std::optional<bool> paused) {
+    ensureInitialized();
     if (!m_mpv) return;
+    if (m_native) {
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (m_native->suppressMpv && !m_native->startingMpv) {
         m_native->generation = m_session.generation();
         m_native->pendingNative.reset();
@@ -424,12 +423,8 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
     mpvSetStringAsync("demuxer-max-back-bytes",
                       QStringLiteral("%1MiB").arg(cacheDec.demuxerMaxBackBytesMB));
 
-    if (!req.httpHeaders.isEmpty()) {
-        const QByteArray joined = req.httpHeaders.join(QLatin1Char(',')).toUtf8();
-        mpvSetStringAsync("http-header-fields", joined);
-    } else {
-        mpvSetStringAsync("http-header-fields", "");
-    }
+    const QStringList cleanHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(req.httpHeaders);
+    mpvSetStringListAsync("http-header-fields", cleanHeaders);
 
     const double clipStart = (!m_isLiveStream && std::isfinite(req.clipStartSec) && req.clipStartSec > 0.0)
                                  ? req.clipStartSec
@@ -653,6 +648,11 @@ void MpvPlayerController::togglePause() {
 }
 
 void MpvPlayerController::setPaused(bool pause) {
+    if (m_native && !pause) {
+        m_native->desiredPaused = false;
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (nativePlaybackSelected() || nativeTransitionPending()) {
         if (pause) flushProgress();
         m_native->desiredPaused = m_paused = pause;

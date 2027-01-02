@@ -423,11 +423,17 @@ void MpvPlayerController::drainMpvEvents() {
         case MPV_EVENT_PLAYBACK_RESTART: {
             if (m_native && m_native->pauseAfterFallbackSeek
                 && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                const bool shouldPause =
+                    m_native->desiredPaused
+                    && m_native->pauseAfterFallbackSeekGeneration == m_session.generation();
                 m_native->pauseAfterFallbackSeek = false;
-                int pause = 1;
-                mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
-                m_paused = true;
-                m_session.setPhase(PlaybackSession::Phase::Paused);
+                m_native->pauseAfterFallbackSeekGeneration = 0;
+                if (shouldPause) {
+                    int pause = 1;
+                    mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
+                    m_paused = true;
+                    m_session.setPhase(PlaybackSession::Phase::Paused);
+                }
             }
             if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && m_seekPending) {
                 m_seekPending = false;
