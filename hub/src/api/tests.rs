@@ -3379,3 +3379,151 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn test_inactivity_reclaim_runs_once_with_open_client_and_ignores_ping() {
+    let base = std::env::temp_dir().join(format!(
+        "luma_hub_inactivity_reclaim_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    let sock_dir = base.join("sock");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = McpRuntimeInfo {
+        endpoint: String::new(),
+        token_path: String::new(),
+        token: String::new(),
+        read_only: Arc::new(AtomicBool::new(false)),
+    };
+
+    let sock_path = sock_dir.join("hub.sock");
+    let reclaim_count = Arc::new(AtomicUsize::new(0));
+    let quiet_window = Duration::from_millis(140);
+    let srv = tokio::spawn(run_unix_rpc_server_with_reclaim_delay(
+        sock_path.clone(),
+        db.clone(),
+        thumb_dir.clone(),
+        mcp.clone(),
+        quiet_window,
+        reclaim_count.clone(),
+    ));
+
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(stream) = UnixStream::connect(&sock_path).await {
+            client = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let stream = client.expect("connect to test Unix RPC server");
+    let mut reader = BufReader::new(stream);
+
+    async fn send_rpc(reader: &mut BufReader<UnixStream>, id: u64, method: &str) -> String {
+        let req = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"{method}\",\"params\":{{}}}}\n"
+        );
+        reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+        reader.get_mut().flush().await.unwrap();
+        let mut resp_line = String::new();
+        reader.read_line(&mut resp_line).await.unwrap();
+        resp_line
+    }
+
+    // 1. Send a substantive RPC while keeping the persistent socket open.
+    //    Send hub.ping mid-window: it must NOT prevent or reset the inactivity reclaim timer.
+    let list_resp = send_rpc(&mut reader, 1, "library.list").await;
+    assert!(list_resp.contains("\"items\""), "got: {list_resp}");
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 0);
+
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    let ping_resp = send_rpc(&mut reader, 2, "hub.ping").await;
+    assert!(ping_resp.contains("\"status\":\"ok\""), "got: {ping_resp}");
+
+    // Reclaim should still fire on the original 140ms schedule even though hub.ping arrived at 60ms.
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 1 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(
+        "inactivity reclaim must run while persistent client stays connected and sends hub.ping",
+    );
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 1);
+
+    // 2. Staying completely idle (and sending another hub.ping) must NOT repeat reclaim.
+    let ping_resp2 = send_rpc(&mut reader, 3, "hub.ping").await;
+    assert!(
+        ping_resp2.contains("\"status\":\"ok\""),
+        "got: {ping_resp2}"
+    );
+    tokio::time::sleep(Duration::from_millis(260)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "inactivity reclaim must run exactly once until another substantive RPC arrives"
+    );
+
+    // 3. Another substantive RPC after reclaim arms a new debounced one-shot reclaim,
+    //    and a follow-up substantive RPC before expiry debounces it cleanly.
+    let _ = send_rpc(&mut reader, 4, "library.list").await;
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "reclaim must not fire before quiet window elapses"
+    );
+    let _ = send_rpc(&mut reader, 5, "library.list").await;
+    tokio::time::sleep(Duration::from_millis(70)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        1,
+        "second substantive RPC must debounce the inactivity timer"
+    );
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("debounced inactivity reclaim must fire once after second substantive RPC settles");
+    assert_eq!(reclaim_count.load(Ordering::Acquire), 2);
+
+    // 4. Disconnecting after inactivity reclaim already ran must skip redundant drain reclaim.
+    drop(reader);
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        2,
+        "connection drain must skip redundant reclaim when memory was already reclaimed since last substantive RPC"
+    );
+
+    // 5. Reconnect, send a substantive RPC, and disconnect immediately BEFORE quiet window:
+    //    drain reclaim must run immediately and cancel the pending timer (total = 3, never 4).
+    let stream2 = UnixStream::connect(&sock_path)
+        .await
+        .expect("reconnect to test Unix RPC server");
+    let mut reader2 = BufReader::new(stream2);
+    let _ = send_rpc(&mut reader2, 6, "library.list").await;
+    drop(reader2);
+
+    tokio::time::timeout(Duration::from_millis(400), async {
+        while reclaim_count.load(Ordering::Acquire) < 3 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("connection drain before quiet window must still trigger immediate reclaim");
+    tokio::time::sleep(Duration::from_millis(240)).await;
+    assert_eq!(
+        reclaim_count.load(Ordering::Acquire),
+        3,
+        "pending inactivity timer must be cancelled on immediate drain reclaim"
+    );
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}

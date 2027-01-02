@@ -149,6 +149,7 @@ public:
 
     void setSocketPath(const QString &path);
     void setWatchdogIntervalForTest(int intervalMs);
+    int watchdogIntervalMsForTest() const { return m_watchdogIntervalMs; }
     void setPingTimeoutForTest(int timeoutMs);
     bool isWatchdogTimerActiveForTest() const;
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
@@ -486,7 +487,7 @@ private:
     QTimer *m_watchdogTimer = nullptr;
     QTimer *m_progressRetryTimer = nullptr;
     int m_reconnectBackoffMs = 1000;
-    int m_watchdogIntervalMs = 25000;
+    int m_watchdogIntervalMs = 120000;
     int m_pingTimeoutMs = 3000;
     bool m_hadConnectedOnce = false;
     bool m_pingInFlight = false;
