@@ -1,4 +1,5 @@
 #include "audio/AudioCapabilityProbe.hpp"
+#include "audio/PipeWireInit.hpp"
 
 #include <pipewire/pipewire.h>
 #include <spa/utils/dict.h>
@@ -279,7 +280,7 @@ QList<AudioDeviceDescriptor> AudioCapabilityProbe::probePipeWireSinks(QString *r
                                                                       QList<uint32_t> *globalRatesOut,
                                                                       int timeoutMs) {
     if (availableOut) *availableOut = false;
-    pw_init(nullptr, nullptr);
+    ensurePipeWireInitialized();
     if (const char *ver = pw_get_library_version(); ver && runtimeVersionOut) {
         *runtimeVersionOut = QString::fromUtf8(ver);
     }

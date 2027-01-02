@@ -255,10 +255,10 @@ bool MpvPlayerController::tryNativePlayback(const PlaybackSession::Request &requ
     m_native->suppressMpv = true;
     m_paused = paused;
     m_native->deadline.start();
-    if (!m_native->stopReply) {
+    if (m_mpv && !m_native->stopReply) {
         m_native->stopReply = ++m_native->nextReply;
         const char *command[] = {"stop", nullptr};
-        if (!m_mpv || mpv_command_async(m_mpv, m_native->stopReply, command) < 0) {
+        if (mpv_command_async(m_mpv, m_native->stopReply, command) < 0) {
             m_native->stopReply = 0;
             requestNativeFallback(QStringLiteral("Cannot stop dormant mpv before native playback"));
         }

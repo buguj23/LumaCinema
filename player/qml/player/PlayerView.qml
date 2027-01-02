@@ -628,7 +628,7 @@ Item {
         Loader {
             id: videoLoader
             anchors.fill: parent
-            active: Player.engineActive && !Player.externalDirectWindowActive
+            active: (Player.engineActive || Player.videoHoleActive) && !Player.externalDirectWindowActive
             sourceComponent: VideoViewportItem {
                 id: viewport
                 videoHoleMode: Player.videoHoleActive
