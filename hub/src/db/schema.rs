@@ -363,6 +363,18 @@ impl LibraryDb {
             CREATE INDEX IF NOT EXISTS idx_media_accent_candidates
                 ON media_items(is_extra ASC, id DESC, accent_color, path, folder_root)
                 WHERE folder_root != '__remote__' AND accent_color != '';
+            CREATE INDEX IF NOT EXISTS idx_media_poster_path
+                ON media_items(poster_path)
+                WHERE poster_path != '';
+            CREATE INDEX IF NOT EXISTS idx_media_backdrop_path
+                ON media_items(backdrop_path)
+                WHERE backdrop_path != '';
+            CREATE INDEX IF NOT EXISTS idx_media_backing_path
+                ON media_items(backing_path)
+                WHERE backing_path != '';
+            CREATE INDEX IF NOT EXISTS idx_tickets_still_path
+                ON tickets(still_path)
+                WHERE still_path != '';
             "#,
         )?;
 

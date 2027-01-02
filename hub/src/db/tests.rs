@@ -3367,3 +3367,566 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
     drop(db);
     cleanup_db(&path);
 }
+
+#[test]
+fn partial_path_indexes_explain_query_plan_has_zero_table_scans() {
+    let (db, path) = temp_db("partial_path_eqp");
+
+    // Seed representative media_items and tickets rows so SQLite's planner evaluates real tables.
+    let items: Vec<MediaItem> = (0..200)
+        .map(|i| MediaItem {
+            path: format!("/media/eqp/film_{i:04}.mkv"),
+            title: format!("EQP Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/eqp".into(),
+            poster_path: if i % 2 == 0 {
+                format!("/thumbs/poster_{i:04}.jpg")
+            } else {
+                String::new()
+            },
+            backdrop_path: if i % 3 == 0 {
+                format!("/thumbs/backdrop_{i:04}.jpg")
+            } else {
+                String::new()
+            },
+            backing_path: if i % 5 == 0 {
+                format!("/media/eqp/album_{i:04}.flac")
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/eqp", &items).unwrap();
+    for i in 0..50 {
+        db.create_ticket(NewTicket {
+            path: &format!("/media/eqp/film_{i:04}.mkv"),
+            title: &format!("Ticket {i}"),
+            rating: 5,
+            note: "",
+            specs: "",
+            barcode: vec![],
+            source_id: 0,
+            still_path: if i % 2 == 0 {
+                "/thumbs/still_shared.jpg"
+            } else {
+                ""
+            },
+            material_theme: "classic",
+            still_timestamp_sec: -1.0,
+            accent_color: "",
+        })
+        .unwrap();
+    }
+
+    let conn = db.lock_reader();
+
+    // 1. Verify all four sparse partial indexes exist with `!= ''` predicates.
+    for (name, expected_fragment) in [
+        ("idx_media_poster_path", "ON media_items(poster_path)"),
+        ("idx_media_backdrop_path", "ON media_items(backdrop_path)"),
+        ("idx_media_backing_path", "ON media_items(backing_path)"),
+        ("idx_tickets_still_path", "ON tickets(still_path)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing partial index {name}: {e}"));
+        assert!(
+            sql.contains(expected_fragment) && sql.contains("!= ''"),
+            "partial index {name} has unexpected DDL: {sql}"
+        );
+    }
+
+    let explain = |sql: &str| -> String {
+        let q = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&q).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+
+    // 2. clear_deleted_thumb_refs chunked UPDATEs
+    let poster_plan = explain(
+        "UPDATE media_items SET poster_path = '', enrichment_done = 0 \
+         WHERE poster_path != '' AND poster_path IN ('/thumbs/poster_0000.jpg', '/thumbs/poster_0002.jpg')",
+    );
+    assert!(
+        poster_plan.contains("SEARCH media_items USING INDEX idx_media_poster_path"),
+        "Expected idx_media_poster_path search, got: {poster_plan}"
+    );
+    assert!(
+        !poster_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {poster_plan}"
+    );
+
+    let backdrop_plan = explain(
+        "UPDATE media_items SET backdrop_path = '' \
+         WHERE backdrop_path != '' AND backdrop_path IN ('/thumbs/backdrop_0000.jpg', '/thumbs/backdrop_0003.jpg')",
+    );
+    assert!(
+        backdrop_plan.contains("SEARCH media_items USING INDEX idx_media_backdrop_path"),
+        "Expected idx_media_backdrop_path search, got: {backdrop_plan}"
+    );
+    assert!(
+        !backdrop_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {backdrop_plan}"
+    );
+
+    // 3. delete_media split DELETEs
+    let del_path_plan = explain("DELETE FROM media_items WHERE path = '/media/eqp/film_0000.mkv'");
+    assert!(
+        del_path_plan.contains("SEARCH media_items USING") && del_path_plan.contains("INDEX"),
+        "Expected indexed search on media_items(path), got: {del_path_plan}"
+    );
+    assert!(
+        !del_path_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {del_path_plan}"
+    );
+
+    let del_backing_plan = explain(
+        "DELETE FROM media_items WHERE backing_path = '/media/eqp/album_0000.flac' AND backing_path != ''",
+    );
+    assert!(
+        del_backing_plan.contains("SEARCH media_items USING")
+            && del_backing_plan.contains("idx_media_backing_path"),
+        "Expected idx_media_backing_path search, got: {del_backing_plan}"
+    );
+    assert!(
+        !del_backing_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {del_backing_plan}"
+    );
+
+    // 4. delete_ticket_returning_orphan_still EXISTS checks
+    let ticket_still_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM tickets WHERE still_path = '/thumbs/still_shared.jpg' AND still_path != '')",
+    );
+    assert!(
+        ticket_still_plan.contains("idx_tickets_still_path")
+            && ticket_still_plan.contains("SEARCH tickets USING"),
+        "Expected idx_tickets_still_path search, got: {ticket_still_plan}"
+    );
+    assert!(
+        !ticket_still_plan.contains("SCAN tickets"),
+        "Unexpected full scan on tickets: {ticket_still_plan}"
+    );
+
+    let media_poster_exists_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = '/thumbs/poster_0000.jpg' AND poster_path != '')",
+    );
+    assert!(
+        media_poster_exists_plan.contains("idx_media_poster_path")
+            && media_poster_exists_plan.contains("SEARCH media_items USING"),
+        "Expected idx_media_poster_path EXISTS search, got: {media_poster_exists_plan}"
+    );
+    assert!(
+        !media_poster_exists_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {media_poster_exists_plan}"
+    );
+
+    let media_backdrop_exists_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM media_items WHERE backdrop_path = '/thumbs/backdrop_0000.jpg' AND backdrop_path != '')",
+    );
+    assert!(
+        media_backdrop_exists_plan.contains("idx_media_backdrop_path")
+            && media_backdrop_exists_plan.contains("SEARCH media_items USING"),
+        "Expected idx_media_backdrop_path EXISTS search, got: {media_backdrop_exists_plan}"
+    );
+    assert!(
+        !media_backdrop_exists_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {media_backdrop_exists_plan}"
+    );
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn clear_deleted_thumb_refs_handles_chunk_boundaries_and_preserves_enrichment() {
+    let (db, path) = temp_db("clear_thumbs_chunks");
+
+    // Insert 1,300 items with distinct poster_path and backdrop_path values and enrichment_done = 1.
+    let total = 1_300usize;
+    let items: Vec<MediaItem> = (0..total)
+        .map(|i| MediaItem {
+            path: format!("/media/chunks/film_{i:04}.mkv"),
+            title: format!("Chunk Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/chunks".into(),
+            poster_path: format!("/thumbs/poster_{i:04}.jpg"),
+            backdrop_path: format!("/thumbs/backdrop_{i:04}.jpg"),
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/chunks", &items).unwrap();
+    {
+        let conn = db.lock_conn();
+        conn.execute("UPDATE media_items SET enrichment_done = 1", [])
+            .unwrap();
+    }
+
+    let get_state = |idx: usize| -> (String, String, i64) {
+        let conn = db.lock_reader();
+        conn.query_row(
+            "SELECT poster_path, backdrop_path, enrichment_done FROM media_items WHERE path = ?1",
+            params![format!("/media/chunks/film_{idx:04}.mkv")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    // Case 1: 0 paths and empty-string-only set are no-ops.
+    db.clear_deleted_thumb_refs(&HashSet::new()).unwrap();
+    db.clear_deleted_thumb_refs(&HashSet::from([String::new()]))
+        .unwrap();
+    assert_eq!(
+        get_state(0),
+        (
+            "/thumbs/poster_0000.jpg".into(),
+            "/thumbs/backdrop_0000.jpg".into(),
+            1
+        )
+    );
+
+    // Case 2: 1 path (poster only on row 0) resets enrichment_done to 0, leaves backdrop intact.
+    db.clear_deleted_thumb_refs(&HashSet::from(["/thumbs/poster_0000.jpg".into()]))
+        .unwrap();
+    assert_eq!(
+        get_state(0),
+        (String::new(), "/thumbs/backdrop_0000.jpg".into(), 0)
+    );
+
+    // Case 3: 1 path (backdrop only on row 1) clears backdrop_path WITHOUT altering enrichment_done.
+    db.clear_deleted_thumb_refs(&HashSet::from(["/thumbs/backdrop_0001.jpg".into()]))
+        .unwrap();
+    assert_eq!(
+        get_state(1),
+        ("/thumbs/poster_0001.jpg".into(), String::new(), 1)
+    );
+
+    // Case 4: Exact 500-item single chunk boundary (rows 2..502 posters).
+    let chunk_500: HashSet<String> = (2..502)
+        .map(|i| format!("/thumbs/poster_{i:04}.jpg"))
+        .collect();
+    assert_eq!(chunk_500.len(), 500);
+    db.clear_deleted_thumb_refs(&chunk_500).unwrap();
+    assert_eq!(
+        get_state(2),
+        (String::new(), "/thumbs/backdrop_0002.jpg".into(), 0)
+    );
+    assert_eq!(
+        get_state(501),
+        (String::new(), "/thumbs/backdrop_0501.jpg".into(), 0)
+    );
+    assert_eq!(
+        get_state(502),
+        (
+            "/thumbs/poster_0502.jpg".into(),
+            "/thumbs/backdrop_0502.jpg".into(),
+            1
+        )
+    );
+
+    // Case 5: 1,250+ paths across 3 chunks (500 + 500 + 250):
+    // - rows 502..1102 posters (600 paths) -> poster cleared, enrichment_done = 0
+    // - rows 600..1250 backdrops (650 paths) -> backdrop cleared; rows 1102..1250 keep enrichment_done = 1
+    // - plus empty string mixed in to verify filtering.
+    let mut multi_chunk: HashSet<String> = HashSet::with_capacity(1251);
+    multi_chunk.insert(String::new());
+    for i in 502..1102 {
+        multi_chunk.insert(format!("/thumbs/poster_{i:04}.jpg"));
+    }
+    for i in 600..1250 {
+        multi_chunk.insert(format!("/thumbs/backdrop_{i:04}.jpg"));
+    }
+    assert_eq!(multi_chunk.len(), 1251);
+    db.clear_deleted_thumb_refs(&multi_chunk).unwrap();
+
+    // Row 502: poster cleared, backdrop intact, enrichment_done = 0.
+    assert_eq!(
+        get_state(502),
+        (String::new(), "/thumbs/backdrop_0502.jpg".into(), 0)
+    );
+    // Row 750: both poster & backdrop cleared, enrichment_done = 0.
+    assert_eq!(get_state(750), (String::new(), String::new(), 0));
+    // Row 1200: backdrop-only cleared, poster intact, enrichment_done MUST remain 1.
+    assert_eq!(
+        get_state(1200),
+        ("/thumbs/poster_1200.jpg".into(), String::new(), 1)
+    );
+    // Row 1249 (last cleared backdrop): backdrop cleared, enrichment_done = 1.
+    assert_eq!(
+        get_state(1249),
+        ("/thumbs/poster_1249.jpg".into(), String::new(), 1)
+    );
+    // Row 1250..1300: completely untouched.
+    assert_eq!(
+        get_state(1250),
+        (
+            "/thumbs/poster_1250.jpg".into(),
+            "/thumbs/backdrop_1250.jpg".into(),
+            1
+        )
+    );
+    assert_eq!(
+        get_state(1299),
+        (
+            "/thumbs/poster_1299.jpg".into(),
+            "/thumbs/backdrop_1299.jpg".into(),
+            1
+        )
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn delete_media_removes_direct_and_backing_path_rows_atomically() {
+    let (db, path) = temp_db("delete_media_atomic");
+
+    let items = vec![
+        MediaItem {
+            path: "/media/album/Concert.flac".into(),
+            title: "Concert Master".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: String::new(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Concert.cue#track=1".into(),
+            title: "Track 1".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: "/media/album/Concert.flac".into(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Concert.cue#track=2".into(),
+            title: "Track 2".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: "/media/album/Concert.flac".into(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Unrelated.mkv".into(),
+            title: "Unrelated".into(),
+            container: "mkv".into(),
+            folder_root: "/media/album".into(),
+            backing_path: String::new(),
+            ..Default::default()
+        },
+    ];
+    db.batch_sync_folder("/media/album", &items).unwrap();
+    assert_eq!(db.item_count(), 4);
+
+    // Deleting a single virtual clip leaves backing file and sibling track intact.
+    db.delete_media("/media/album/Concert.cue#track=1").unwrap();
+    assert_eq!(db.item_count(), 3);
+    assert!(
+        db.get_media_by_path("/media/album/Concert.flac")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Concert.cue#track=2")
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the backing file removes both the direct row and remaining virtual clip atomically.
+    db.delete_media("/media/album/Concert.flac").unwrap();
+    assert_eq!(db.item_count(), 1);
+    assert!(
+        db.get_media_by_path("/media/album/Concert.flac")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Concert.cue#track=2")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Unrelated.mkv")
+            .unwrap()
+            .is_some()
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn delete_ticket_returning_orphan_still_detects_all_reference_sources() {
+    let (db, path) = temp_db("delete_ticket_orphan_refs");
+
+    // Seed media items referencing poster_still and backdrop_still.
+    let items = vec![
+        MediaItem {
+            path: "/media/t/poster_ref.mkv".into(),
+            title: "Poster Ref".into(),
+            container: "mkv".into(),
+            folder_root: "/media/t".into(),
+            poster_path: "/thumbs/still_poster_ref.jpg".into(),
+            backdrop_path: String::new(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/t/backdrop_ref.mkv".into(),
+            title: "Backdrop Ref".into(),
+            container: "mkv".into(),
+            folder_root: "/media/t".into(),
+            poster_path: String::new(),
+            backdrop_path: "/thumbs/still_backdrop_ref.jpg".into(),
+            ..Default::default()
+        },
+    ];
+    db.batch_sync_folder("/media/t", &items).unwrap();
+
+    let mk_ticket = |still: &str| {
+        db.create_ticket(NewTicket {
+            path: "/media/t/any.mkv",
+            title: "Ticket",
+            rating: 5,
+            note: "",
+            specs: "",
+            barcode: vec![],
+            source_id: 0,
+            still_path: still,
+            material_theme: "classic",
+            still_timestamp_sec: -1.0,
+            accent_color: "",
+        })
+        .unwrap()
+    };
+
+    // 1. Orphan still (no other ticket or media item references it) -> returns Some(still).
+    let t_orphan = mk_ticket("/thumbs/still_unique.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_orphan.id)
+            .unwrap(),
+        (true, Some("/thumbs/still_unique.jpg".to_string()))
+    );
+
+    // 2. Shared by another ticket's still_path -> first delete returns None, second returns Some.
+    let t_shared_1 = mk_ticket("/thumbs/still_two_tickets.jpg");
+    let t_shared_2 = mk_ticket("/thumbs/still_two_tickets.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_shared_1.id)
+            .unwrap(),
+        (true, None)
+    );
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_shared_2.id)
+            .unwrap(),
+        (true, Some("/thumbs/still_two_tickets.jpg".to_string()))
+    );
+
+    // 3. Referenced by media_items.poster_path -> returns None.
+    let t_poster = mk_ticket("/thumbs/still_poster_ref.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_poster.id)
+            .unwrap(),
+        (true, None)
+    );
+
+    // 4. Referenced by media_items.backdrop_path -> returns None.
+    let t_backdrop = mk_ticket("/thumbs/still_backdrop_ref.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_backdrop.id)
+            .unwrap(),
+        (true, None)
+    );
+
+    // 5. Empty still_path -> returns (true, None); non-existent id -> returns (false, None).
+    let t_empty = mk_ticket("");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_empty.id).unwrap(),
+        (true, None)
+    );
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(999_999).unwrap(),
+        (false, None)
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn clear_deleted_thumb_refs_10k_media_2k_deleted_benchmark() {
+    let (db, path) = temp_db("clear_thumbs_10k_bench");
+
+    let items: Vec<MediaItem> = (0..10_000usize)
+        .map(|i| MediaItem {
+            path: format!("/media/bench10k/film_{i:05}.mkv"),
+            title: format!("Bench Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/bench10k".into(),
+            poster_path: if i < 6_000 {
+                format!("/thumbs/b_poster_{i:05}.jpg")
+            } else {
+                String::new()
+            },
+            backdrop_path: if i < 6_000 {
+                format!("/thumbs/b_backdrop_{i:05}.jpg")
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/bench10k", &items).unwrap();
+    {
+        let conn = db.lock_conn();
+        conn.execute("UPDATE media_items SET enrichment_done = 1", [])
+            .unwrap();
+    }
+
+    let mut deleted: HashSet<String> = HashSet::with_capacity(2_000);
+    for i in 0..1_000 {
+        deleted.insert(format!("/thumbs/b_poster_{i:05}.jpg"));
+    }
+    for i in 1_000..2_000 {
+        deleted.insert(format!("/thumbs/b_backdrop_{i:05}.jpg"));
+    }
+
+    let t0 = Instant::now();
+    db.clear_deleted_thumb_refs(&deleted).unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[bench] clear_deleted_thumb_refs (10,000 media_items, 2,000 deleted thumbs): {elapsed_ms:.2} ms"
+    );
+
+    let conn = db.lock_reader();
+    let posters_reset: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM media_items WHERE poster_path = '' AND enrichment_done = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let backdrops_cleared_only: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM media_items WHERE poster_path != '' AND backdrop_path = '' AND enrichment_done = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(posters_reset, 1_000);
+    assert_eq!(backdrops_cleared_only, 1_000);
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
