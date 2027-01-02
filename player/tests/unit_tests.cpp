@@ -6149,10 +6149,10 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
 }
 
 void testAsyncMpvPropertyHelpersAndWorkerCancellation() {
-    // 1. Verify non-overlapping reply_userdata ranges across observed, screenshot, async property, and native layers
+    // 1. Verify non-overlapping reply_userdata ranges across observed, screenshot, and async property layers
     expect(MpvReplyRanges::kObservedMax < MpvReplyRanges::kScreenshotMin
                && MpvReplyRanges::kScreenshotMax < MpvReplyRanges::kAsyncPropertyMin
-               && MpvReplyRanges::kAsyncPropertyMax < MpvReplyRanges::kNativeReplyBase,
+               && MpvReplyRanges::kAsyncPropertyMin < MpvReplyRanges::kAsyncPropertyMax,
            "MpvReplyRanges partitions reply_userdata without overlap across all layers");
 
     // 2. osd-dimensions parsing from observed MPV_FORMAT_NODE map
@@ -6598,11 +6598,6 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
         clipIn.boundedClip = true;
         expect(decideDefaultPlaybackRoute(clipIn) == DefaultPlaybackRoute::EmbeddedFallback,
                "Bounded CUE clip playback stays on Tier 2 in-process libmpv");
-
-        auto nativeIn = base;
-        nativeIn.nativeEngineEnabled = true;
-        expect(decideDefaultPlaybackRoute(nativeIn) == DefaultPlaybackRoute::EmbeddedFallback,
-               "Explicit native-video-engine opt-in bypasses default WaylandSubsurface routing");
 
         auto fallbackIn = base;
         fallbackIn.forceEmbeddedFallback = true;

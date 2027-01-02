@@ -16,7 +16,6 @@ struct DefaultPlaybackRoutingInput {
     bool x11WidCapable = false;        // X11VideoChildWindow::isSupportedOnCurrentPlatform()
     bool audioOnly = false;
     bool boundedClip = false;
-    bool nativeEngineEnabled = false;
     bool forceEmbeddedFallback = false;
     QString embedModeOverride;         // qgetenv("LUMA_DIRECT_EMBED_MODE")
 };
@@ -26,9 +25,9 @@ struct DefaultPlaybackRoutingInput {
 // - Wayland + subsurface capable video -> Tier 0 single-window WaylandSubsurface.
 // - X11 -> Tier 1 isolated X11Standard path.
 // - Headless/offscreen/minimal, missing wl_subcompositor, audio-only, bounded CUE clips,
-//   native-engine opt-in, or explicit/recovered fallback -> Tier 2 EmbeddedFallback.
+//   or explicit/recovered fallback -> Tier 2 EmbeddedFallback.
 inline DefaultPlaybackRoute decideDefaultPlaybackRoute(const DefaultPlaybackRoutingInput &in) {
-    if (in.forceEmbeddedFallback || in.audioOnly || in.boundedClip || in.nativeEngineEnabled) {
+    if (in.forceEmbeddedFallback || in.audioOnly || in.boundedClip) {
         return DefaultPlaybackRoute::EmbeddedFallback;
     }
 

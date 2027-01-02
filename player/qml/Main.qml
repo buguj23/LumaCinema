@@ -351,7 +351,6 @@ Window {
         Player.setSourcePrimariesOverride(Hub.getSetting("sourcePrimariesOverride", "auto") || "auto")
         Player.setShaderPreset(Hub.getSetting("shaderPreset", "none") || "none")
         Player.setInterpolationMode(Hub.getSetting("interpolationMode", "off") || "off")
-        var nativeEnginePreference = Hub.getSetting("nativeVideoEngine", "")
 
         var enh = Hub.getSetting("enhanceEnabled", "0")
         Player.setEnhanceEnabled(enh === "1")
@@ -444,7 +443,6 @@ Window {
         PipeWire.dialogueBoostDb = isNaN(db) ? 0.0 : db
 
         Player.endSettingsRestore()
-        if (nativeEnginePreference.length > 0) Player.restoreNativeVideoEnginePreference(nativeEnginePreference === "1")
     }
 
     Timer {

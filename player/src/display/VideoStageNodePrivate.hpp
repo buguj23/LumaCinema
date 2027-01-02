@@ -2,10 +2,6 @@
 
 #include "display/VideoViewportItem.hpp"
 #include "gpu/VulkanRingInterop.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativePlaceboRenderer.hpp"
-#include "video/native/NativeVulkanRing.hpp"
-#endif
 
 #include <mpv/render.h>
 
@@ -65,17 +61,6 @@ private:
         Failed,
     };
 
-#if LUMA_HAS_NATIVE_PLACEBO
-    void probeNativeSurface(QQuickWindow *window, const std::shared_ptr<NativeVideoBridge> &native,
-                            const NativeRenderSnapshot &snapshot);
-    void nativeFailure(const std::shared_ptr<NativeVideoBridge> &native, uint64_t generation, const QString &reason);
-    void publishNativeStats(const QSize &size, bool presented = false, bool reused = false);
-    void cleanupNativeResources();
-    void renderNativeFrame(QQuickWindow *window, const QSizeF &logicalSize, const QSize &size,
-                           const VideoPostParams &post, const std::shared_ptr<NativeVideoBridge> &native,
-                           const NativeRenderSnapshot &snapshot);
-#endif
-
     static bool hasPostShaders();
     void resetImageNodeCache();
     void resetPostNodeCache();
@@ -108,18 +93,6 @@ private:
     void cleanupAll();
 
     std::shared_ptr<VideoRenderBridge> m_bridge;
-#if LUMA_HAS_NATIVE_PLACEBO
-    std::unique_ptr<NativePlaceboRenderer> m_nativeRenderer;
-    std::unique_ptr<NativeVulkanRing> m_nativeVulkanRing;
-    uint64_t m_nativeProbeRevision = 0;
-    QRhi *m_nativeProbeRhi = nullptr;
-    uint64_t m_nativeLastSerial = 0;
-    uint64_t m_nativeGeneration = 0;
-    uint64_t m_nativeSettingsRevision = 0;
-    NativeFrameColor m_nativeFrameColor{};
-    uint64_t m_nativeFailedGeneration = 0;
-    QSize m_nativeLastSize;
-#endif
     QRhi *m_rhi = nullptr;
     bool m_isVulkan = false;
     int m_lastBackendKind = -1;

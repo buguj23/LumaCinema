@@ -45,8 +45,6 @@ NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
 REFERENCES_BOTTOM_MD = REPO_ROOT / "docs/REFERENCES_BOTTOM_LAYER.md"
 CONFIG_EXTENSIONS_MD = REPO_ROOT / "docs/CONFIGURATION_EXTENSIONS.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
-IVIDEO_ENGINE_HPP = REPO_ROOT / "player/src/video/IVideoEngine.hpp"
-HIL_NATIVE_HDR_CHECKS = REPO_ROOT / "tests/hil_native_hdr_checks.py"
 HUB_PROVIDERS_DIR = REPO_ROOT / "hub/src/providers"
 HUB_PROVIDERS_MOD_RS = HUB_PROVIDERS_DIR / "mod.rs"
 
@@ -248,35 +246,6 @@ def extract_readme_workflow_links(readme_text: str) -> tuple[list[str], list[str
         )
     )
     return badge_svgs, badge_targets
-
-
-def extract_native_video_engine_names(header_text: str) -> dict[str, str]:
-    """Derive PlaceboVulkanNative and PlaceboOpenGlNative string IDs from IVideoEngine.hpp."""
-    names: dict[str, str] = {}
-    for enum_key in ("PlaceboVulkanNative", "PlaceboOpenGlNative"):
-        match = re.search(
-            rf'case\s+VideoEngineKind::{enum_key}\s*:\s*return\s+QStringLiteral\("([^"]+)"\)\s*;',
-            header_text,
-        )
-        if not match:
-            raise AssertionError(
-                f"Could not extract VideoEngineKind::{enum_key} string from IVideoEngine.hpp"
-            )
-        names[enum_key] = match.group(1)
-    return names
-
-
-def find_scene_graph_engine_drift(doc_text: str, expected_names: set[str]) -> list[str]:
-    """Detect stale libplacebo_vulkan/libplacebo_opengl values on sceneGraphEngine doc lines."""
-    stale_tokens = ("libplacebo_vulkan", "libplacebo_opengl")
-    findings: list[str] = []
-    for lineno, line in enumerate(doc_text.splitlines(), start=1):
-        if "sceneGraphEngine" not in line:
-            continue
-        for token in stale_tokens:
-            if token not in expected_names and re.search(rf"\b{re.escape(token)}\b", line):
-                findings.append(f"L{lineno}: {token}")
-    return findings
 
 
 def extract_wired_provider_modules(providers_dir: Path, mod_rs_text: str) -> set[str]:
@@ -599,7 +568,6 @@ class TestSiteDocsParity(unittest.TestCase):
             README_MD,
             ARCH_MD,
             ARCH_BOTTOM_MD,
-            NATIVE_ENGINE_MD,
             LICENSING_MD,
             *sorted(SITE_DIR.glob("*.html")),
         ]
@@ -788,25 +756,27 @@ class TestSiteDocsParity(unittest.TestCase):
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
         self.assertIn("hil_hardware_evidence.json", arch_text)
-        self.assertIn("scripts/luma-hil-check.sh --check-native-hdr", arch_text)
-        self.assertIn("Archived Native HDR10-to-SDR HIL Evidence", arch_text)
-        self.assertIn("not active flagship HDR-01 work", arch_text)
+        self.assertIn("scripts/luma-hil-check.sh", arch_text)
+        self.assertNotIn("--check-native-hdr", arch_text)
         self.assertNotIn(
             "Experimental Native HDR10 Probe Output",
             arch_text,
-            "site/public/architecture.html must frame retained HIL evidence as archived frozen-engine baseline",
+            "site/public/architecture.html must not reference removed experimental native HDR10 probe output",
         )
         self.assertNotIn(
-            ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
+            "--native-video-engine",
             arch_text,
-            "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
+            "site/public/architecture.html must not reference removed --native-video-engine flag",
         )
 
     def test_route_a_docs_and_site_parity(self) -> None:
+        self.assertFalse(
+            NATIVE_ENGINE_MD.exists(),
+            "Removed docs/NATIVE_PLACEBO_ENGINE.md must not be reintroduced",
+        )
         readme_text = README_MD.read_text(encoding="utf-8")
         arch_md_text = ARCH_MD.read_text(encoding="utf-8")
         arch_bottom_text = ARCH_BOTTOM_MD.read_text(encoding="utf-8")
-        native_md_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
         index_html, _ = self.site_pages["index.html"]
         arch_html, _ = self.site_pages["architecture.html"]
 
@@ -818,54 +788,49 @@ class TestSiteDocsParity(unittest.TestCase):
             arch_bottom_text,
         )
 
-        # 2. Prominent top-level freeze banner in docs/NATIVE_PLACEBO_ENGINE.md
-        native_header = "\n".join(native_md_text.splitlines()[:15])
-        self.assertIn("ROUTE A FREEZE NOTICE", native_header)
-        self.assertIn("NativeVideoEngine", native_header)
-        self.assertIn("no new feature investment", native_header.lower())
-        self.assertNotIn(
-            "HDR-01 remains an experimental, default-off second engine.",
-            native_md_text,
-            "docs/NATIVE_PLACEBO_ENGINE.md must not frame HDR-01 as an active experimental milestone",
-        )
-
-        # 3. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
+        # 2. Consistent Route A 3-tier playback matrix across docs & site
         mpv_route_a_flags = "--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan"
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
-            ("docs/NATIVE_PLACEBO_ENGINE.md", native_md_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
         ):
             self.assertIn("Route A", text, f"{label} missing Route A architectural framing")
             self.assertIn("Tier 0", text, f"{label} missing Route A Tier 0 entry")
             self.assertIn("Tier 1", text, f"{label} missing Route A Tier 1 entry")
-            self.assertIn("Frozen", text, f"{label} missing Frozen NativeVideoEngine tier")
+            self.assertIn("Tier 2", text, f"{label} missing Route A Tier 2 entry")
             self.assertIn(
                 "WaylandSubsurfaceMpvHost",
                 text,
-                f"{label} missing planned Tier 0 WaylandSubsurfaceMpvHost reference",
+                f"{label} missing Tier 0 WaylandSubsurfaceMpvHost reference",
             )
             self.assertIn("wl_subsurface", text, f"{label} missing wl_subsurface reference")
             self.assertIn(mpv_route_a_flags, text, f"{label} missing stock Vulkan mpv Route A flags")
-            self.assertIn("NativeVideoEngine", text, f"{label} missing NativeVideoEngine freeze reference")
-            self.assertIn("frozen", text.lower(), f"{label} missing explicit NativeVideoEngine freeze notice")
 
-        # 4. Separate shipped main baseline from planned Route A target and reject pre-Route-A flagship framing
+        # 3. Reject reintroduced removed NativeVideoEngine flags/options in active docs & site
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
+            ("site/public/downloads.html", self.site_pages["downloads.html"][0]),
+            ("site/public/compliance.html", self.site_pages["compliance.html"][0]),
         ):
-            self.assertIn(
-                "not yet shipped in",
-                text.lower(),
-                f"{label} must clearly separate planned WaylandSubsurfaceMpvHost from shipped main baseline",
-            )
+            for forbidden in (
+                "ENABLE_NATIVE_PLACEBO_ENGINE",
+                "--native-video-engine",
+                "LUMA_NATIVE_VIDEO_ENGINE",
+                "NATIVE_PLACEBO_ENGINE.md",
+                "--check-native-hdr",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    text,
+                    f"Removed NativeVideoEngine reference {forbidden!r} found in {label}",
+                )
 
         self.assertNotIn("Dual-Engine Precision Pipeline", index_html)
         self.assertNotIn("DUAL-BACKEND CONTRACT", arch_html)
@@ -989,56 +954,6 @@ class TestSiteDocsParity(unittest.TestCase):
             f"RUST &ge; {rust_msrv}",
             downloads_text,
             f"site/public/downloads.html missing declared Rust MSRV 'RUST &ge; {rust_msrv}'",
-        )
-
-    def test_native_engine_telemetry_names_match_header(self) -> None:
-        engine_names = extract_native_video_engine_names(IVIDEO_ENGINE_HPP.read_text(encoding="utf-8"))
-        vulkan_name = engine_names["PlaceboVulkanNative"]
-        opengl_name = engine_names["PlaceboOpenGlNative"]
-        expected_set = {vulkan_name, opengl_name}
-
-        native_doc_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
-        self.assertEqual(
-            find_scene_graph_engine_drift(native_doc_text, expected_set),
-            [],
-            "docs/NATIVE_PLACEBO_ENGINE.md contains stale sceneGraphEngine values",
-        )
-        self.assertIn(
-            f"`{vulkan_name}` / `{opengl_name}`",
-            native_doc_text,
-            f"docs/NATIVE_PLACEBO_ENGINE.md must document sceneGraphEngine as `{vulkan_name}` / `{opengl_name}`",
-        )
-        self.assertIn(
-            f"`sceneGraphEngine == {vulkan_name}`",
-            native_doc_text,
-            f"docs/NATIVE_PLACEBO_ENGINE.md must document `sceneGraphEngine == {vulkan_name}`",
-        )
-
-        # Cross-check HIL checks and architecture site page against IVideoEngine.hpp.
-        hil_text = HIL_NATIVE_HDR_CHECKS.read_text(encoding="utf-8")
-        self.assertIn(f'render_settings.get("sceneGraphEngine") == "{vulkan_name}"', hil_text)
-        arch_html, _ = self.site_pages["architecture.html"]
-        self.assertIn(f'"sceneGraphEngine": "{vulkan_name}"', arch_html)
-
-        # Synthetic negative regression checks must catch reverted legacy names while allowing backend field.
-        self.assertTrue(
-            find_scene_graph_engine_drift(
-                "- `video.nativeEngine.renderSettings.sceneGraphEngine`: (`libplacebo_vulkan` / `libplacebo_opengl`).",
-                expected_set,
-            )
-        )
-        self.assertTrue(
-            find_scene_graph_engine_drift(
-                "stream tags, `sceneGraphEngine == libplacebo_vulkan`, output contract",
-                expected_set,
-            )
-        )
-        self.assertEqual(
-            find_scene_graph_engine_drift(
-                "`engine: libplacebo_native`, `backend: libplacebo_vulkan`",
-                expected_set,
-            ),
-            [],
         )
 
     def test_hub_provider_docs_match_wired_modules(self) -> None:

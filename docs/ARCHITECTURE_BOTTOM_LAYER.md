@@ -1,7 +1,7 @@
 # ADR-001 & ADR-002: LumaCinema Bottom-Layer Architecture (v2)
 
 - **Status**: Locked (`ADR-001` + `ADR-002`, 2026-12-29; amended by Section 11 Route A ADR on 2027-01-01)
-- **Current implementation amendment**: **Section 11 (2027-01-01, Route A Amendment)** supersedes historical `PlaceboCinemaEngine` / active HDR-01 flagship framing in Sections 2, 9, and 10, formally freezes `NativeVideoEngine`, and separates currently shipped `main` (`v0.7.0`) baseline behavior from planned Route A `WaylandSubsurfaceMpvHost` milestones.
+- **Current implementation amendment**: **Section 11 (2027-01-01, Route A Amendment)** supersedes historical `PlaceboCinemaEngine` / active HDR-01 flagship framing in Sections 2, 9, and 10, retires and removes the former `NativeVideoEngine` dead code, and defines the three-tier Route A playback matrix (`WaylandSubsurfaceMpvHost`, X11 `--wid`, and embedded OpenGL fallback).
 - **Active Branch**: `main` (`v0.7.0`; historical ADR-001/002 baseline `28601fc`)
 - **Scope**: Video decode & zero-copy presentation, Wayland/X11/Headless display adaptation, runtime capability probing, audiophile audio & DSP, deterministic A/V sync, Linux platform integration (Portals / MPRIS2 / Idle-Inhibit), Rust `luma-hub` Media-IO / Range proxy / native keyring / Landlock sandbox, canonical `--self-test --dump-pipeline-json` contract, and GitHub Cloud headless verification & cross-distro packaging.
 - **Explicit Non-Goals (Scope Boundary)**: Preserve existing QML visual redesign / Figma Home shell (`LibraryHomeView`, `views/home/*`, `LibraryView`, `TicketWalletView`, `RhineArchiveItem`, `Theme.qml`, `svgtoqml` icons), `hub/src/db/*`, `hub/src/scanner/*`, `MediaLibraryModel`, `TicketAudioPlayer`, `shaders/presets/*`, and optional `player/src/nvof/*`.
@@ -153,17 +153,10 @@ frame scheduling and power, bounded cache/memory, configuration/extensions, then
 diagnostics and the experience layer. Preserve completed audio work; further
 audio tuning is deferred, not silently claimed complete.
 
-- `MpvPlayerController` and `NativeVideoEngine` implement `IVideoEngine`;
-  `VideoViewportItem` implements `IVideoSurfaceHost`. `MpvVideoEngine`,
-  `PlaceboCinemaEngine` and `SubsurfaceDirectHost` above are historical design
-  names. The native FFmpeg/libplacebo decoder, GL/Vulkan Qt surface, bounded
-  scheduling/ordinary PCM, runtime surface probe, controller selection,
-  authenticated hub proxy integration, persisted default-off QML switch, and
-  entry-scoped mpv fallback are implemented; mpv remains the default. Native
-  output is Rec.709/BT.1886/100 nits SDR via CPU decode, with verified live
-  HDR10 (PQ) and HLG tone/gamut mapping and Dolby Vision frame-level fallback,
-  not physical HDR scanout, Dolby Vision P7 FEL/RPU, or hardware decode/scanout
-  zero-copy. See [NATIVE_PLACEBO_ENGINE.md](NATIVE_PLACEBO_ENGINE.md) for evidence.
+- `MpvPlayerController` implements `IVideoEngine`; `VideoViewportItem` implements
+  `IVideoSurfaceHost`. `MpvVideoEngine`, `PlaceboCinemaEngine`, and
+  `SubsurfaceDirectHost` above are historical design names. (The former
+  experimental `NativeVideoEngine` was retired and removed under Section 11.)
 - [mpv #18343](https://github.com/mpv-player/mpv/issues/18343) is closed
   `not_planned`; [PR #16818](https://github.com/mpv-player/mpv/pull/16818)
   is **closed unmerged** as of 2026-11-22. Stock caller-owned libmpv render API
@@ -186,31 +179,19 @@ audio tuning is deferred, not silently claimed complete.
   microbenchmarks are archived in
   [archive/FRAMEWORK_PROGRESS_2026-12-30.md](archive/FRAMEWORK_PROGRESS_2026-12-30.md)).
 
-## 10. HDR-01 Integration, Color Controls & Provenance Amendment (2026-12-31)
+## 10. Color Controls, ELF Isolation & Provenance Amendment (2026-12-31)
 
-- **Native Controller, Fallback & PipeWire Hardening**: `MpvPlayerNative` uses
-  entry-scoped `activeFallbackEntry` suppression, preserves `--native-video-engine`
-  CLI opt-in (`cliOverride`) across Hub restores, and routes unsupported shader,
-  tone, or PipeWire DSP/exclusive/passthrough settings through
-  `deferNativeUnsupported`. `NativeAudioOutput` adds a 300 ms `pw_loop_add_timer`
-  grace debounce for transient WirePlumber `STREAMING -> PAUSED -> STREAMING`
-  relinks while failing promptly on permanent route loss or `onGlobalRemoved`.
-- **HDR10/HLG Pixel Verification & Dolby Vision Fallback**:
-  `tests/native_color_controls.py` (`luma_native_color_controls`) verifies live
-  PQ and HLG tone/gamut mapping pixels against applied scene-graph settings
-  revisions. `NativeMediaDecoder` checks frame-level Dolby Vision RPU/metadata
-  and triggers diagnosed mpv fallback even when container headers omit DV tags.
-  `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
-  validates real discrete/integrated Vulkan GPU native HDR10-to-SDR playback.
-- **Native-OFF Isolation & Multi-Component Notice Verification**:
-  `.github/scripts/stage-ubuntu-libmpv.sh` and `ci-build.yml` verify `ENABLE_NATIVE_PLACEBO_ENGINE=OFF`
-  without native media development packages present, plus `readelf -d` zero
-  native `DT_NEEDED` linkage. `packaging/ci/generate-rust-notices.py` verifies
-  deterministic multi-component Rust crate notices in `LICENSES/THIRD_PARTY/RUST_CRATES.txt`
-  across both `hub/Cargo.lock` (`luma-hub`) and `packaging/ci/camilladsp-Cargo.lock` (`luma-camilladsp`).
+- **ELF Isolation & Multi-Component Notice Verification**:
+  `.github/scripts/stage-ubuntu-libmpv.sh`, `ci-build.yml`, and
+  `ci-wayland-headless.yml` verify via `readelf -d` that `luma-cinema` has zero
+  `DT_NEEDED` linkage against `libluma-placebo-libav`, `libplacebo`, `libavcodec`,
+  `libavformat`, `libswresample`, or `libass`. `packaging/ci/generate-rust-notices.py`
+  verifies deterministic multi-component Rust crate notices in
+  `LICENSES/THIRD_PARTY/RUST_CRATES.txt` across both `hub/Cargo.lock` (`luma-hub`)
+  and `packaging/ci/camilladsp-Cargo.lock` (`luma-camilladsp`).
 - **Embedded `libmpv` OpenGL Shader Constraint & 2x Upscale Regression Gate**:
-  Embedded `libmpv` always uses `MPV_RENDER_API_TYPE_OPENGL` (only Direct HDR
-  `gpu-next` and Native `libplacebo` run shaders on Vulkan). `tests/fixtures.py`
+  Embedded `libmpv` fallback always uses `MPV_RENDER_API_TYPE_OPENGL` (stock
+  `mpv` `gpu-next` runs shaders on Vulkan). `tests/fixtures.py`
   generates `upscale_orient_320x180.mkv` (with patent-free FFmpeg encoder
   fallbacks), and `tests/upscale_shader_regression.py` (invoked by
   `tests/headless_matrix.py` in `ci-wayland-headless.yml` and
@@ -221,30 +202,25 @@ audio tuning is deferred, not silently claimed complete.
 
 ---
 
-## 11. Route A Architecture Amendment — Stock Vulkan `mpv` Wayland Subsurface & `NativeVideoEngine` Freeze (2027-01-01)
+## 11. Route A Architecture Amendment — Stock Vulkan `mpv` Wayland Subsurface & `NativeVideoEngine` Removal (2027-01-01)
 
-This dated ADR amendment supersedes the historical Phase D `PlaceboCinemaEngine` / `SubsurfaceDirectHost` flagship plan in Section 2 and the active HDR-01 feature-expansion milestones in Sections 9–10.
+This dated ADR amendment supersedes the historical Phase D `PlaceboCinemaEngine` / `SubsurfaceDirectHost` flagship plan in Section 2 and retires the former in-process `NativeVideoEngine` dead code.
 
 ### Decision Summary
 
-1. **Formal Freeze of `NativeVideoEngine`**:
-   - `NativeVideoEngine` (`FFmpeg` + `libplacebo` + `libluma-placebo-libav.so.1`) is **formally frozen** under Route A (**default-off, no new feature investment**).
-   - It is **not** the active HDR-01 flagship path. Its existing implementation, LGPL-2.1 dynamic helper isolation, and historical Rec.709 / BT.1886 / 100 nits SDR CPU-decode verification record remain documented in [`NATIVE_PLACEBO_ENGINE.md`](NATIVE_PLACEBO_ENGINE.md) as archived baseline evidence only.
-   - Contributors should not open new feature work targeting `NativeVideoEngine` (such as native hardware zero-copy decode, native physical HDR scanout, or native Dolby Vision P7 FEL/RPU).
+1. **Retirement & Removal of `NativeVideoEngine`**:
+   - The former in-process `NativeVideoEngine` (`FFmpeg` + `libplacebo` + `libluma-placebo-libav.so.1`) was frozen under Route A and has now been **cleanly removed** from the repository after Route A (`WaylandSubsurfaceMpvHost`) became the verified default Wayland path.
+   - `luma-cinema` never links `libluma-placebo-libav`, `libplacebo`, `libavcodec`, `libavformat`, `libswresample`, or `libass` directly (mechanically enforced via `readelf -d` in `ci-build.yml` and `ci-wayland-headless.yml`).
 
 2. **Route A Three-Tier Playback Matrix**:
 
 | Tier | Role & Status | Architecture & Runtime Path |
 |---|---|---|
-| **Tier 0** | **Target primary single-window Wayland path** *(Planned Route A milestone — not yet shipped in `main`)* | `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan` inside a `wl_subsurface` positioned beneath the transparent Qt Quick matte Bento UI. Uses pure standard Wayland protocols with zero `XDG_CURRENT_DESKTOP` branching, no upstream `mpv` fork, and no double-binding of WSI/color objects on Qt's `wl_surface`. |
-| **Tier 1** | **Isolated fallback path** *(Shipped `main` baseline + fallback)* | X11 `--wid` and embedded OpenGL fallback (`libmpv` via `VideoViewportItem` + `VulkanRingInterop` / OpenGL interop, plus external `DirectHdrLauncher` `gpu-next` pop-out) for non-Wayland or constrained environments. |
-| **Frozen** | **Frozen secondary engine** *(Default-OFF · No new feature investment)* | `NativeVideoEngine` (`FFmpeg` + `libplacebo`, isolated `libluma-placebo-libav.so.1`). Output remains Rec.709 / BT.1886 / 100 nits SDR via CPU decode; no further HDR-01 roadmap investment. |
+| **Tier 0** | **Primary single-window Wayland path** | `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan` inside a `wl_subsurface` positioned beneath the transparent Qt Quick matte Bento UI. Uses pure standard Wayland protocols with zero `XDG_CURRENT_DESKTOP` branching, no upstream `mpv` fork, and no double-binding of WSI/color objects on Qt's `wl_surface`. |
+| **Tier 1** | **Isolated X11 path** | Embedded `mpv --wid` host for non-Wayland X11 desktop sessions. |
+| **Tier 2** | **Embedded OpenGL fallback & external Direct HDR** | Embedded `libmpv` OpenGL interop (`MpvOpenGlFallbackAdapter` / `VideoViewportItem` + `VulkanRingInterop` with GL/software fallback) plus external `DirectHdrLauncher` (`gpu-next` OS window) for headless or constrained environments. |
 
-3. **Shipped `main` (`v0.7.0`) Baseline vs. Planned Route A Milestones**:
-   - **Currently shipped in `main` (`v0.7.0`)**: Embedded `libmpv` OpenGL interop (`VideoViewportItem` + 3-slot `VulkanRingInterop` with GL/software fallback), one-click external `DirectHdrLauncher` (`mpv` Vulkan `gpu-next` OS window), and the frozen default-off `NativeVideoEngine` baseline.
-   - **Planned Route A milestones (not yet shipped in `main`)**: Implementing `WaylandSubsurfaceMpvHost` for single-window Wayland subsurface hosting of unmodified stock Vulkan `mpv 0.42+` beneath the transparent matte Bento UI, synchronized geometry/fractional-scale/viewport updates, and Wayland headless + real-hardware verification.
-
-4. **Preserved Guardrails & Non-Negotiable Redlines**:
+3. **Preserved Guardrails & Non-Negotiable Redlines**:
    - **3-Channel `x86_64` / 3-CI Convergence**: Flatpak (`io.github.buguj23.LumaCinema`), Arch AUR (`.pkg.tar.zst`), and NixOS Flake (`flake.nix`, `packages.x86_64-linux.default`), verified by `ci-build.yml`, `ci-wayland-headless.yml`, and `ci-release.yml`.
    - **Truthfulness Redlines**: Never fabricate or imply unverified claims for physical HDR scanout, Dolby Vision P7 FEL/RPU, zero-copy decode-to-display, `0.1s` cold start, or non-`x86_64` platform certification.
    - **UI & Protocol Discipline**: Preserve the matte Bento UI (zero live frosted blur, zero liquid glass), zero `XDG_CURRENT_DESKTOP` control-flow branching, and zero upstream `mpv` forks.
