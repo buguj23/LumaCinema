@@ -1,5 +1,25 @@
 use super::*;
 
+pub const MAX_IPTV_HEADER_BYTES: usize = 512;
+
+/// Sanitizes untrusted IPTV HTTP header values (`User-Agent`, `Referer`) by stripping
+/// `\r`, `\n`, `\0`, and all Unicode/ASCII control characters, trimming whitespace, and
+/// capping length to `MAX_IPTV_HEADER_BYTES` on a valid UTF-8 boundary.
+/// Legitimate printable characters such as commas in browser `User-Agent` strings are
+/// preserved; the player passes headers as structured entries so commas cannot split headers.
+pub(crate) fn sanitize_iptv_header_value(raw: &str) -> String {
+    let cleaned: String = raw.chars().filter(|&ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= MAX_IPTV_HEADER_BYTES {
+        return trimmed.to_string();
+    }
+    let mut end = MAX_IPTV_HEADER_BYTES;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_string()
+}
+
 impl LibraryDb {
     // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, EPG tvg-id/x-tvg-url/catchup, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
     pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
@@ -81,13 +101,13 @@ impl LibraryDb {
                 } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
                     let opt = opt.trim();
                     if let Some(ua) = opt.strip_prefix("http-user-agent=") {
-                        pending_ua = ua.trim().to_string();
+                        pending_ua = sanitize_iptv_header_value(ua);
                     } else if let Some(rf) = opt.strip_prefix("http-referrer=") {
-                        pending_ref = rf.trim().to_string();
+                        pending_ref = sanitize_iptv_header_value(rf);
                     } else if let Some(orig) = opt.strip_prefix("http-origin=")
                         && pending_ref.is_empty()
                     {
-                        pending_ref = orig.trim().to_string();
+                        pending_ref = sanitize_iptv_header_value(orig);
                     }
                 } else if let Some(kodi) = line.strip_prefix("#KODIPROP:") {
                     let kodi = kodi.trim();
@@ -98,10 +118,11 @@ impl LibraryDb {
                                 let dec = urlencoding::decode(v.trim())
                                     .map(|c| c.into_owned())
                                     .unwrap_or_else(|_| v.trim().to_string());
+                                let clean = sanitize_iptv_header_value(&dec);
                                 if kl == "user-agent" && pending_ua.is_empty() {
-                                    pending_ua = dec;
+                                    pending_ua = clean;
                                 } else if kl == "referer" && pending_ref.is_empty() {
-                                    pending_ref = dec;
+                                    pending_ref = clean;
                                 }
                             }
                         }
@@ -260,8 +281,12 @@ impl LibraryDb {
                 url: row.get(3)?,
                 is_favorite: row.get::<_, i64>(4)? != 0,
                 logo_url: row.get::<_, Option<String>>(5)?.unwrap_or_default(),
-                user_agent: row.get::<_, Option<String>>(6)?.unwrap_or_default(),
-                referrer: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                user_agent: sanitize_iptv_header_value(
+                    &row.get::<_, Option<String>>(6)?.unwrap_or_default(),
+                ),
+                referrer: sanitize_iptv_header_value(
+                    &row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                ),
                 tvg_id: row.get::<_, Option<String>>(8)?.unwrap_or_default(),
                 epg_url: row.get::<_, Option<String>>(9)?.unwrap_or_default(),
                 catchup: row.get::<_, Option<String>>(10)?.unwrap_or_default(),

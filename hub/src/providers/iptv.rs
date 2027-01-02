@@ -1,14 +1,12 @@
 //! SSRF-hardened IPTV M3U / XMLTV EPG fetcher & parser with DNS-rebinding and decompression-bomb defense.
 
 use crate::providers::{
-    MAX_HTTP_RESPONSE_BYTES, SsrfSafeDnsResolver, format_reqwest_error,
-    is_private_or_loopback_host, read_body_bounded,
+    MAX_HTTP_RESPONSE_BYTES, format_reqwest_error, is_private_or_loopback_host,
+    public_fetch_client, read_body_bounded, should_bypass_proxy,
 };
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use flate2::read::GzDecoder;
 use std::io::Read;
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use url::Url;
 
 pub const MAX_EPG_COMPRESSED_BYTES: usize = MAX_HTTP_RESPONSE_BYTES; // 8 MiB compressed / raw download cap
@@ -25,36 +23,6 @@ pub struct EpgProgram {
     pub description: String,
 }
 
-fn strict_public_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 5 {
-            return attempt.error("Too many HTTP redirects");
-        }
-        let dest = attempt.url();
-        if !matches!(dest.scheme(), "http" | "https") {
-            return attempt.error("Blocked redirect to unsupported URI scheme");
-        }
-        if is_private_or_loopback_host(dest) {
-            return attempt.error("Blocked SSRF redirect to private or loopback address");
-        }
-        attempt.follow()
-    })
-}
-
-fn public_fetch_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(12))
-            .pool_max_idle_per_host(4)
-            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
-            .redirect(strict_public_redirect_policy())
-            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
-}
-
 pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
     let parsed = Url::parse(url.trim()).map_err(|e| format!("无效远程 URL: {e}"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -63,7 +31,10 @@ pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
             parsed.scheme()
         ));
     }
-    if parsed.host().is_none() || is_private_or_loopback_host(&parsed) {
+    if parsed.host().is_none()
+        || is_private_or_loopback_host(&parsed)
+        || should_bypass_proxy(&parsed)
+    {
         return Err("已拦截对本机回环或内网保留地址的 SSRF 请求".into());
     }
     Ok(parsed)
@@ -411,9 +382,16 @@ mod tests {
     async fn fetch_epg_xml_rejects_ssrf_targets() {
         for blocked in [
             "http://127.0.0.1:8080/epg.xml",
+            "http://[::1]:8080/epg.xml",
             "http://localhost/epg.xml.gz",
             "http://192.168.1.10/guide.xml",
             "http://10.0.0.5/guide.xml",
+            "http://100.64.0.1/guide.xml",
+            "http://169.254.169.254/latest/meta-data",
+            "http://nas.local/epg.xml",
+            "http://router.lan/epg.xml",
+            "http://intranet/epg.xml",
+            "http://[64:ff9b::127.0.0.1]/epg.xml",
             "file:///etc/passwd",
         ] {
             let err = fetch_epg_xml(blocked)

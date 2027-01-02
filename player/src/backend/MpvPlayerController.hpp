@@ -728,6 +728,9 @@ private:
     void mpvSetStringAsync(const char *prop,
                            const QString &value,
                            std::function<void(int)> onReply = {});
+    void mpvSetStringListAsync(const char *prop,
+                               const QStringList &values,
+                               std::function<void(int)> onReply = {});
     void mpvGetAsync(const char *prop,
                      int format,
                      std::function<void(int, const QVariant &)> onReply);

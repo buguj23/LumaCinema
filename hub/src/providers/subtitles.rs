@@ -18,7 +18,7 @@ use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use crate::providers::{
     client_for_url, format_http_status_err, format_reqwest_error, is_private_or_loopback_host,
-    jellyfin_emby, read_body_bounded, shared_client, should_bypass_proxy,
+    jellyfin_emby, public_api_client, public_fetch_client, read_body_bounded, should_bypass_proxy,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -563,13 +563,14 @@ impl SubtitleProvider for JellyfinEmbySubtitleProvider {
 pub struct OpenSubtitlesProvider {
     pub base_url: String,
     pub api_key: Option<String>,
+    allow_local_fixture: bool,
 }
 
 impl OpenSubtitlesProvider {
     pub fn new(base_url: Option<String>, api_key: Option<String>) -> Self {
         let base = base_url
             .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| DEFAULT_OPENSUBTITLES_BASE_URL.to_string());
         let key = api_key.and_then(|k| {
             let clean: String = k
@@ -582,7 +583,23 @@ impl OpenSubtitlesProvider {
         Self {
             base_url: base,
             api_key: key,
+            allow_local_fixture: false,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_local_fixture(base_url: String, api_key: Option<String>) -> Self {
+        let mut prov = Self::new(Some(base_url), api_key);
+        prov.allow_local_fixture = true;
+        prov
+    }
+
+    fn api_client_for_endpoint(&self, endpoint: &str) -> Result<&'static reqwest::Client, String> {
+        if self.allow_local_fixture {
+            return Ok(client_for_url(endpoint));
+        }
+        validate_opensubtitles_base_url(&self.base_url)?;
+        Ok(public_api_client())
     }
 
     fn map_language_param(lang: &str) -> Option<&'static str> {
@@ -607,13 +624,31 @@ impl OpenSubtitlesProvider {
     }
 }
 
+pub fn validate_opensubtitles_base_url(raw_url: &str) -> Result<Url, String> {
+    let parsed =
+        Url::parse(raw_url.trim()).map_err(|_| "OpenSubtitles 服务地址格式无效".to_string())?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("字幕服务地址必须以 http:// 或 https:// 开头".into());
+    }
+    if parsed.host().is_none()
+        || is_private_or_loopback_host(&parsed)
+        || should_bypass_proxy(&parsed)
+    {
+        return Err("已拦截 SSRF：OpenSubtitles 服务地址禁止指向回环或内网地址".into());
+    }
+    Ok(parsed)
+}
+
 fn validate_opensubtitles_download_url(raw_link: &str) -> Result<Url, String> {
     let parsed_link =
         Url::parse(raw_link).map_err(|_| "OpenSubtitles 返回的下载链接格式无效".to_string())?;
     if !matches!(parsed_link.scheme(), "http" | "https") {
         return Err("已拦截非 HTTP(S) 字幕下载协议".into());
     }
-    if is_private_or_loopback_host(&parsed_link) || should_bypass_proxy(&parsed_link) {
+    if parsed_link.host().is_none()
+        || is_private_or_loopback_host(&parsed_link)
+        || should_bypass_proxy(&parsed_link)
+    {
         return Err("已拦截 SSRF：拒绝从内网或回环地址下载字幕".into());
     }
     Ok(parsed_link)
@@ -692,7 +727,20 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 pairs.append_pair("order_direction", "desc");
             }
 
-            let client = client_for_url(url.as_str());
+            let client = match self.api_client_for_endpoint(url.as_str()) {
+                Ok(c) => c,
+                Err(e) => {
+                    return SubtitleProviderOutcome {
+                        provider: self.id().to_string(),
+                        provider_name: self.display_name().to_string(),
+                        configured: true,
+                        needs_setup: false,
+                        setup_message: String::new(),
+                        error: e,
+                        candidates: Vec::new(),
+                    };
+                }
+            };
             let resp = match client
                 .get(url.as_str())
                 .header("Api-Key", api_key)
@@ -890,7 +938,7 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 .map_err(|_| "无效的 OpenSubtitles 文件 ID".to_string())?;
 
             let endpoint = format!("{}/api/v1/download", self.base_url);
-            let client = client_for_url(&endpoint);
+            let client = self.api_client_for_endpoint(&endpoint)?;
             let body = serde_json::json!({ "file_id": file_id }).to_string();
             let resp = client
                 .post(&endpoint)
@@ -919,9 +967,10 @@ impl SubtitleProvider for OpenSubtitlesProvider {
 
             let parsed_link = validate_opensubtitles_download_url(download_link)?;
 
-            // Route untrusted OpenSubtitles download links strictly through shared_client()
-            // so SsrfSafeDnsResolver + ssrf_safe_redirect_policy are always enforced.
-            let dl_client = shared_client();
+            // Route untrusted OpenSubtitles download links strictly through public_fetch_client()
+            // so .no_proxy() + SsrfSafeDnsResolver + public_redirect_policy (allowing public HTTPS
+            // CDN redirects while blocking private hops & HTTPS-to-HTTP downgrades) are always enforced.
+            let dl_client = public_fetch_client();
             let file_resp = dl_client
                 .get(parsed_link)
                 .timeout(SUBTITLE_HTTP_TIMEOUT)
@@ -1331,8 +1380,8 @@ mod tests {
             }
         });
 
-        let provider = OpenSubtitlesProvider::new(
-            Some(format!("http://127.0.0.1:{port}")),
+        let provider = OpenSubtitlesProvider::new_local_fixture(
+            format!("http://127.0.0.1:{port}"),
             Some(api_key.to_string()),
         );
         let outcome = provider
@@ -1469,8 +1518,8 @@ mod tests {
         });
 
         let api_key = "OS_SSRF_REGRESSION_KEY_999";
-        let provider = OpenSubtitlesProvider::new(
-            Some(format!("http://127.0.0.1:{api_port}")),
+        let provider = OpenSubtitlesProvider::new_local_fixture(
+            format!("http://127.0.0.1:{api_port}"),
             Some(api_key.to_string()),
         );
 
@@ -1502,6 +1551,81 @@ mod tests {
             "Canary listener must receive 0 connections"
         );
         api_srv.await.unwrap();
+        canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn opensubtitles_production_constructor_rejects_loopback_and_private_base_urls() {
+        for blocked in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://10.0.0.1",
+            "http://192.168.1.50",
+            "http://100.64.0.1",
+            "http://169.254.169.254",
+            "http://nas.local",
+            "http://media.lan",
+            "http://intranet",
+            "file:///etc/passwd",
+        ] {
+            assert!(
+                validate_opensubtitles_base_url(blocked).is_err(),
+                "Expected validate_opensubtitles_base_url to reject '{blocked}'"
+            );
+        }
+        assert!(validate_opensubtitles_base_url("https://api.opensubtitles.com").is_ok());
+
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                    .await;
+            }
+        });
+
+        let prod_provider = OpenSubtitlesProvider::new(
+            Some(format!("http://127.0.0.1:{canary_port}")),
+            Some("OS_PROD_KEY_123".into()),
+        );
+        let search_out = prod_provider
+            .search(&SubtitleSearchRequest {
+                query: "Dune".into(),
+                language: "en".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            search_out.error.contains("SSRF"),
+            "Expected SSRF error on private base_url search, got: {}",
+            search_out.error
+        );
+        let dl_err = prod_provider
+            .download_bytes(&SubtitleDownloadRequest {
+                provider: "opensubtitles".into(),
+                subtitle_id: "42".into(),
+                filename: "test.srt".into(),
+                format: "srt".into(),
+                language: "en".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err("Expected SSRF error on private base_url download");
+        assert!(
+            dl_err.contains("SSRF"),
+            "Expected SSRF error on private base_url download, got: {dl_err}"
+        );
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Production OpenSubtitlesProvider must never contact loopback base_url"
+        );
         canary_srv.abort();
     }
 }

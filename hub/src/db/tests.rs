@@ -3367,3 +3367,113 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
     drop(db);
     cleanup_db(&path);
 }
+
+#[test]
+fn iptv_import_and_read_sanitize_crlf_nul_control_chars_while_preserving_commas() {
+    let (db, path) = temp_db("iptv_hdr_sanitize");
+    let long_ua = "A".repeat(700);
+    let m3u = format!(
+        "#EXTM3U\n\
+         #EXTINF:-1,KodiProp Injection\n\
+         #KODIPROP:inputstream.adaptive.stream_headers=User-Agent=InertUA%0D%0AX-Inert-Header%3A%201%00%07&Referer=https%3A%2F%2Fexample.invalid%2F%0D%0A%00%1B\n\
+         http://198.51.100.1/ch1.m3u8\n\
+         #EXTINF:-1,Browser UA With Comma\n\
+         #EXTVLCOPT:http-user-agent=Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)\x00\x07\n\
+         #EXTVLCOPT:http-referrer=https://example.invalid/,X-Comma-Marker: 1\x1f\n\
+         http://198.51.100.1/ch2.m3u8\n\
+         #EXTINF:-1,Long Header\n\
+         #EXTVLCOPT:http-user-agent={long_ua}\n\
+         http://198.51.100.1/ch3.m3u8\n"
+    );
+
+    assert_eq!(db.import_m3u_content(&m3u).unwrap(), 3);
+    let (chs, _, total) = db.list_iptv(None, None, 10, 0).unwrap();
+    assert_eq!(total, 3);
+
+    // 1. Percent-encoded CR/LF/NUL/BEL/ESC stripped after URL-decoding
+    let ch1 = chs.iter().find(|c| c.name == "KodiProp Injection").unwrap();
+    assert!(!ch1.user_agent.chars().any(char::is_control));
+    assert!(!ch1.referrer.chars().any(char::is_control));
+    assert_eq!(ch1.user_agent, "InertUAX-Inert-Header: 1");
+    assert_eq!(ch1.referrer, "https://example.invalid/");
+
+    // 2. Valid commas in browser User-Agent are preserved; control chars stripped
+    let ch2 = chs
+        .iter()
+        .find(|c| c.name == "Browser UA With Comma")
+        .unwrap();
+    assert_eq!(
+        ch2.user_agent,
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)"
+    );
+    assert!(!ch2.referrer.chars().any(char::is_control));
+
+    // 3. Max length cap enforced (512 bytes)
+    let ch3 = chs.iter().find(|c| c.name == "Long Header").unwrap();
+    assert_eq!(ch3.user_agent.len(), iptv::MAX_IPTV_HEADER_BYTES);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn migration_v12_scrubs_control_chars_from_legacy_iptv_headers_and_reads_sanitize() {
+    let path = std::env::temp_dir().join(format!(
+        "luma_db_test_v12_iptv_scrub_{}.db",
+        std::process::id()
+    ));
+    cleanup_db(&path);
+
+    // Create a fresh DB, then downgrade user_version to 11 and inject raw unsanitized rows
+    {
+        let db = LibraryDb::open(&path).unwrap();
+        let conn = db.lock_conn();
+        conn.execute(
+            "INSERT INTO iptv_channels (name, group_name, url, user_agent, referrer) \
+             VALUES ('Legacy Dirty', 'Test', 'http://198.51.100.2/live.m3u8', ?1, ?2)",
+            params![
+                "Mozilla/5.0 (KHTML, like Gecko)\r\nX-Injected: 1\0",
+                "https://ref.example/\r\nX-Ref-Injected: 1\x07"
+            ],
+        )
+        .unwrap();
+        conn.pragma_update(None, "user_version", 11i64).unwrap();
+    }
+
+    // Re-opening must run the v12 migration and scrub stored rows in-place
+    let db = LibraryDb::open(&path).unwrap();
+    {
+        let conn = db.lock_reader();
+        let ver: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, SCHEMA_VERSION);
+
+        let (raw_ua, raw_ref): (String, String) = conn
+            .query_row(
+                "SELECT user_agent, referrer FROM iptv_channels WHERE name = 'Legacy Dirty'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert!(!raw_ua.chars().any(char::is_control));
+        assert!(!raw_ref.chars().any(char::is_control));
+        assert_eq!(raw_ua, "Mozilla/5.0 (KHTML, like Gecko)X-Injected: 1");
+        assert_eq!(raw_ref, "https://ref.example/X-Ref-Injected: 1");
+    }
+
+    // Even if a row is mutated directly in SQLite after migration, list_iptv sanitizes on read
+    {
+        let conn = db.lock_conn();
+        conn.execute(
+            "UPDATE iptv_channels SET user_agent = ?1 WHERE name = 'Legacy Dirty'",
+            params!["DirectWrite\r\nEvil: 1\0"],
+        )
+        .unwrap();
+    }
+    let (chs, _, _) = db.list_iptv(None, None, 10, 0).unwrap();
+    assert_eq!(chs[0].user_agent, "DirectWriteEvil: 1");
+
+    drop(db);
+    cleanup_db(&path);
+}

@@ -338,6 +338,35 @@ impl LibraryDb {
                 )?;
             }
 
+            if cur_ver < 12 {
+                let mut dirty_iptv: Vec<(i64, String, String)> = Vec::new();
+                if let Ok(mut stmt) = tx.prepare(
+                    "SELECT id, user_agent, referrer FROM iptv_channels WHERE user_agent != '' OR referrer != ''",
+                ) && let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (id, ua, rf) in rows.flatten() {
+                        let clean_ua = iptv::sanitize_iptv_header_value(&ua);
+                        let clean_rf = iptv::sanitize_iptv_header_value(&rf);
+                        if clean_ua != ua || clean_rf != rf {
+                            dirty_iptv.push((id, clean_ua, clean_rf));
+                        }
+                    }
+                }
+                if !dirty_iptv.is_empty() {
+                    let mut upd = tx.prepare(
+                        "UPDATE iptv_channels SET user_agent = ?2, referrer = ?3 WHERE id = ?1",
+                    )?;
+                    for (id, clean_ua, clean_rf) in dirty_iptv {
+                        upd.execute(params![id, clean_ua, clean_rf])?;
+                    }
+                }
+            }
+
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }

@@ -3379,3 +3379,131 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn api_subtitles_config_set_rejects_private_or_loopback_base_url() {
+    let base = std::env::temp_dir().join(format!("luma_api_sub_ssrf_cfg_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = test_mcp_info();
+
+    for blocked in [
+        "http://127.0.0.1:8080",
+        "http://localhost:9000",
+        "http://[::1]:8080",
+        "http://10.0.0.1",
+        "http://192.168.1.10",
+        "http://169.254.169.254",
+        "http://nas.local",
+        "file:///etc/passwd",
+    ] {
+        let resp = dispatch_rpc(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "subtitles.config_set",
+                "params": { "baseUrl": blocked }
+            })
+            .to_string(),
+            &db,
+            &thumb_dir,
+            &mcp,
+        )
+        .await;
+        assert_eq!(
+            resp["result"]["ok"], false,
+            "subtitles.config_set must reject {blocked}: {resp}"
+        );
+    }
+
+    // Valid public HTTPS URL succeeds
+    let ok_resp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "subtitles.config_set",
+            "params": { "baseUrl": "https://api.opensubtitles.com" }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(ok_resp["result"]["ok"], true);
+    assert_eq!(
+        ok_resp["result"]["baseUrl"],
+        "https://api.opensubtitles.com"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn api_iptv_import_and_list_strip_crlf_and_nul_headers() {
+    let base = std::env::temp_dir().join(format!("luma_api_iptv_hdr_clean_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = test_mcp_info();
+
+    let m3u = concat!(
+        "#EXTM3U\n",
+        "#EXTINF:-1,Inert Test Channel\n",
+        "#KODIPROP:inputstream.adaptive.stream_headers=",
+        "User-Agent=Mozilla%2F5.0%20(KHTML%2C%20like%20Gecko)%0D%0AX-Inert-Header%3A%201%00&",
+        "Referer=https%3A%2F%2Fexample.invalid%2F%0D%0AX-Ref%3A%201\n",
+        "http://198.51.100.10/inert.m3u8\n"
+    );
+
+    let imp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "iptv.import",
+            "params": { "source": m3u }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(imp["result"]["ok"], true);
+    assert_eq!(imp["result"]["imported"], 1);
+
+    let listed = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "iptv.list",
+            "params": { "limit": 10 }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(listed["result"]["ok"], true);
+    let ch = &listed["result"]["channels"][0];
+    let ua = ch["userAgent"].as_str().unwrap();
+    let rf = ch["referrer"].as_str().unwrap();
+    assert!(
+        !ua.chars().any(char::is_control),
+        "UA had control chars: {ua:?}"
+    );
+    assert!(
+        !rf.chars().any(char::is_control),
+        "Ref had control chars: {rf:?}"
+    );
+    assert!(
+        ua.contains("(KHTML, like Gecko)"),
+        "Valid comma in UA must remain intact: {ua}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

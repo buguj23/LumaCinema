@@ -70,10 +70,10 @@ pub(super) async fn handle(
                 .map(|s| s.trim().to_string());
             if let Some(ref url_str) = base_url
                 && !url_str.is_empty()
-                && !url_str.starts_with("http://")
-                && !url_str.starts_with("https://")
+                && let Err(err) =
+                    crate::providers::subtitles::validate_opensubtitles_base_url(url_str)
             {
-                json!({ "ok": false, "error": "字幕服务地址必须以 http:// 或 https:// 开头" })
+                json!({ "ok": false, "error": err })
             } else {
                 let db_c = db.clone();
                 match tokio::task::spawn_blocking(move || -> Result<Value, String> {
