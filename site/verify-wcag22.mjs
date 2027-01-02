@@ -126,6 +126,66 @@ function assert(condition, failures, message) {
   }
 }
 
+const MATTE_SURFACE_TOKENS = [
+  "--theater-backdrop",
+  "--surface-container-lowest",
+  "--canvas-background",
+  "--sunken-chrome",
+  "--input-background",
+  "--raised-card",
+  "--surface-container-low",
+  "--surface-container",
+  "--surface-container-high",
+  "--surface-container-highest",
+  "--surface-bright",
+];
+
+const FOREGROUND_AND_ACCENT_TOKENS = [
+  "--ink-primary",
+  "--ink-secondary",
+  "--ink-tertiary",
+  "--ink-muted",
+  "--primary",
+  "--primary-container",
+  "--gold-accent",
+  "--status-emerald",
+  "--audio-emerald",
+  "--spec-blue",
+  "--hdr-gold",
+  "--dolby-violet",
+  "--error-red",
+];
+
+function parseHexToRgb(hex) {
+  const cleaned = (hex || "").trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(cleaned)) {
+    return null;
+  }
+  return {
+    r: Number.parseInt(cleaned.slice(0, 2), 16) / 255,
+    g: Number.parseInt(cleaned.slice(2, 4), 16) / 255,
+    b: Number.parseInt(cleaned.slice(4, 6), 16) / 255,
+  };
+}
+
+function relativeLuminance(rgb) {
+  const linearize = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * linearize(rgb.r) + 0.7152 * linearize(rgb.g) + 0.0722 * linearize(rgb.b);
+}
+
+function contrastRatio(hexA, hexB) {
+  const rgbA = parseHexToRgb(hexA);
+  const rgbB = parseHexToRgb(hexB);
+  if (!rgbA || !rgbB) {
+    return 0;
+  }
+  const lA = relativeLuminance(rgbA);
+  const lB = relativeLuminance(rgbB);
+  const lighter = Math.max(lA, lB);
+  const darker = Math.min(lA, lB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 async function auditNonTextControlContrast(page, selector = "a, button") {
   return page.evaluate((sel) => {
     function parseRgba(str) {
@@ -388,6 +448,29 @@ async function run() {
             `[${entry.file} @ ${vp.name}] Mobile toggle aria-expanded did not become true`
           );
 
+          // Mobile nav scroll cap (viewport-bounded max-height + overflow-y: auto)
+          const mobileNavScrollCap = await panel.evaluate((el) => {
+            const style = getComputedStyle(el);
+            return {
+              hasMaxHClass: el.classList.contains("max-h-[calc(100vh-5.5rem)]"),
+              hasOverflowClass: el.classList.contains("overflow-y-auto"),
+              maxHeight: style.maxHeight,
+              maxHeightPx: Number.parseFloat(style.maxHeight || "0"),
+              overflowY: style.overflowY,
+              innerHeight: window.innerHeight,
+            };
+          });
+          assert(
+            mobileNavScrollCap.hasMaxHClass &&
+              mobileNavScrollCap.hasOverflowClass &&
+              mobileNavScrollCap.overflowY === "auto" &&
+              mobileNavScrollCap.maxHeight !== "none" &&
+              mobileNavScrollCap.maxHeightPx > 0 &&
+              mobileNavScrollCap.maxHeightPx <= mobileNavScrollCap.innerHeight,
+            failures,
+            `[${entry.file} @ ${vp.name}] Mobile nav panel missing viewport scroll cap: ${JSON.stringify(mobileNavScrollCap)}`
+          );
+
           // Zero horizontal overflow while open
           const overflowOpen = await page.evaluate(() => ({
             scrollWidth: document.documentElement.scrollWidth,
@@ -576,6 +659,149 @@ async function run() {
             `[${entry.file} @ ${vp.name}] Expected at least 1 overflowing scroll region to verify ArrowRight keyboard scrolling`
           );
         }
+
+        // 4b. WCAG 2.2 SC 2.4.11 Focus Not Obscured (Minimum) — scroll-padding-top token & reverse Tab (Shift+Tab)
+        const scrollPaddingAudit = await page.evaluate(() => {
+          const rootStyle = getComputedStyle(document.documentElement);
+          const header = document.querySelector("header");
+          return {
+            token: rootStyle.getPropertyValue("--sticky-header-offset").trim(),
+            scrollPaddingTop: parseFloat(rootStyle.scrollPaddingTop || "0"),
+            headerBottom: header ? header.getBoundingClientRect().bottom : 0,
+          };
+        });
+        assert(
+          Boolean(scrollPaddingAudit.token),
+          failures,
+          `[${entry.file} @ ${vp.name}] Missing :root --sticky-header-offset CSS custom property`
+        );
+        assert(
+          scrollPaddingAudit.scrollPaddingTop >= scrollPaddingAudit.headerBottom,
+          failures,
+          `[${entry.file} @ ${vp.name}] html scroll-padding-top (${scrollPaddingAudit.scrollPaddingTop}px) < sticky header bottom (${scrollPaddingAudit.headerBottom}px)`
+        );
+
+        const reverseFocusReady = await page.evaluate(() => {
+          window.scrollTo({ top: document.documentElement.scrollHeight, behavior: "instant" });
+          const footerControls = Array.from(
+            document.querySelectorAll("footer a[href], footer button:not([disabled]), footer [tabindex='0']")
+          );
+          const lastFooterControl = footerControls[footerControls.length - 1];
+          if (!lastFooterControl) {
+            return false;
+          }
+          window.__sc2411Visited = new Set([lastFooterControl]);
+          lastFooterControl.focus({ preventScroll: true });
+          return document.activeElement === lastFooterControl;
+        });
+        assert(
+          reverseFocusReady,
+          failures,
+          `[${entry.file} @ ${vp.name}] Could not initialize reverse Tab focus from footer`
+        );
+
+        if (reverseFocusReady) {
+          let checkedControls = 0;
+          for (let step = 0; step < 200; step += 1) {
+            await page.keyboard.press("Shift+Tab");
+            await page.evaluate(
+              () =>
+                new Promise((resolve) => {
+                  let prevY = window.scrollY;
+                  let stableFrames = 0;
+                  let frames = 0;
+                  const waitUntilSettled = () => {
+                    frames += 1;
+                    const curY = window.scrollY;
+                    if (Math.abs(curY - prevY) < 0.5) {
+                      stableFrames += 1;
+                    } else {
+                      stableFrames = 0;
+                      prevY = curY;
+                    }
+                    if (stableFrames >= 4 || frames >= 150) {
+                      resolve();
+                    } else {
+                      requestAnimationFrame(waitUntilSettled);
+                    }
+                  };
+                  requestAnimationFrame(waitUntilSettled);
+                })
+            );
+
+            const focusMetrics = await page.evaluate(() => {
+              const active = document.activeElement;
+              const header = document.querySelector("header");
+              if (!active || active === document.body || active === document.documentElement || !header) {
+                return { done: true };
+              }
+              if (header.contains(active) || active.classList.contains("skip-link")) {
+                return { done: true };
+              }
+              if (window.__sc2411Visited && window.__sc2411Visited.has(active)) {
+                return { done: true };
+              }
+              window.__sc2411Visited?.add(active);
+
+              const rect = active.getBoundingClientRect();
+              const headerRect = header.getBoundingClientRect();
+              const viewportHeight = window.innerHeight;
+              const availableHeight = viewportHeight - headerRect.bottom;
+              const visibleTop = Math.max(rect.top, headerRect.bottom);
+              const visibleBottom = Math.min(rect.bottom, viewportHeight);
+              const visibleHeight = Math.max(0, visibleBottom - visibleTop);
+              const label = (
+                active.getAttribute("aria-label") ||
+                active.id ||
+                active.textContent ||
+                ""
+              )
+                .replace(/\s+/g, " ")
+                .trim()
+                .slice(0, 60);
+
+              return {
+                done: false,
+                tag: active.tagName,
+                id: active.id || "",
+                label,
+                top: Math.round(rect.top * 10) / 10,
+                bottom: Math.round(rect.bottom * 10) / 10,
+                height: Math.round(rect.height * 10) / 10,
+                headerBottom: Math.round(headerRect.bottom * 10) / 10,
+                availableHeight: Math.round(availableHeight * 10) / 10,
+                visibleHeight: Math.round(visibleHeight * 10) / 10,
+              };
+            });
+
+            if (focusMetrics.done) {
+              break;
+            }
+            checkedControls += 1;
+            const descriptor = `${focusMetrics.tag}${focusMetrics.id ? `#${focusMetrics.id}` : ""} ("${focusMetrics.label}")`;
+            assert(
+              focusMetrics.visibleHeight > 0 && focusMetrics.bottom > focusMetrics.headerBottom,
+              failures,
+              `[${entry.file} @ ${vp.name}] SC 2.4.11 focus fully obscured by sticky header on Shift+Tab: ${descriptor} bottom=${focusMetrics.bottom}px <= headerBottom=${focusMetrics.headerBottom}px`
+            );
+            if (focusMetrics.height <= focusMetrics.availableHeight) {
+              assert(
+                focusMetrics.top >= focusMetrics.headerBottom - 1,
+                failures,
+                `[${entry.file} @ ${vp.name}] SC 2.4.11 focus overlaps sticky header on Shift+Tab: ${descriptor} top=${focusMetrics.top}px < headerBottom=${focusMetrics.headerBottom}px`
+              );
+            }
+          }
+
+          await page.evaluate(() => {
+            delete window.__sc2411Visited;
+          });
+          assert(
+            checkedControls >= 1,
+            failures,
+            `[${entry.file} @ ${vp.name}] Reverse Tab SC 2.4.11 check visited 0 controls outside header`
+          );
+        }
       }
 
       // Per-page structural & interactive checks (run once at 1280x800)
@@ -586,7 +812,7 @@ async function run() {
       const tokenCheck = await page.evaluate(() => {
         const rootStyle = getComputedStyle(document.documentElement);
         const topbar = document.querySelector(".bento-topbar");
-        const decorativeTile = document.querySelector(".bento-tile:not(a):not(button)");
+        const decorativeTile = document.querySelector('.bento-tile:not(a):not(button):not([class*="border-"])');
         return {
           outlineControl: rootStyle.getPropertyValue("--outline-control").trim().toLowerCase(),
           outlineVariant: rootStyle.getPropertyValue("--outline-variant").trim().toLowerCase(),
@@ -610,6 +836,39 @@ async function run() {
           failures,
           `[${entry.file}] Decorative .bento-tile should retain #4e453a (rgb(78, 69, 58)), got ${tokenCheck.decorativeTileBorder}`
         );
+      }
+
+      // 4c. Token contrast (>= 4.5:1 across all matte surfaces) & zero border-white/10 regressions
+      const tokenSnapshot = await page.evaluate(
+        ({ surfaces, foregrounds }) => {
+          const rootStyle = getComputedStyle(document.documentElement);
+          const read = (names) =>
+            Object.fromEntries(names.map((n) => [n, rootStyle.getPropertyValue(n).trim()]));
+          const borderWhiteHits = Array.from(document.querySelectorAll("*"))
+            .filter((el) => el.classList && el.classList.contains("border-white/10"))
+            .map((el) => `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}`);
+          return {
+            surfaces: read(surfaces),
+            foregrounds: read(foregrounds),
+            borderWhiteHits,
+          };
+        },
+        { surfaces: MATTE_SURFACE_TOKENS, foregrounds: FOREGROUND_AND_ACCENT_TOKENS }
+      );
+      assert(
+        tokenSnapshot.borderWhiteHits.length === 0,
+        failures,
+        `[${entry.file}] Found disallowed border-white/10 elements: ${tokenSnapshot.borderWhiteHits.join(", ")}`
+      );
+      for (const [fgName, fgHex] of Object.entries(tokenSnapshot.foregrounds)) {
+        for (const [bgName, bgHex] of Object.entries(tokenSnapshot.surfaces)) {
+          const ratio = contrastRatio(fgHex, bgHex);
+          assert(
+            ratio >= 4.5,
+            failures,
+            `[${entry.file}] Token contrast ${fgName} (${fgHex}) on ${bgName} (${bgHex}) is ${ratio.toFixed(2)}:1 (< 4.5:1)`
+          );
+        }
       }
 
       // 5. Skip link first-Tab visibility, Enter focus transfer to #main-content & next Tab into main
@@ -1105,6 +1364,41 @@ async function run() {
         const colHeaders = await page.locator('#inventory table th[scope="col"]').count();
         assert(colHeaders === 4, failures, `[compliance.html] Expected 4 <th scope="col">, got ${colHeaders}`);
 
+        // Verify dark-mode matte outline-variant table row dividers (never Tailwind default #e5e7eb)
+        const tableDividerAudit = await page.evaluate(() => {
+          const tbody = document.getElementById("inventory-body");
+          if (!tbody) {
+            return { found: false, hasDivideOutline: false, rows: [] };
+          }
+          const rows = Array.from(tbody.querySelectorAll("tr")).slice(1).map((tr, idx) => {
+            const style = getComputedStyle(tr);
+            return {
+              rowIndex: idx + 1,
+              borderTopWidth: Number.parseFloat(style.borderTopWidth || "0"),
+              borderTopColor: style.borderTopColor,
+            };
+          });
+          return {
+            found: true,
+            hasDivideOutline: tbody.classList.contains("divide-outline-variant"),
+            rows,
+          };
+        });
+        assert(
+          tableDividerAudit.found && tableDividerAudit.hasDivideOutline,
+          failures,
+          `[compliance.html] #inventory-body missing divide-outline-variant class`
+        );
+        for (const r of tableDividerAudit.rows) {
+          assert(
+            r.borderTopWidth >= 1 &&
+              r.borderTopColor === "rgb(78, 69, 58)" &&
+              r.borderTopColor !== "rgb(229, 231, 235)",
+            failures,
+            `[compliance.html] #inventory-body row #${r.rowIndex} has invalid divider border: ${JSON.stringify(r)}`
+          );
+        }
+
         // Verify previously exposed decorative icons in ABI isolation & pre-tag checklist carry aria-hidden="true"
         const complianceDecorIcons = await page.evaluate(() => {
           const names = Array.from(document.querySelectorAll('#abi-isolation .material-symbols-outlined'))
@@ -1173,7 +1467,7 @@ async function run() {
   }
 
   console.log(
-    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 SC 1.4.11 non-text contrast failures, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
+    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 SC 1.4.11 non-text contrast failures, 0 horizontal overflow, 0 SC 2.4.11 Shift+Tab header-obscured controls, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
   );
 }
 

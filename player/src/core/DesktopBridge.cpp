@@ -61,11 +61,18 @@ int DesktopBridge::computePixmapCacheLimitKiB(double dpr) {
 int DesktopBridge::configurePixmapCacheLimit(double dpr) {
     const int limitKiB = computePixmapCacheLimitKiB(dpr);
     QPixmapCache::setCacheLimit(limitKiB);
+    if (qEnvironmentVariableIsEmpty("QML_PIXMAP_CACHE_SIZE")) {
+        const qint64 limitBytes = static_cast<qint64>(limitKiB) * 1024;
+        qputenv("QML_PIXMAP_CACHE_SIZE", QByteArray::number(limitBytes));
+    }
     return limitKiB;
 }
 
 void DesktopBridge::trimPixmapCache() {
     QPixmapCache::clear();
+    if (m_window) {
+        m_window->releaseResources();
+    }
 }
 
 QString DesktopBridge::fileRevision(const QString &path) {

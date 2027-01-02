@@ -47,7 +47,7 @@
           </button>
         </div>
       </div>
-      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1">
+      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1 max-h-[calc(100vh-5.5rem)] overflow-y-auto">
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="index.html">Overview</a>
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="downloads.html">Downloads</a>
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="architecture.html">Architecture</a>
@@ -68,8 +68,8 @@
           Auditable provenance and copyleft boundary specification for LumaCinema. While first-party C++23 and Rust <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">luma-hub</code> source code is MIT-licensed, every distributed binary artifact links or bundles upstream copyleft and permissive media libraries across 3 <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">x86_64</code> distribution channels.
         </p>
       </div>
-      <div class="rounded-xl bg-hdr-gold/10 border border-hdr-gold/30 p-5 darkroom-shadow flex flex-col sm:flex-row items-start gap-4">
-        <div class="w-9 h-9 rounded-lg bg-hdr-gold/15 border border-hdr-gold/35 flex items-center justify-center text-hdr-gold shrink-0 mt-0.5">
+      <div class="bento-tile bg-hdr-gold/10 border border-hdr-gold/30 p-5 flex flex-col sm:flex-row items-start gap-4">
+        <div class="w-9 h-9 bento-control bg-hdr-gold/15 border border-hdr-gold/35 flex items-center justify-center text-hdr-gold shrink-0 mt-0.5">
           <span class="material-symbols-outlined text-[20px]" aria-hidden="true">gavel</span>
         </div>
         <div class="space-y-1.5">
@@ -107,7 +107,7 @@
                 <th scope="col" class="py-3.5 px-5 font-mono text-[11px] text-ink-tertiary uppercase tracking-wider">Compliance Obligation</th>
               </tr>
             </thead>
-            <tbody class="divide-y hairline-divider" id="inventory-body">
+            <tbody class="divide-y divide-outline-variant" id="inventory-body">
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="mit">
                 <td class="py-3.5 px-5 font-medium text-ink-primary">LumaCinema (First-Party)</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-status-emerald/10 text-status-emerald border border-status-emerald/25">MIT</span></td>
@@ -207,9 +207,9 @@
             <h3 class="font-serif text-[20px] text-ink-primary">Zero Native DT_NEEDED</h3>
             <p class="text-[13px] text-ink-secondary">Verified without <code class="font-mono text-[11px]">libplacebo-dev</code>, <code class="font-mono text-[11px]">libav*-dev</code>, or <code class="font-mono text-[11px]">libass-dev</code> installed via <code class="font-mono text-[11px]">stage-ubuntu-libmpv.sh</code>.</p>
           </div>
-          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
+          <div class="bento-control bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <code tabindex="0" role="region" aria-label="Native-off ELF DT_NEEDED check command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded tabular-nums">readelf -d luma-cinema | grep -E 'avcodec|placebo'</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="native-off ELF DT_NEEDED check command" aria-label="Copy native-off ELF DT_NEEDED check command" title="Copy native-off ELF DT_NEEDED check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="native-off ELF DT_NEEDED check command" aria-label="Copy native-off ELF DT_NEEDED check command" title="Copy native-off ELF DT_NEEDED check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
@@ -218,9 +218,9 @@
             <h3 class="font-serif text-[20px] text-ink-primary">2-Symbol Export Check</h3>
             <p class="text-[13px] text-ink-secondary">Confirms <code class="font-mono text-[11px] text-ink-primary">libluma-placebo-libav.so.1</code> exports only <code class="font-mono text-[11px]">pl_map_avframe_ex</code> and <code class="font-mono text-[11px]">pl_unmap_avframe</code>.</p>
           </div>
-          <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
+          <div class="bento-control bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <code tabindex="0" role="region" aria-label="2-symbol export check command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded tabular-nums">nm -D --defined-only libluma-placebo-libav.so.1</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy 2-symbol export check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy 2-symbol export check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
