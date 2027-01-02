@@ -48,6 +48,7 @@
 #include <QLocalSocket>
 #include <QPixmapCache>
 #include <QProcess>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -474,22 +475,103 @@ void testRoundedImageProviderBoundsAndScaledClipRect() {
     const QRgb p3Center = p3Out.pixel(100, 150);
     expect(qGreen(p3Center) > 160 && qRed(p3Center) < 120,
            "RoundedImageProvider Display P3 conversion preserves green center region");
+
+    // 5. Zero-radius fast path returns exact output parity for sRGB and Display P3 without QPainter pass.
+    const QString exactPath = tmp.filePath(QStringLiteral("exact_zero_radius.png"));
+    QImage exactSrc(200, 300, QImage::Format_ARGB32);
+    exactSrc.fill(QColor(210, 45, 30));
+    {
+        QPainter p(&exactSrc);
+        p.fillRect(QRect(40, 60, 120, 180), QColor(30, 195, 70));
+    }
+    exactSrc.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    expect(exactSrc.save(exactPath), "Saved exact-size test image for zero-radius fast path");
+    const QString encExact = QString::fromLatin1(QUrl::toPercentEncoding(exactPath));
+
+    provider.setTargetDisplayP3(false);
+    QSize zeroSrgbSize;
+    const QImage zeroSrgb = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-0"),
+        &zeroSrgbSize,
+        QSize(200, 300));
+    expect(!zeroSrgb.isNull()
+               && zeroSrgb.size() == QSize(200, 300)
+               && zeroSrgbSize == QSize(200, 300),
+           "RoundedImageProvider zero-radius fast path returns exact dimensions for sRGB");
+    expect(zeroSrgb.pixel(0, 0) == exactSrc.pixel(0, 0)
+               && zeroSrgb.pixel(100, 150) == exactSrc.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path preserves exact sRGB corner and center pixels");
+
+    provider.setTargetDisplayP3(true);
+    QSize zeroP3Size;
+    const QImage zeroP3 = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-1"),
+        &zeroP3Size,
+        QSize(200, 300));
+    QImage expectedP3 = exactSrc;
+    expectedP3.convertToColorSpace(QColorSpace(QColorSpace::DisplayP3));
+    expect(!zeroP3.isNull()
+               && zeroP3.size() == QSize(200, 300)
+               && zeroP3Size == QSize(200, 300)
+               && zeroP3.colorSpace() == QColorSpace(QColorSpace::DisplayP3),
+           "RoundedImageProvider zero-radius fast path converts to Display P3 color space");
+    expect(zeroP3.pixel(0, 0) == expectedP3.pixel(0, 0)
+               && zeroP3.pixel(100, 150) == expectedP3.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path matches Display P3 converted pixels");
+
+    // Zero-radius with center-crop still falls back to QPainter crop path cleanly.
+    provider.setTargetDisplayP3(false);
+    QSize zeroCroppedSize;
+    const QImage zeroCropped = provider.requestImage(
+        QStringLiteral("0/200x300/") + encWide + QStringLiteral("?v=2-2"),
+        &zeroCroppedSize,
+        QSize(200, 300));
+    expect(!zeroCropped.isNull()
+               && zeroCropped.size() == QSize(200, 300)
+               && zeroCroppedSize == QSize(200, 300)
+               && qAlpha(zeroCropped.pixel(0, 0)) == 255
+               && qGreen(zeroCropped.pixel(100, 150)) > 180,
+           "RoundedImageProvider zero-radius center-crop retains opaque corners and green center band");
 }
 
 void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
-    // 1. Bounded QPixmapCache limit scaled by DPR (32-64 MiB in KiB)
+    struct EnvRestoreGuard {
+        bool hadValue = qEnvironmentVariableIsSet("QML_PIXMAP_CACHE_SIZE");
+        QByteArray originalValue = qgetenv("QML_PIXMAP_CACHE_SIZE");
+        ~EnvRestoreGuard() {
+            if (hadValue) {
+                qputenv("QML_PIXMAP_CACHE_SIZE", originalValue);
+            } else {
+                qunsetenv("QML_PIXMAP_CACHE_SIZE");
+            }
+        }
+    } envGuard;
+
+    // 1. Bounded QPixmapCache & QML_PIXMAP_CACHE_SIZE limit scaled by DPR (32-64 MiB)
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.0) == 32 * 1024
-               && QPixmapCache::cacheLimit() == 32 * 1024,
-           "QPixmapCache limit at DPR 1.0 is bounded to 32 MiB (32768 KiB)");
+               && QPixmapCache::cacheLimit() == 32 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(32LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.0 are bounded to 32 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.5) == 48 * 1024
-               && QPixmapCache::cacheLimit() == 48 * 1024,
-           "QPixmapCache limit at DPR 1.5 is bounded to 48 MiB (49152 KiB)");
+               && QPixmapCache::cacheLimit() == 48 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(48LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.5 are bounded to 48 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(2.0) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit at DPR 2.0 is bounded to 64 MiB (65536 KiB)");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(64LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 2.0 are bounded to 64 MiB");
+
+    // Existing user-provided QML_PIXMAP_CACHE_SIZE must not be overridden.
+    qputenv("QML_PIXMAP_CACHE_SIZE", "12345678");
     expect(DesktopBridge::configurePixmapCacheLimit(3.5) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit clamps high DPR to 64 MiB ceiling");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray("12345678"),
+           "QPixmapCache clamps high DPR to 64 MiB while preserving user QML_PIXMAP_CACHE_SIZE");
 
     // 2. Non-blocking DesktopBridge::fileRevision + async update notification
     QTemporaryDir tmp;
@@ -554,6 +636,16 @@ void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
            "DesktopBridge fileRevisionChanged carries updated path and mtime-size token");
     expect(bridge.fileRevision(artPath) == lastChangedRev,
            "DesktopBridge::fileRevision immediately returns updated token from cache");
+
+    // 3. trimPixmapCache() is safe with no attached window, with an attached QQuickWindow, and after window destruction.
+    bridge.trimPixmapCache();
+    {
+        QQuickWindow testWin;
+        bridge.setWindow(&testWin);
+        bridge.trimPixmapCache();
+    }
+    bridge.trimPixmapCache();
+    expect(true, "DesktopBridge::trimPixmapCache succeeds without window, with QQuickWindow, and after window teardown");
 }
 
 void testMediaHelpersShadersAndSubtitles() {
@@ -6451,7 +6543,10 @@ void testMpvIpcTransportLinearReadCursorAndFraming() {
 } // namespace
 
 int main(int argc, char *argv[]) {
-    QCoreApplication app(argc, argv);
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QGuiApplication app(argc, argv);
     testUrlSanitizer();
     testSafeDispatch();
     testHwDecRouter();
