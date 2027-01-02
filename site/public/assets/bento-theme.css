@@ -20,6 +20,7 @@
   --gold-accent: #c5a16b;
   --on-primary-fixed: #15110a;
   --outline-variant: #4e453a;
+  --outline-control: #827868;
 
   /* WCAG 2.2 AA foreground ink tokens (>= 4.5:1 across all matte darkroom surfaces) */
   --ink-primary: #f3f2ef;
@@ -74,6 +75,11 @@ main[id] {
   border: 1px solid var(--outline-variant);
   box-shadow: 0 12px 32px rgba(0, 0, 0, 0.47);
   transition: transform 200ms cubic-bezier(0.2, 0, 0, 1), opacity 200ms ease;
+}
+
+a.bento-tile,
+button.bento-tile {
+  border-color: var(--outline-control);
 }
 
 .bento-control {
