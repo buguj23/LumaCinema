@@ -48,17 +48,16 @@ Item {
                 }
             }
             // 3. Fall back to library item ambient accentColor (synthesizes a rich darkroom tonal ramp)
-            let lib = Hub.allLibraryItems || Hub.libraryItems || []
-            for (let j = 0; j < lib.length; ++j) {
-                if (lib[j] && lib[j].path === cur && lib[j].accentColor && /^#[0-9a-fA-F]{6}$/.test(lib[j].accentColor)) {
-                    let c = Qt.color(lib[j].accentColor)
-                    return [
-                        Qt.darker(c, 1.55).toString(),
-                        c.toString(),
-                        Qt.lighter(c, 1.25).toString(),
-                        Qt.darker(c, 1.25).toString()
-                    ]
-                }
+            let _libRev = Hub.libraryRevision
+            let matched = Hub.lookupLibraryItem(cur)
+            if (matched && matched.accentColor && /^#[0-9a-fA-F]{6}$/.test(matched.accentColor)) {
+                let c = Qt.color(matched.accentColor)
+                return [
+                    Qt.darker(c, 1.55).toString(),
+                    c.toString(),
+                    Qt.lighter(c, 1.25).toString(),
+                    Qt.darker(c, 1.25).toString()
+                ]
             }
         }
         return []

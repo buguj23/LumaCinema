@@ -53,9 +53,13 @@ public:
 
     void setRawItems(const QVariantList &rawItems);
     void appendRawItems(const QVariantList &rawItems);
-    void patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse);
-    void patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue);
-    void patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed);
+    const QVariantList &rawItems() const { return m_rawItems; }
+    int rawCount() const { return static_cast<int>(m_rawItems.size()); }
+    QVariantMap rawItemByPath(const QString &path) const;
+    QVariantList rawPaths() const;
+    bool patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse);
+    bool patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue);
+    bool patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed);
     int patchArtworkBatch(const QVariantList &patches);
 
     Q_INVOKABLE QVariantMap itemAt(int row) const;
@@ -80,7 +84,7 @@ private:
     void rebuildRawPathIndex();
     void rebuildDisplayPathIndex();
     void indexDisplayRow(int row);
-    void removePaths(const QSet<QString> &paths);
+    bool removePaths(const QSet<QString> &paths);
     static QVariantList buildGrouped(const QVariantList &raw,
                                      bool groupSeries,
                                      QHash<QString, QList<std::pair<int, int>>> *groupIndexOut = nullptr);

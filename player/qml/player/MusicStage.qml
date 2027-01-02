@@ -46,12 +46,10 @@ Item {
 
     readonly property var matchedLibraryItem: {
         var cur = Player.currentPath || ""
-        var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
-        if (cur.length === 0 || !catalog) return null
-        for (let i = 0; i < catalog.length; ++i) {
-            if (catalog[i].path === cur) return catalog[i]
-        }
-        return null
+        var _libRev = Hub.libraryRevision
+        if (cur.length === 0) return null
+        var item = Hub.lookupLibraryItem(cur)
+        return (item && item.path) ? item : null
     }
     readonly property string albumArtUrl: {
         if (matchedLibraryItem && matchedLibraryItem.posterPath && matchedLibraryItem.posterPath.length > 0) {

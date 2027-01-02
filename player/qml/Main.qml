@@ -29,7 +29,13 @@ Window {
     property bool nativeWindowFrame: false
     property bool isFullscreen: win.visibility === Window.FullScreen
     readonly property bool backgroundIdle: !win.visible || win.visibility === Window.Minimized || !win.active
-    onBackgroundIdleChanged: Hub.setBackgroundIdle(backgroundIdle)
+    onBackgroundIdleChanged: {
+        if (backgroundIdle) lastHistoryRefreshMs = 0
+        Hub.setBackgroundIdle(backgroundIdle)
+        if (!backgroundIdle && Hub.connected) {
+            syncRouteData(currentRoute)
+        }
+    }
     readonly property bool framelessRounded: !win.nativeWindowFrame && !win.isFullscreen && win.visibility !== Window.Maximized
     readonly property real windowCornerRadius: win.framelessRounded ? 12 : 0
 
@@ -53,13 +59,20 @@ Window {
                 && route !== "servers" && route !== "iptv" && route !== "settings") {
             return
         }
+        let prev = warmSecondaryRoutes
         let next = [route]
-        for (let i = 0; i < warmSecondaryRoutes.length; ++i) {
-            if (warmSecondaryRoutes[i] !== route && next.length < 2) {
-                next.push(warmSecondaryRoutes[i])
+        for (let i = 0; i < prev.length; ++i) {
+            if (prev[i] !== route && next.length < 2) {
+                next.push(prev[i])
             }
         }
         warmSecondaryRoutes = next
+        for (let j = 0; j < prev.length; ++j) {
+            if (next.indexOf(prev[j]) < 0) {
+                if (prev[j] === "history") lastHistoryRefreshMs = 0
+                Hub.evictRouteCache(prev[j])
+            }
+        }
     }
 
     function isRouteWarm(route) {
@@ -88,6 +101,7 @@ Window {
             const qSync = Hub.historyQuery === savedHistorySearchFilter.trim()
                      && Hub.historyStatusFilter === savedHistoryStatusFilter
             const fresh = lastHistoryRefreshMs > 0 && (nowMs - lastHistoryRefreshMs) < 5000 && qSync
+                       && Hub.historyItems && Hub.historyItems.length > 0
             if (!fresh) {
                 lastHistoryRefreshMs = nowMs
                 Hub.refreshHistory(savedHistorySearchFilter, savedHistoryStatusFilter)
@@ -536,8 +550,9 @@ Window {
             }
             if (route.indexOf("tickets:forge") === 0) {
                 let sub = route.split(":")[2] || ""
-                let lib = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
-                let first = (lib && lib.length > 0) ? lib[0] : null
+                let first = (Hub.libraryModel && Hub.libraryModel.count > 0)
+                            ? Hub.libraryModel.itemAt(0)
+                            : ((Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems[0] : null)
                 let fp = first ? (first.path || "") : (Player.currentPath || "")
                 let ft = first ? (first.title || "未命名影片") : (Player.mediaTitle || "未命名影片")
                 win.openTicketForge(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
@@ -601,10 +616,12 @@ Window {
                     let lv = figmaLibLoader.item
                     if (!lv) return
                     if (route === "detail") {
-                        let list = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
-                        if (list && list.length > 0) {
+                        let firstDetail = (Hub.libraryModel && Hub.libraryModel.count > 0)
+                                          ? Hub.libraryModel.itemAt(0)
+                                          : ((Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems[0] : null)
+                        if (firstDetail && firstDetail.path) {
                             lv.detailWarmed = true
-                            lv.selectedDetail = list[0]
+                            lv.selectedDetail = firstDetail
                         }
                     } else {
                         lv.openFilmStoryboardStage(0, 0)

@@ -53,8 +53,14 @@ Item {
         if (q.length > 0 && Hub && Hub.searchResults && Hub.searchResults.length > 0) {
             return Hub.searchResults.slice(0, 8)
         }
-        var catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
-        if (q.length === 0) return catalog.slice(0, 4)
+        var _libRev = Hub.libraryRevision
+        if (q.length === 0) {
+            var head = Hub.libraryModel ? Hub.libraryModel.displayItems(0, 4) : []
+            return head.length > 0 ? head : (Hub.allLibraryItems ? Hub.allLibraryItems.slice(0, 4) : [])
+        }
+        var catalog = (Hub.libraryModel && Hub.libraryModel.count > 0)
+                      ? Hub.libraryModel.displayItems(0, 40)
+                      : (Hub.allLibraryItems || [])
         var out = []
         for (let i = 0; i < catalog.length && out.length < 6; ++i) {
             let it = catalog[i]

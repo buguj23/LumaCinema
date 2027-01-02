@@ -24,6 +24,8 @@ Item {
             property int btnClicks: 0
             property string segValue: "all"
             property var warmSecondaryRoutes: []
+            property var evictedRoutes: []
+            property int historyCacheCount: 0
             property int historySyncCalls: 0
             property double lastHistoryRefreshMs: 0
             property string savedHistoryStatus: "all"
@@ -45,11 +47,25 @@ Item {
                         && route !== "servers" && route !== "iptv" && route !== "settings") {
                     return
                 }
+                var prev = warmSecondaryRoutes
                 var next = [route]
-                for (var i = 0; i < warmSecondaryRoutes.length; ++i) {
-                    if (warmSecondaryRoutes[i] !== route && next.length < 2) {
-                        next.push(warmSecondaryRoutes[i])
+                for (var i = 0; i < prev.length; ++i) {
+                    if (prev[i] !== route && next.length < 2) {
+                        next.push(prev[i])
                     }
+                }
+                var newlyEvicted = []
+                for (var j = 0; j < prev.length; ++j) {
+                    if (next.indexOf(prev[j]) < 0) {
+                        newlyEvicted.push(prev[j])
+                        if (prev[j] === "history") {
+                            lastHistoryRefreshMs = 0
+                            historyCacheCount = 0
+                        }
+                    }
+                }
+                if (newlyEvicted.length > 0) {
+                    evictedRoutes = evictedRoutes.concat(newlyEvicted)
                 }
                 warmSecondaryRoutes = next
             }
@@ -61,8 +77,9 @@ Item {
                 touchWarmRoute(route)
                 if (route === "history") {
                     var nowMs = Date.now()
-                    if (!(lastHistoryRefreshMs > 0 && (nowMs - lastHistoryRefreshMs) < 5000)) {
+                    if (!(lastHistoryRefreshMs > 0 && historyCacheCount > 0 && (nowMs - lastHistoryRefreshMs) < 5000)) {
                         lastHistoryRefreshMs = nowMs
+                        historyCacheCount = 3
                         historySyncCalls++
                     }
                 }
@@ -231,6 +248,26 @@ Item {
             compare(s.isRouteWarm("tickets"), true)
             compare(s.isRouteWarm("favorites"), true)
             compare(s.isRouteWarm("history"), false)
+        }
+
+        function test_route_cache_eviction_and_history_refetch_on_revisit() {
+            const s = createTemporaryObject(shellHarnessComp, host)
+            s.switchRoute("history")
+            compare(s.historySyncCalls, 1)
+            compare(s.historyCacheCount, 3)
+
+            // Evict history by visiting two other secondary routes
+            s.switchRoute("favorites")
+            s.switchRoute("tickets")
+            compare(s.evictedRoutes, ["history"])
+            compare(s.lastHistoryRefreshMs, 0)
+            compare(s.historyCacheCount, 0)
+
+            // Immediately revisiting history within the 5s window must re-fetch because its cache was evicted
+            s.switchRoute("history")
+            compare(s.historySyncCalls, 2)
+            compare(s.historyCacheCount, 3)
+            compare(s.evictedRoutes, ["history", "favorites"])
         }
     }
 }

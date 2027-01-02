@@ -337,7 +337,7 @@ Item {
 
     // P3-06: Hero carousel only needs a tiny head slice (<=20 items), not a 600-item QVariantMap copy on every count change.
     readonly property var displayItems: {
-        var _dep1 = Hub.libraryItems
+        var _dep1 = Hub.libraryRevision
         var _dep2 = Hub.libraryModel.count
         var _dep3 = Hub.libraryModel.groupSeries
         var _dep4 = Hub.libraryModel.sortBy
@@ -1577,7 +1577,7 @@ Item {
 
                             // Visible Dialogue Subtitle FTS5 Indexer Trigger (makes 台词瞬移 directly discoverable!)
                             IconButton {
-                                visible: Hub.libraryItems.length > 0
+                                visible: Hub.libraryLoadedCount > 0
                                 iconName: "subtitles"
                                 label: "台词索引"
                                 compact: true; buttonHeight: 28; outlined: true
@@ -1592,8 +1592,8 @@ Item {
                                 iconName: Hub.scanning ? "refresh" : "folder-open"
                                 label: Hub.scanning ? "扫描中…" : "扫描目录"
                                 compact: true; buttonHeight: 28
-                                accentFilled: libView.scanBarOpen || Hub.libraryItems.length === 0
-                                outlined: !(libView.scanBarOpen || Hub.libraryItems.length === 0)
+                                accentFilled: libView.scanBarOpen || Hub.libraryLoadedCount === 0
+                                outlined: !(libView.scanBarOpen || Hub.libraryLoadedCount === 0)
                                 anchors.verticalCenter: parent.verticalCenter
                                 onClicked: libView.scanBarOpen = !libView.scanBarOpen
                             }
@@ -1670,7 +1670,7 @@ Item {
 
                 // Empty library state
                 Rectangle {
-                    visible: Hub.libraryItems.length === 0
+                    visible: Hub.libraryLoadedCount === 0
                     width: parent.width; height: 148; radius: Theme.radiusCard
                     color: Theme.bgRaised; border.width: 1; border.color: Theme.borderSubtle
                     Column {
