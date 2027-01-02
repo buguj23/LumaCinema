@@ -413,6 +413,8 @@ void MpvPlayerController::drainMpvEvents() {
                 applyInterpolationMode();
             }
             syncTimers();
+            m_forceNextPositionEmit = true;
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
             emit mediaStateChanged();
             nativeFallbackFileLoaded();
             break;
@@ -421,16 +423,24 @@ void MpvPlayerController::drainMpvEvents() {
         case MPV_EVENT_PLAYBACK_RESTART: {
             if (m_native && m_native->pauseAfterFallbackSeek
                 && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+                const bool shouldPause =
+                    m_native->desiredPaused
+                    && m_native->pauseAfterFallbackSeekGeneration == m_session.generation();
                 m_native->pauseAfterFallbackSeek = false;
-                int pause = 1;
-                mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
-                m_paused = true;
-                m_session.setPhase(PlaybackSession::Phase::Paused);
+                m_native->pauseAfterFallbackSeekGeneration = 0;
+                if (shouldPause) {
+                    int pause = 1;
+                    mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
+                    m_paused = true;
+                    m_session.setPhase(PlaybackSession::Phase::Paused);
+                }
             }
             if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && m_seekPending) {
                 m_seekPending = false;
                 if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
                 emit seekPendingChanged();
+                m_forceNextPositionEmit = true;
+                flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
             }
             refreshMediaInfo();
             refreshTracksAndChapters();
@@ -472,6 +482,7 @@ void MpvPlayerController::drainMpvEvents() {
                 }
                 m_eofReached = true;
                 m_session.setPhase(PlaybackSession::Phase::Ended);
+                flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
                 syncTimers();
                 emit playbackStateChanged();
                 if (!m_eofReported) {
@@ -530,6 +541,9 @@ void MpvPlayerController::drainMpvEvents() {
                     m_session.setPhase(m_paused ? PlaybackSession::Phase::Paused
                                                 : PlaybackSession::Phase::Playing);
                 }
+                if (m_paused) {
+                    flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
+                }
                 if (!m_paused && m_alsaDetachedForPause) {
                     reattachAudioAfterPauseRelease();
                 }
@@ -538,13 +552,12 @@ void MpvPlayerController::drainMpvEvents() {
                 break;
             case 2: {
                 const double rawPos = *static_cast<double *>(prop->data);
+                double nextPos = rawPos;
                 if (isBoundedClipActive()) {
                     const double relPos = std::max(0.0, rawPos - activeClipStartSec());
-                    m_position = (m_duration > 0.0) ? std::min(relPos, m_duration) : relPos;
-                } else {
-                    m_position = rawPos;
+                    nextPos = (m_duration > 0.0) ? std::min(relPos, m_duration) : relPos;
                 }
-                emit positionChanged();
+                applyPositionUpdate(nextPos, /*forceEmitPosition=*/false, /*forceEmitSeconds=*/false);
                 updateCurrentLyricIndex();
                 break;
             }
@@ -1299,7 +1312,6 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.codec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
     rep.video.pixFmt = m_mediaInfo.value(QStringLiteral("pixelFormat")).toString();
     rep.video.bitDepth = buildCurrentVideoStreamSpec().bitDepth;
-    rep.video.shaderExtensionId = m_selectedShaderExtension;
     rep.video.hdrFormat = m_hdrFormatTag;
     rep.video.decodedFrames = decodedFrameCount();
     rep.video.renderedFrames = (m_directHdrActive && m_directLauncher)
@@ -1439,10 +1451,6 @@ void MpvPlayerController::reportLowVramWarning(const QString &msg) {
     qWarning().noquote() << "[LumaCinema LowVRAM]" << m_lowVramWarning;
     emit lowVramWarningChanged();
     showOsd(m_lowVramWarning);
-}
-
-QVariantMap MpvPlayerController::inspectPipeline() const {
-    return PipelineDiagnostics::serialize(collectDiagnosticsReport()).toVariantMap();
 }
 
 

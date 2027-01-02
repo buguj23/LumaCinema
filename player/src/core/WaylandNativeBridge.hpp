@@ -51,8 +51,6 @@ public:
     void requestPresentationFeedback();
 
     Q_INVOKABLE void setVideoPlaybackActive(bool playing);
-    Q_INVOKABLE void setBlurRegions(const QVariantList &rects);
-    Q_INVOKABLE void clearBlurRegions();
 
 signals:
     void capabilitiesChanged();
@@ -62,7 +60,6 @@ signals:
 private:
     std::unique_ptr<WaylandDisplayAdapter> m_adapter;
     bool m_externalIdleCoordinator = false;
-    bool m_videoPlaying = false;
 };
 
 } // namespace luma

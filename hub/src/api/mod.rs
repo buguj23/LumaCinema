@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -31,6 +31,7 @@ const MAX_SLOW_DIALOGUE_TASKS: usize = 2;
 const MAX_INFLIGHT_PER_CONNECTION: usize = 8;
 const DEFAULT_MAX_CONCURRENT_CONNECTIONS: usize = 256;
 const DEFAULT_CLIENT_IDLE_TIMEOUT_SECS: u64 = 300;
+const DEFAULT_INACTIVITY_RECLAIM_SECS: u64 = 60;
 const RPC_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_LOCAL_M3U_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB local M3U cap
 const MAX_EPG_FEEDS_PER_REFRESH: usize = 16;
@@ -73,8 +74,7 @@ impl Ord for ScoredColorCandidate {
     }
 }
 
-/// Shared top-K Oklab color similarity lookup used by both JSON-RPC `library.similar_color`
-/// and MCP `curate_by_color`.
+/// Shared top-K Oklab color similarity lookup used by JSON-RPC `library.similar_color`.
 ///
 /// Parses the seed color to Oklab once, streams narrow `(id, path, accent_color)` tuples from
 /// the covering index, tracks at most `limit` winners in a bounded `BinaryHeap` (`O(N log K)`
@@ -144,6 +144,15 @@ fn configured_idle_timeout() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn configured_inactivity_reclaim_delay() -> Duration {
+    let secs = std::env::var("LUMA_HUB_INACTIVITY_RECLAIM_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|n| n.clamp(1, 86_400))
+        .unwrap_or(DEFAULT_INACTIVITY_RECLAIM_SECS);
+    Duration::from_secs(secs)
+}
+
 #[cfg(target_env = "gnu")]
 pub(crate) fn trim_glibc_heap() {
     // SAFETY: glibc's malloc_trim(0) is thread-safe and returns freed top-level arena pages to the OS.
@@ -175,12 +184,151 @@ pub(crate) fn reclaim_idle_memory(db: &LibraryDb) -> usize {
     shrunk
 }
 
-#[derive(Clone)]
-pub struct McpRuntimeInfo {
-    pub endpoint: String,
-    pub token_path: String,
-    pub token: String,
-    pub read_only: Arc<AtomicBool>,
+/// Coordinates one-shot RPC-inactivity memory reclamation alongside connection-drain reclamation.
+///
+/// Tracks substantive (non-health) RPC activity with a lock-free atomic generation counter so
+/// periodic `hub.ping` watchdog checks never block or reset idle memory reclamation, while
+/// ensuring `reclaim_idle_memory` runs at most once per idle period (no polling loop and no
+/// redundant reclaim when all clients later disconnect).
+struct IdleReclaimState {
+    activity_gen: AtomicU64,
+    reclaimed_gen: AtomicU64,
+    in_flight: AtomicUsize,
+    pending_timer: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    reclaim_delay: Duration,
+    #[cfg(test)]
+    reclaim_count: Arc<AtomicUsize>,
+}
+
+impl IdleReclaimState {
+    fn new(reclaim_delay: Duration, #[cfg(test)] reclaim_count: Arc<AtomicUsize>) -> Self {
+        Self {
+            // Start at generation 1 so a client that connects, sends only `hub.ping`, and
+            // disconnects still triggers the single-client drain reclaim once.
+            activity_gen: AtomicU64::new(1),
+            reclaimed_gen: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            pending_timer: std::sync::Mutex::new(None),
+            reclaim_delay,
+            #[cfg(test)]
+            reclaim_count,
+        }
+    }
+
+    fn cancel_pending_timer(&self) {
+        let mut guard = self
+            .pending_timer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(handle) = guard.take() {
+            handle.abort();
+        }
+    }
+
+    fn try_claim_reclaim(&self, target_gen: u64) -> bool {
+        let mut prev = self.reclaimed_gen.load(Ordering::Acquire);
+        loop {
+            if prev >= target_gen {
+                return false;
+            }
+            match self.reclaimed_gen.compare_exchange_weak(
+                prev,
+                target_gen,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
+    fn begin_substantive(self: &Arc<Self>, db: LibraryDb) -> SubstantiveActivityGuard {
+        self.in_flight.fetch_add(1, Ordering::AcqRel);
+        self.activity_gen.fetch_add(1, Ordering::AcqRel);
+        self.cancel_pending_timer();
+        SubstantiveActivityGuard {
+            state: Arc::clone(self),
+            db: Some(db),
+        }
+    }
+
+    fn arm_inactivity_timer(self: &Arc<Self>, db: LibraryDb, expected_gen: u64) {
+        let Ok(handle_rt) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = Arc::clone(self);
+        let delay = self.reclaim_delay;
+        let task = handle_rt.spawn(async move {
+            tokio::time::sleep(delay).await;
+            if state.in_flight.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            if state.activity_gen.load(Ordering::Acquire) != expected_gen {
+                return;
+            }
+            if !state.try_claim_reclaim(expected_gen) {
+                return;
+            }
+            let _ = tokio::task::spawn_blocking(move || {
+                reclaim_idle_memory(&db);
+            })
+            .await;
+            #[cfg(test)]
+            state.reclaim_count.fetch_add(1, Ordering::Release);
+        });
+        let mut guard = self
+            .pending_timer
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(prev) = guard.replace(task) {
+            prev.abort();
+        }
+    }
+
+    async fn reclaim_on_drain(&self, db: LibraryDb) {
+        if self.in_flight.load(Ordering::Acquire) != 0 {
+            return;
+        }
+        self.cancel_pending_timer();
+        let current_gen = self.activity_gen.load(Ordering::Acquire);
+        if !self.try_claim_reclaim(current_gen) {
+            return;
+        }
+        let _ = tokio::task::spawn_blocking(move || {
+            reclaim_idle_memory(&db);
+        })
+        .await;
+        #[cfg(test)]
+        self.reclaim_count.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Drop for IdleReclaimState {
+    fn drop(&mut self) {
+        self.cancel_pending_timer();
+    }
+}
+
+struct SubstantiveActivityGuard {
+    state: Arc<IdleReclaimState>,
+    db: Option<LibraryDb>,
+}
+
+impl Drop for SubstantiveActivityGuard {
+    fn drop(&mut self) {
+        let remaining = self
+            .state
+            .in_flight
+            .fetch_sub(1, Ordering::AcqRel)
+            .saturating_sub(1);
+        if remaining == 0
+            && let Some(db) = self.db.take()
+        {
+            let expected_gen = self.state.activity_gen.load(Ordering::Acquire);
+            self.state.arm_inactivity_timer(db, expected_gen);
+        }
+    }
 }
 
 async fn read_rpc_line_bounded<R: AsyncBufRead + Unpin>(
@@ -370,17 +518,35 @@ pub async fn run_unix_rpc_server(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
 ) -> std::io::Result<()> {
-    run_unix_rpc_server_with_ready(sock_path, db, thumb_dir, mcp_info, None).await
+    run_unix_rpc_server_with_ready(sock_path, db, thumb_dir, None).await
 }
 
 pub async fn run_unix_rpc_server_with_ready(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
     ready_tx: Option<oneshot::Sender<()>>,
+) -> std::io::Result<()> {
+    run_unix_rpc_server_with_reclaim_delay(
+        sock_path,
+        db,
+        thumb_dir,
+        ready_tx,
+        configured_inactivity_reclaim_delay(),
+        #[cfg(test)]
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await
+}
+
+async fn run_unix_rpc_server_with_reclaim_delay(
+    sock_path: PathBuf,
+    db: LibraryDb,
+    thumb_dir: PathBuf,
+    ready_tx: Option<oneshot::Sender<()>>,
+    inactivity_reclaim_delay: Duration,
+    #[cfg(test)] reclaim_count: Arc<AtomicUsize>,
 ) -> std::io::Result<()> {
     let listener = bind_private_unix_socket(&sock_path).await?;
     eprintln!(
@@ -399,6 +565,11 @@ pub async fn run_unix_rpc_server_with_ready(
     let rpc_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC_TASKS));
     let health_sem = Arc::new(Semaphore::new(MAX_HEALTH_RPC_TASKS));
     let slow_dialogue_sem = Arc::new(Semaphore::new(MAX_SLOW_DIALOGUE_TASKS));
+    let reclaim_state = Arc::new(IdleReclaimState::new(
+        inactivity_reclaim_delay,
+        #[cfg(test)]
+        reclaim_count,
+    ));
     loop {
         let (stream, _) = match listener.accept().await {
             Ok(pair) => pair,
@@ -419,40 +590,38 @@ pub async fn run_unix_rpc_server_with_ready(
         let db_clone = db.clone();
         let db_reclaim = db.clone();
         let td_clone = thumb_dir.clone();
-        let mcp_clone = mcp_info.clone();
         let sem_clone = rpc_sem.clone();
         let health_clone = health_sem.clone();
         let slow_clone = slow_dialogue_sem.clone();
         let active_clone = active_conns.clone();
+        let reclaim_clone = reclaim_state.clone();
         tokio::spawn(async move {
             let _ = handle_client(
                 stream,
                 db_clone,
                 td_clone,
-                mcp_clone,
                 sem_clone,
                 health_clone,
                 slow_clone,
                 idle_timeout,
+                reclaim_clone.clone(),
             )
             .await;
             drop(conn_permit);
             let rem = active_clone
                 .fetch_sub(1, Ordering::AcqRel)
                 .saturating_sub(1);
-            // Reclaim idle SQLite page caches and glibc heap pages once all clients drain.
+            // Reclaim idle SQLite page caches and glibc heap pages once all clients drain,
+            // skipping redundant runs if inactivity reclamation already ran since the last RPC.
             if rem == 0 {
-                let _ = tokio::task::spawn_blocking(move || {
-                    reclaim_idle_memory(&db_reclaim);
-                })
-                .await;
+                reclaim_clone.reclaim_on_drain(db_reclaim).await;
             }
         });
     }
 }
 
 fn is_health_fast_lane_method(method: &str) -> bool {
-    matches!(method, "hub.ping" | "library.thumb_status" | "hub.mcp_info")
+    matches!(method, "hub.ping" | "library.thumb_status")
 }
 
 fn is_slow_dialogue_request(method: &str, params: &Value) -> bool {
@@ -512,11 +681,11 @@ async fn handle_client(
     stream: UnixStream,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
     rpc_sem: Arc<Semaphore>,
     health_sem: Arc<Semaphore>,
     slow_dialogue_sem: Arc<Semaphore>,
     idle_timeout: Duration,
+    reclaim_state: Arc<IdleReclaimState>,
 ) -> std::io::Result<()> {
     let (read_half, write_half) = stream.into_split();
     let writer = Arc::new(tokio::sync::Mutex::new(write_half));
@@ -524,7 +693,7 @@ async fn handle_client(
     let mut reader = BufReader::new(read_half);
 
     // Concurrent multiplexed JSON-RPC over a single persistent Unix socket:
-    // - Health checks (hub.ping / thumb_status / mcp_info) run on an isolated fast-lane
+    // - Health checks (hub.ping / thumb_status) run on an isolated fast-lane
     //   semaphore and never queue behind slow DB/network work.
     // - Normal RPCs acquire per-connection `conn_sem` FIRST, then acquire global `rpc_sem`
     //   INSIDE the spawned task — eliminating cross-lock global-permit starvation when a
@@ -597,10 +766,9 @@ async fn handle_client(
             };
             let db_c = db.clone();
             let td_c = thumb_dir.clone();
-            let mcp_c = mcp_info.clone();
             let w_c = writer.clone();
             tokio::spawn(async move {
-                let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
+                let resp = dispatch_rpc_value(req_val, &db_c, &td_c).await;
                 drop(h_permit);
                 let out = serialize_rpc_response_bounded(resp, false).await;
                 let write_fut = async {
@@ -622,22 +790,24 @@ async fn handle_client(
         let offload_ser = should_offload_json_serialize(&method);
         let db_c = db.clone();
         let td_c = thumb_dir.clone();
-        let mcp_c = mcp_info.clone();
         let w_c = writer.clone();
         let sem_for_task = if is_slow_dialogue {
             slow_dialogue_sem.clone()
         } else {
             rpc_sem.clone()
         };
+        let activity_guard = reclaim_state.begin_substantive(db_c.clone());
         tokio::spawn(async move {
+            let _activity_guard = activity_guard;
             let Ok(permit) = sem_for_task.acquire_owned().await else {
                 drop(conn_permit);
                 return;
             };
             // Bound only query execution with the global permit; release it BEFORE serializing
             // and writing the response so a slow/non-reading client never starves other clients.
-            let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
+            let resp = dispatch_rpc_value(req_val, &db_c, &td_c).await;
             drop(permit);
+            drop(_activity_guard);
             let out = serialize_rpc_response_bounded(resp, offload_ser).await;
             let write_fut = async {
                 let mut guard = w_c.lock().await;
@@ -652,12 +822,7 @@ async fn handle_client(
 }
 
 #[cfg(test)]
-pub async fn dispatch_rpc(
-    raw: &str,
-    db: &LibraryDb,
-    thumb_dir: &Path,
-    mcp_info: &McpRuntimeInfo,
-) -> Value {
+pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(_) => {
@@ -668,21 +833,15 @@ pub async fn dispatch_rpc(
             });
         }
     };
-    dispatch_rpc_value(req, db, thumb_dir, mcp_info).await
+    dispatch_rpc_value(req, db, thumb_dir).await
 }
 
-async fn dispatch_rpc_value(
-    req: Value,
-    db: &LibraryDb,
-    thumb_dir: &Path,
-    mcp_info: &McpRuntimeInfo,
-) -> Value {
+async fn dispatch_rpc_value(req: Value, db: &LibraryDb, thumb_dir: &Path) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let result_opt = if let Some(r) = system::handle(method, &params, db, thumb_dir, mcp_info).await
-    {
+    let result_opt = if let Some(r) = system::handle(method, &params, db, thumb_dir).await {
         Some(r)
     } else if let Some(r) = library::handle(method, &params, db, thumb_dir).await {
         Some(r)

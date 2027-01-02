@@ -39,6 +39,7 @@
 #endif
 #include <cmath>
 #include <numeric>
+#include <vector>
 
 namespace luma {
 
@@ -218,6 +219,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         if (reason == QLatin1String("eof") && hasMedia()) {
             m_eofReached = true;
             m_session.setPhase(PlaybackSession::Phase::Ended);
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
             syncTimers();
             emit playbackStateChanged();
             if (!m_eofReported) {
@@ -235,6 +237,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     });
     connect(m_directLauncher, &DirectHdrLauncher::pausedChanged, this, [this](bool p) {
         m_paused = p;
+        if (p) {
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
+        }
         emit playbackStateChanged();
         if (p) {
             flushProgress();
@@ -242,11 +247,8 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     });
     connect(m_directLauncher, &DirectHdrLauncher::positionSynced, this, [this](double pos, bool finalSync) {
         if (m_suppressDirectReturn) return;
-        const bool posMoved = std::abs(pos - m_position) >= 0.05;
-        m_position = pos;
-        if (posMoved || finalSync) {
-            emit positionChanged();
-        }
+        applyPositionUpdate(pos, /*forceEmitPosition=*/finalSync, /*forceEmitSeconds=*/finalSync);
+        updateCurrentLyricIndex();
         if (finalSync && !m_directHdrActive && !m_currentPath.isEmpty()) {
             const auto &sessionReq = m_session.request();
             const QString resumeTarget = sessionReq.originalTarget.isEmpty()
@@ -593,17 +595,15 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     }
     if (m_vulkan) {
         connect(m_vulkan, &VulkanTelemetry::telemetryChanged, this, [this]() {
-            const bool nvofNow = probeNvofAvailable();
+            if (!m_vsNvofPluginReady || !m_vulkan || !m_vulkan->initialized()) return;
+            const bool isNv = m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+            const bool nvofNow = isNv && m_vulkan->supportsNvOpticalFlow();
             if (m_nvofAvailable != nvofNow) {
                 m_nvofAvailable = nvofNow;
                 emit enhanceChanged();
             }
         });
     }
-    m_mvtoolsAvailable = probeMvtoolsAvailable();
-    m_rifeAvailable = probeRifeAvailable();
-    m_nvofAvailable = probeNvofAvailable();
-    refreshCustomShaders();
 }
 
 MpvPlayerController::~MpvPlayerController() {
@@ -655,10 +655,11 @@ bool MpvPlayerController::openMedia(const MediaOpenRequest &request) {
     if (request.targetUri.trimmed().isEmpty() || !std::isfinite(request.startPositionSec)
         || request.startPositionSec < 0.0) return false;
     for (const QString &header : request.httpHeaders) {
-        if (header.contains(QLatin1Char('\r')) || header.contains(QLatin1Char('\n'))) return false;
+        for (const QChar ch : header) {
+            const ushort u = ch.unicode();
+            if (u < 0x20 || u == 0x7F) return false;
+        }
     }
-    ensureInitialized();
-    if (!m_mpv) return false;
     setMuted(request.muted);
     if (externalDirectWindowActive()) {
         loadMediaDirectHdr(request.targetUri, request.startPositionSec, request.displayTitle,
@@ -773,11 +774,14 @@ void MpvPlayerController::syncTimers() {
 }
 
 void MpvPlayerController::ensureInitialized() {
+    const bool hadMpv = (m_mpv != nullptr);
     if (!m_mpv) {
         initMpv();
     }
     if (!m_engineActive) {
         m_engineActive = true;
+        emit engineStateChanged();
+    } else if (!hadMpv && m_mpv) {
         emit engineStateChanged();
     }
 }
@@ -835,6 +839,7 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "sub-scale", QByteArray::number(m_subScale, 'f', 2).constData());
     mpv_set_option_string(m_mpv, "sub-pos", QByteArray::number(m_subPos).constData());
     mpv_set_option_string(m_mpv, "replaygain", m_replayGainMode.toUtf8().constData());
+    mpv_set_option_string(m_mpv, "mute", m_muted ? "yes" : "no");
 
     applyHwDecRouting(QString());
 
@@ -944,6 +949,49 @@ void MpvPlayerController::mpvSetStringAsync(const char *prop,
     mpvSetStringAsync(prop, value.toUtf8(), std::move(onReply));
 }
 
+void MpvPlayerController::mpvSetStringListAsync(const char *prop,
+                                                const QStringList &values,
+                                                std::function<void(int)> onReply) {
+    if (!m_mpv || !prop) return;
+    std::vector<QByteArray> utf8Storage;
+    utf8Storage.reserve(static_cast<size_t>(values.size()));
+    for (const QString &v : values) {
+        utf8Storage.push_back(v.toUtf8());
+    }
+    std::vector<mpv_node> items;
+    items.reserve(utf8Storage.size());
+    for (QByteArray &buf : utf8Storage) {
+        mpv_node item{};
+        item.format = MPV_FORMAT_STRING;
+        item.u.string = buf.data();
+        items.push_back(item);
+    }
+    mpv_node_list list{};
+    list.num = static_cast<int>(items.size());
+    list.values = items.empty() ? nullptr : items.data();
+    list.keys = nullptr;
+
+    mpv_node root{};
+    root.format = MPV_FORMAT_NODE_ARRAY;
+    root.u.list = &list;
+
+    if (!m_mpvInitialized) {
+        const int err = mpv_set_option(m_mpv, prop, MPV_FORMAT_NODE, &root);
+        if (onReply) onReply(err);
+        return;
+    }
+    const uint64_t replyId = onReply ? nextAsyncPropertyReplyId() : 0;
+    if (onReply) {
+        m_pendingSetReplies.insert(replyId, std::move(onReply));
+    }
+    const int err = mpv_set_property_async(m_mpv, replyId, prop, MPV_FORMAT_NODE, &root);
+    if (err < 0 && replyId != 0) {
+        if (auto cb = m_pendingSetReplies.take(replyId)) {
+            cb(err);
+        }
+    }
+}
+
 void MpvPlayerController::mpvGetAsync(const char *prop,
                                       int format,
                                       std::function<void(int, const QVariant &)> onReply) {
@@ -1005,7 +1053,6 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
         setRenderContextReady(false);
         return;
     }
-    ensureInitialized();
     if (m_waylandBridge) {
         m_viewportItem->setScanoutFormatHints(m_waylandBridge->waylandCapabilities().dmabufFormats);
     }
@@ -1286,5 +1333,63 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     }
 }
 
+void MpvPlayerController::applyPositionUpdate(double newPos, bool forceEmitPosition, bool forceEmitSeconds) {
+    static constexpr double kPositionEmitDeltaSec = 0.05;
+    static constexpr qint64 kPositionEmitIntervalMs = 50;
+
+    m_position = newPos;
+    const int newSeconds = std::max(0, static_cast<int>(std::floor(std::max(0.0, m_position))));
+    const bool secondsChanged = (newSeconds != m_positionSeconds);
+    if (secondsChanged) {
+        m_positionSeconds = newSeconds;
+    }
+
+    const bool hasPriorEmit = (m_lastEmittedPosition >= 0.0);
+    const bool moved = !hasPriorEmit || !qFuzzyCompare(m_position + 1.0, m_lastEmittedPosition + 1.0);
+    const bool deltaReached = !hasPriorEmit || (std::abs(m_position - m_lastEmittedPosition) >= kPositionEmitDeltaSec);
+    const bool intervalReached = moved && (!m_lastPositionEmitTimer.isValid()
+                                           || m_lastPositionEmitTimer.elapsed() >= kPositionEmitIntervalMs);
+
+    if (forceEmitPosition || m_forceNextPositionEmit || deltaReached || intervalReached) {
+        m_forceNextPositionEmit = false;
+        m_lastEmittedPosition = m_position;
+        m_lastPositionEmitTimer.restart();
+        emit positionChanged();
+    }
+
+    if (secondsChanged || forceEmitSeconds) {
+        emit positionSecondsChanged();
+    }
+}
+
+void MpvPlayerController::flushPositionSignals(bool forceEmitPosition, bool forceEmitSeconds) {
+    applyPositionUpdate(m_position, forceEmitPosition, forceEmitSeconds);
+}
+
+void MpvPlayerController::resetPositionState(double pos, bool emitSignals) {
+    m_position = std::max(0.0, pos);
+    m_positionSeconds = std::max(0, static_cast<int>(std::floor(m_position)));
+    if (emitSignals) {
+        m_forceNextPositionEmit = false;
+        m_lastEmittedPosition = m_position;
+        m_lastPositionEmitTimer.restart();
+        emit positionChanged();
+        emit positionSecondsChanged();
+    } else {
+        m_lastEmittedPosition = -1.0;
+        m_lastPositionEmitTimer.invalidate();
+        m_forceNextPositionEmit = true;
+    }
+}
+
+void MpvPlayerController::feedTimePosForTest(double rawPos) {
+    double nextPos = rawPos;
+    if (isBoundedClipActive()) {
+        const double relPos = std::max(0.0, rawPos - activeClipStartSec());
+        nextPos = (m_duration > 0.0) ? std::min(relPos, m_duration) : relPos;
+    }
+    applyPositionUpdate(nextPos, /*forceEmitPosition=*/false, /*forceEmitSeconds=*/false);
+    updateCurrentLyricIndex();
+}
 
 } // namespace luma

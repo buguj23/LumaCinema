@@ -24,10 +24,6 @@ void HeadlessDisplayAdapter::setVideoContentType(bool isVideo) {
     m_videoContentType = isVideo;
 }
 
-void HeadlessDisplayAdapter::setBlurRegions(const QVariantList &rects) {
-    Q_UNUSED(rects);
-}
-
 void HeadlessDisplayAdapter::requestPresentationFeedback() {
     const auto nowNs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::nanoseconds>(

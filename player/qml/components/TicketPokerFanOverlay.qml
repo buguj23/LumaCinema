@@ -260,19 +260,12 @@ Item {
         }
     }
 
-    // Smooth vinyl rotation + live acoustic oscilloscope repaint ONLY while playing (0% idle CPU!)
+    // Smooth vinyl rotation ONLY while vinyl is playing (0% idle CPU, zero software Canvas repaints!)
     FrameAnimation {
         running: fanOverlay.open && fanOverlay.Window.active && !Theme.reducedMotion
-                 && (fanOverlay.vinylPlaying || fanOverlay.randomPlaying)
+                 && fanOverlay.vinylPlaying
         onTriggered: {
-            if (fanOverlay.vinylPlaying) {
-                fanOverlay.vinylSpinDeg = (fanOverlay.vinylSpinDeg + frameTime * 42.0) % 360.0
-                vinylRingCanvas.requestPaint()
-            }
-            if (fanOverlay.randomPlaying) {
-                fanOverlay.vizPhase += frameTime * 6.0
-                randomEchoCanvas.requestPaint()
-            }
+            fanOverlay.vinylSpinDeg = (fanOverlay.vinylSpinDeg + frameTime * 42.0) % 360.0
         }
     }
 
@@ -548,9 +541,14 @@ Item {
                     border.color: card0.isLifted ? fanOverlay.paperHiEdge : fanOverlay.paperEdge
                     Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
-                    // Stock-Synced Fine Archival Paper Shader Surface
+                    // Stock-Synced Fine Archival Paper Shader Surface (active only on visible lifted card)
                     ShaderEffect {
-                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        anchors.fill: parent
+                        visible: !Theme.reducedMotion && fanOverlay.open && fanOverlay.visible
+                                 && card0.isLifted && card0.opacity > 0.01
+                                 && card0.width > 0 && card0.height > 0
+                                 && (card0.x + card0.width) > 0 && card0.x < pokerFanStage.width
+                        z: 0
                         property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card0.isLifted ? 0.25 : -0.2
                         property real tiltY: card0.isLifted ? -0.15 : 0.1
@@ -755,7 +753,12 @@ Item {
                     Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
-                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        anchors.fill: parent
+                        visible: !Theme.reducedMotion && fanOverlay.open && fanOverlay.visible
+                                 && card1.isLifted && card1.opacity > 0.01
+                                 && card1.width > 0 && card1.height > 0
+                                 && (card1.x + card1.width) > 0 && card1.x < pokerFanStage.width
+                        z: 0
                         property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card1.isLifted ? 0.15 : -0.08
                         property real tiltY: card1.isLifted ? -0.1 : 0.08
@@ -988,7 +991,12 @@ Item {
                     Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
-                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        anchors.fill: parent
+                        visible: !Theme.reducedMotion && fanOverlay.open && fanOverlay.visible
+                                 && card2.isLifted && card2.opacity > 0.01
+                                 && card2.width > 0 && card2.height > 0
+                                 && (card2.x + card2.width) > 0 && card2.x < pokerFanStage.width
+                        z: 0
                         property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card2.isLifted ? -0.15 : 0.08
                         property real tiltY: card2.isLifted ? -0.1 : 0.08
@@ -1044,25 +1052,36 @@ Item {
                             Layout.fillWidth: true; Layout.fillHeight: true
                             readonly property real discSize: Math.min(width - 14, height - 10)
 
-                            // Recessed platter well & live RMS breathing aura ring
-                            Canvas {
-                                id: vinylRingCanvas
+                            // Recessed platter well & live RMS breathing aura ring (native Qt Quick primitives)
+                            Item {
+                                id: vinylRing
                                 anchors.centerIn: parent
                                 width: vinylStage.discSize + 14; height: width
-                                onWidthChanged: requestPaint()
-                                onPaint: {
-                                    var ctx = getContext("2d")
-                                    ctx.clearRect(0, 0, width, height)
-                                    var cx = width * 0.5, cy = height * 0.5
-                                    var r = vinylStage.discSize * 0.5 + 3.5
-                                    var e = fanOverlay.vinylPlaying ? TicketAudio.energyLevel : 0.0
-                                    ctx.fillStyle = fanOverlay.isLightPaper ? "rgba(24,23,20,0.06)" : "rgba(8,8,7,0.55)"
-                                    ctx.beginPath(); ctx.arc(cx, cy, r + 2, 0, Math.PI * 2); ctx.fill()
-                                    ctx.strokeStyle = fanOverlay.vinylPlaying
-                                                      ? ("rgba(200, 165, 102, " + (0.40 + e * 0.55).toFixed(2) + ")")
-                                                      : (fanOverlay.isLightPaper ? "rgba(150,109,50,0.28)" : "rgba(200,165,102,0.22)")
-                                    ctx.lineWidth = 1.0 + e * 1.6
-                                    ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke()
+                                readonly property real energy: fanOverlay.vinylPlaying ? TicketAudio.energyLevel : 0.0
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    width: Math.max(0, vinylStage.discSize + 11)
+                                    height: width
+                                    radius: width * 0.5
+                                    color: fanOverlay.isLightPaper
+                                           ? Qt.rgba(24 / 255, 23 / 255, 20 / 255, 0.06)
+                                           : Qt.rgba(8 / 255, 8 / 255, 7 / 255, 0.55)
+                                }
+
+                                Rectangle {
+                                    anchors.centerIn: parent
+                                    readonly property real ringStroke: 1.0 + vinylRing.energy * 1.6
+                                    width: Math.max(0, vinylStage.discSize + 7 + ringStroke)
+                                    height: width
+                                    radius: width * 0.5
+                                    color: "transparent"
+                                    border.width: ringStroke
+                                    border.color: fanOverlay.vinylPlaying
+                                                  ? Qt.rgba(200 / 255, 165 / 255, 102 / 255, 0.40 + vinylRing.energy * 0.55)
+                                                  : (fanOverlay.isLightPaper
+                                                     ? Qt.rgba(150 / 255, 109 / 255, 50 / 255, 0.28)
+                                                     : Qt.rgba(200 / 255, 165 / 255, 102 / 255, 0.22))
                                 }
                             }
 
@@ -1240,7 +1259,12 @@ Item {
                     Behavior on color { ColorAnimation { duration: Theme.durBase } }
 
                     ShaderEffect {
-                        anchors.fill: parent; visible: !Theme.reducedMotion; z: 0
+                        anchors.fill: parent
+                        visible: !Theme.reducedMotion && fanOverlay.open && fanOverlay.visible
+                                 && card3.isLifted && card3.opacity > 0.01
+                                 && card3.width > 0 && card3.height > 0
+                                 && (card3.x + card3.width) > 0 && card3.x < pokerFanStage.width
+                        z: 0
                         property real materialMode: fanOverlay.stockShaderMode
                         property real tiltX: card3.isLifted ? -0.25 : 0.2
                         property real tiltY: card3.isLifted ? -0.15 : 0.1
@@ -1292,60 +1316,87 @@ Item {
                             border.width: 1; border.color: fanOverlay.paperEdge
                             clip: true
 
-                            Canvas {
-                                id: randomEchoCanvas
+                            // Native GPU-batched 16-Band Studio Level Needles + Peak Caps (zero Canvas repaints)
+                            Item {
+                                id: randomEchoMeter
                                 anchors.fill: parent; anchors.margins: 10; anchors.bottomMargin: 24
-                                onWidthChanged: requestPaint()
-                                onHeightChanged: requestPaint()
-                                Connections {
-                                    target: fanOverlay
-                                    function onLiveMaterialChanged() { randomEchoCanvas.requestPaint(); vinylRingCanvas.requestPaint() }
-                                    function onRandomPlayingChanged() { randomEchoCanvas.requestPaint() }
-                                    function onOpenChanged() { randomEchoCanvas.requestPaint() }
-                                }
-                                Connections {
-                                    target: Theme
-                                    function onReducedMotionChanged() { randomEchoCanvas.requestPaint() }
-                                }
-                                onPaint: {
-                                    var ctx = getContext("2d")
-                                    ctx.clearRect(0, 0, width, height)
-                                    var dark = !fanOverlay.isLightPaper
-                                    var midY = height * 0.5
+                                readonly property bool dark: !fanOverlay.isLightPaper
+                                readonly property var activeBands: (fanOverlay.randomPlaying && TicketAudio.spectrumBands && TicketAudio.spectrumBands.length >= 16)
+                                                                   ? TicketAudio.spectrumBands : []
+                                readonly property color capColor: dark
+                                                                  ? Qt.rgba(200 / 255, 165 / 255, 102 / 255, 0.85)
+                                                                  : Qt.rgba(150 / 255, 109 / 255, 50 / 255, 0.85)
 
-                                    // Precision dB horizontal calibration grid (-6 / 0 / -6)
-                                    ctx.strokeStyle = dark ? "rgba(242,237,228,0.08)" : "rgba(24,23,20,0.08)"
-                                    ctx.lineWidth = 0.8
-                                    for (let gy = 1; gy <= 3; ++gy) {
-                                        let yy = Math.round((height * gy) / 4) + 0.5
-                                        ctx.beginPath(); ctx.moveTo(0, yy); ctx.lineTo(width, yy); ctx.stroke()
-                                    }
-                                    ctx.strokeStyle = dark ? "rgba(200,165,102,0.28)" : "rgba(150,109,50,0.28)"
-                                    ctx.beginPath(); ctx.moveTo(0, Math.round(midY) + 0.5); ctx.lineTo(width, Math.round(midY) + 0.5); ctx.stroke()
+                                // Precision dB horizontal calibration grid (-6 / 0 / -6)
+                                Rectangle {
+                                    x: 0; y: Math.round(parent.height * 0.25)
+                                    width: parent.width; height: 1
+                                    color: randomEchoMeter.dark
+                                           ? Qt.rgba(242 / 255, 237 / 255, 228 / 255, 0.08)
+                                           : Qt.rgba(24 / 255, 23 / 255, 20 / 255, 0.08)
+                                }
+                                Rectangle {
+                                    x: 0; y: Math.round(parent.height * 0.75)
+                                    width: parent.width; height: 1
+                                    color: randomEchoMeter.dark
+                                           ? Qt.rgba(242 / 255, 237 / 255, 228 / 255, 0.08)
+                                           : Qt.rgba(24 / 255, 23 / 255, 20 / 255, 0.08)
+                                }
+                                Rectangle {
+                                    x: 0; y: Math.round(parent.height * 0.5)
+                                    width: parent.width; height: 1
+                                    color: randomEchoMeter.dark
+                                           ? Qt.rgba(200 / 255, 165 / 255, 102 / 255, 0.28)
+                                           : Qt.rgba(150 / 255, 109 / 255, 50 / 255, 0.28)
+                                }
 
-                                    // 16-Band Symmetric Studio Level Needles + Peak Caps
-                                    var bands = (fanOverlay.randomPlaying && TicketAudio.spectrumBands && TicketAudio.spectrumBands.length >= 16)
-                                                ? TicketAudio.spectrumBands : []
-                                    var n = 16
-                                    var step = width / n
-                                    for (let i = 0; i < n; ++i) {
-                                        let idle = 0.16 + 0.22 * Math.abs(Math.sin(i * 0.58 + 0.5)) * (1.0 - Math.abs(i - 7.5) / 10.5)
-                                        let v = bands.length > i ? Number(bands[i]) : idle
-                                        let barH = Math.max(6, v * (height * 0.82))
-                                        let bx = Math.round(i * step + step * 0.30)
-                                        let bw = Math.max(2, Math.round(step * 0.38))
-                                        let isBrass = (i % 3 === 1) || (v > 0.65)
-                                        ctx.fillStyle = fanOverlay.randomPlaying
-                                                        ? (isBrass ? "#c8a566" : (dark ? "#e8e2d6" : "#262420"))
-                                                        : (isBrass
-                                                           ? (dark ? "rgba(200,165,102,0.62)" : "rgba(150,109,50,0.58)")
-                                                           : (dark ? "rgba(242,237,228,0.28)" : "rgba(24,23,20,0.22)"))
-                                        ctx.fillRect(bx, midY - barH * 0.5, bw, barH)
+                                // 16-Band Symmetric Studio Level Needles + Peak Caps
+                                Repeater {
+                                    model: 16
+                                    Item {
+                                        id: bandCol
+                                        required property int index
+                                        readonly property real step: randomEchoMeter.width / 16.0
+                                        readonly property real idleLevel: 0.16 + 0.22 * Math.abs(Math.sin(index * 0.58 + 0.5)) * (1.0 - Math.abs(index - 7.5) / 10.5)
+                                        readonly property real level: (randomEchoMeter.activeBands.length > index)
+                                                                      ? Number(randomEchoMeter.activeBands[index])
+                                                                      : idleLevel
+                                        readonly property real barH: Math.max(6, level * (randomEchoMeter.height * 0.82))
+                                        readonly property bool isBrass: (index % 3 === 1) || (level > 0.65)
+                                        readonly property real barTop: (randomEchoMeter.height - barH) * 0.5
+
+                                        x: Math.round(index * step + step * 0.30)
+                                        y: 0
+                                        width: Math.max(2, Math.round(step * 0.38))
+                                        height: randomEchoMeter.height
+
+                                        Rectangle {
+                                            x: 0
+                                            y: bandCol.barTop
+                                            width: bandCol.width
+                                            height: bandCol.barH
+                                            color: fanOverlay.randomPlaying
+                                                   ? (bandCol.isBrass ? "#c8a566" : (randomEchoMeter.dark ? "#e8e2d6" : "#262420"))
+                                                   : (bandCol.isBrass
+                                                      ? (randomEchoMeter.dark ? Qt.rgba(200 / 255, 165 / 255, 102 / 255, 0.62) : Qt.rgba(150 / 255, 109 / 255, 50 / 255, 0.58))
+                                                      : (randomEchoMeter.dark ? Qt.rgba(242 / 255, 237 / 255, 228 / 255, 0.28) : Qt.rgba(24 / 255, 23 / 255, 20 / 255, 0.22)))
+                                        }
 
                                         // Delicate peak cap dots at top & bottom of each needle
-                                        ctx.fillStyle = dark ? "rgba(200,165,102,0.85)" : "rgba(150,109,50,0.85)"
-                                        ctx.fillRect(bx, midY - barH * 0.5 - 3, bw, 1.5)
-                                        ctx.fillRect(bx, midY + barH * 0.5 + 1.5, bw, 1.5)
+                                        Rectangle {
+                                            x: 0
+                                            y: bandCol.barTop - 3
+                                            width: bandCol.width
+                                            height: 1.5
+                                            color: randomEchoMeter.capColor
+                                        }
+                                        Rectangle {
+                                            x: 0
+                                            y: bandCol.barTop + bandCol.barH + 1.5
+                                            width: bandCol.width
+                                            height: 1.5
+                                            color: randomEchoMeter.capColor
+                                        }
                                     }
                                 }
                             }

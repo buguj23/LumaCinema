@@ -353,6 +353,35 @@ impl LibraryDb {
                 )?;
             }
 
+            if cur_ver < 14 {
+                let mut dirty_iptv: Vec<(i64, String, String)> = Vec::new();
+                if let Ok(mut stmt) = tx.prepare(
+                    "SELECT id, user_agent, referrer FROM iptv_channels WHERE user_agent != '' OR referrer != ''",
+                ) && let Ok(rows) = stmt.query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (id, ua, rf) in rows.flatten() {
+                        let clean_ua = iptv::sanitize_iptv_header_value(&ua);
+                        let clean_rf = iptv::sanitize_iptv_header_value(&rf);
+                        if clean_ua != ua || clean_rf != rf {
+                            dirty_iptv.push((id, clean_ua, clean_rf));
+                        }
+                    }
+                }
+                if !dirty_iptv.is_empty() {
+                    let mut upd = tx.prepare(
+                        "UPDATE iptv_channels SET user_agent = ?2, referrer = ?3 WHERE id = ?1",
+                    )?;
+                    for (id, clean_ua, clean_rf) in dirty_iptv {
+                        upd.execute(params![id, clean_ua, clean_rf])?;
+                    }
+                }
+            }
+
             // Create all media_items indexes AFTER versioned ALTER TABLE migrations so legacy v0.1..v0.4 DBs upgrade cleanly!
             tx.execute_batch(
                 r#"
@@ -604,6 +633,10 @@ impl LibraryDb {
             memory_secrets: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             subtitle_write_tx_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            iptv_channel_write_tx_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            iptv_epg_write_tx_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 }

@@ -71,6 +71,7 @@ Item {
     property string nextEpDismissedForPath: ""
     property real watchedSeconds: 0.0
     property string watchedPath: ""
+    property double watchSegmentStartMs: -1
     property int pausedClockTick: 0
     property string activeAspectGuide: "off"
     property bool suppressNextPauseRipple: false
@@ -94,7 +95,7 @@ Item {
 
     function computeEndingAtLabel(tick) {
         if (!Player.hasMedia || Player.duration <= 30 || Player.isLiveStream) return ""
-        var remSec = Math.max(0, (Player.duration - Player.position) / Math.max(0.25, Player.speed))
+        var remSec = Math.max(0, (Player.duration - Player.positionSeconds) / Math.max(0.25, Player.speed))
         var remMin = Math.max(1, Math.round(remSec / 60))
         var finish = new Date(Date.now() + remSec * 1000)
         var hh = String(finish.getHours()).padStart(2, "0")
@@ -117,8 +118,8 @@ Item {
                                                   && Player.hasNextInQueue
                                                   && Player.autoPlayNext
                                                   && Player.duration > 40
-                                                  && (Player.duration - Player.position) <= 15.0
-                                                  && (Player.duration - Player.position) > 0.4
+                                                  && (Player.duration - Player.positionSeconds) <= 15.0
+                                                  && (Player.duration - Player.positionSeconds) > 0.4
                                                   && nextEpDismissedForPath !== Player.currentPath
                                                   && activeDrawer === ""
 
@@ -150,17 +151,45 @@ Item {
         return parts.join(" · ")
     }
 
-    Timer {
-        id: watchAccumulator
-        interval: 1000
-        repeat: true
-        running: Player.hasMedia && !Player.paused && !Player.eofReached && !Player.isLiveStream
-        onTriggered: {
-            if (Player.currentPath === playerRoot.watchedPath) {
-                playerRoot.watchedSeconds += 1.0
-            }
+    function flushWatchSegment(nowMs) {
+        if (playerRoot.watchSegmentStartMs >= 0) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            playerRoot.watchedSeconds += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+            playerRoot.watchSegmentStartMs = -1
         }
     }
+
+    function syncWatchTracking(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            playerRoot.watchSegmentStartMs = -1
+            playerRoot.watchedPath = Player.currentPath
+            playerRoot.watchedSeconds = 0.0
+        }
+        var active = Player.hasMedia && !Player.paused && !Player.eofReached
+                     && !Player.isLiveStream && Player.currentPath.length > 0
+        if (active) {
+            if (playerRoot.watchSegmentStartMs < 0) {
+                playerRoot.watchSegmentStartMs = (nowMs !== undefined) ? nowMs : Date.now()
+            }
+        } else {
+            playerRoot.flushWatchSegment(nowMs)
+        }
+    }
+
+    function currentWatchedSeconds(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            return 0.0
+        }
+        var total = playerRoot.watchedSeconds
+        if (playerRoot.watchSegmentStartMs >= 0 && Player.hasMedia && !Player.paused
+            && !Player.eofReached && !Player.isLiveStream) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            total += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+        }
+        return total
+    }
+
+    Component.onCompleted: playerRoot.syncWatchTracking()
 
     signal backToLibrary()
     signal toggleFullscreen()
@@ -217,6 +246,31 @@ Item {
         }
     }
 
+    function syncPlaybackAmbient() {
+        const cur = Player.currentPath || ""
+        if (cur.length === 0) {
+            Theme.resetAmbientToDefault()
+            return
+        }
+        const catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
+        if (catalog) {
+            for (let i = 0; i < catalog.length; ++i) {
+                const it = catalog[i]
+                if (it && it.path === cur) {
+                    Theme.setAmbientOrDefault(it.accentColor)
+                    return
+                }
+            }
+        }
+        Theme.resetAmbientToDefault()
+    }
+
+    onForegroundChanged: {
+        if (playerRoot.foreground && Player.currentPath.length > 0) {
+            playerRoot.syncPlaybackAmbient()
+        }
+    }
+
     Connections {
         target: Player
         function onHdrSplashTriggered(tag) {
@@ -226,9 +280,10 @@ Item {
             if (Player.resumedFromSec > 5.0) resumeCueTimer.restart()
         }
         function onMediaStateChanged() {
-            if (Player.currentPath !== playerRoot.watchedPath) {
-                playerRoot.watchedPath = Player.currentPath
-                playerRoot.watchedSeconds = 0.0
+            var pathChanged = (Player.currentPath !== playerRoot.watchedPath)
+            playerRoot.syncWatchTracking()
+            if (pathChanged) {
+                playerRoot.syncPlaybackAmbient()
                 if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
                 }
@@ -237,11 +292,14 @@ Item {
                 playerRoot.ticketCueVisible = false
             }
         }
-        function onPositionChanged() {
+        function onPlaybackStateChanged() {
+            playerRoot.syncWatchTracking()
+        }
+        function onPositionSecondsChanged() {
             var minWatch = Math.min(30.0, Player.duration * 0.5)
             if (!Player.isLiveStream && !Player.isAudioOnly && Player.duration >= 15.0 &&
-                playerRoot.watchedSeconds >= minWatch &&
-                Player.position >= Player.duration * 0.90 &&
+                playerRoot.currentWatchedSeconds() >= minWatch &&
+                Player.positionSeconds >= Player.duration * 0.90 &&
                 Player.currentPath.length > 0 &&
                 Player.currentPath !== playerRoot.ticketCueShownForPath) {
                 playerRoot.ticketCueShownForPath = Player.currentPath
@@ -250,6 +308,9 @@ Item {
             }
         }
         function onPlaybackFinished(path, pos, dur, sourceId) {
+            if (path === playerRoot.watchedPath) {
+                playerRoot.flushWatchSegment()
+            }
             // Only auto-launch the Ticket Forging Ceremony if the viewer genuinely watched the film
             // (never on scrubbing to the final second!) AND not when auto-advancing to the next episode!
             var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
@@ -568,7 +629,7 @@ Item {
         Loader {
             id: videoLoader
             anchors.fill: parent
-            active: Player.engineActive && !Player.externalDirectWindowActive
+            active: (Player.engineActive || Player.videoHoleActive) && !Player.externalDirectWindowActive
             sourceComponent: VideoViewportItem {
                 id: viewport
                 videoHoleMode: Player.videoHoleActive
@@ -656,7 +717,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     anchors.centerIn: parent
@@ -1028,6 +1089,7 @@ Item {
                 }
                 Text {
                     text: {
+                        if (!endingAtPlaque.shown && !endingAtPlaque.visible) return ""
                         var base = playerRoot.computeEndingAtLabel(playerRoot.pausedClockTick)
                         return playerRoot.midnightMode ? ("深夜放映 · " + base) : base
                     }
@@ -1049,7 +1111,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     id: fatalErrCol
@@ -1090,14 +1152,10 @@ Item {
                                 var pos = Math.max(0, Player.position)
                                 Player.clearError()
                                 if (live) {
-                                    let ua = "", ref = ""
-                                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                                        if (Hub.iptvChannels[i].url === p) {
-                                            ua = Hub.iptvChannels[i].userAgent || ""
-                                            ref = Hub.iptvChannels[i].referrer || ""
-                                            break
-                                        }
-                                    }
+                                    let ch = Hub.iptvModel.findByUrl(p)
+                                    if (!ch || !ch.url) ch = Hub.playerIptvModel.findByUrl(p)
+                                    let ua = (ch && ch.userAgent) ? ch.userAgent : ""
+                                    let ref = (ch && ch.referrer) ? ch.referrer : ""
                                     Player.loadLiveChannel(p, t, ua, ref)
                                 } else {
                                     Player.loadMedia(p, pos, t, [], sid, false)
@@ -1285,7 +1343,9 @@ Item {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                 anchors.margins: 12; spacing: 8
                 Text {
-                    text: "即将自动播放下一集 · " + Math.max(1, Math.ceil(Player.duration - Player.position)) + "s"
+                    text: nextEpCard.visible
+                          ? ("即将自动播放下一集 · " + Math.max(1, Math.ceil(Player.duration - Player.positionSeconds)) + "s")
+                          : ""
                     color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
                 }
                 Text {
@@ -1488,7 +1548,8 @@ Item {
         y: Math.min(Math.max(12, playerRoot.contextMenuY), Math.max(12, playerRoot.height - height - 16))
         width: 214
         height: ctxCol.implicitHeight + 16
-        radius: 12
+        motionActive: false
+        radius: Theme.radiusControlLg
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }

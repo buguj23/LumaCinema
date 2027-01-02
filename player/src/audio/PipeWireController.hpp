@@ -134,8 +134,6 @@ public:
     Q_INVOKABLE void setSpectrumActive(bool active);
     Q_INVOKABLE void ensureAudioSubsystemInitialized();
     Q_INVOKABLE void refreshSinks();
-    Q_INVOKABLE bool loadAutoEqText(const QString &autoEqText);
-    Q_INVOKABLE bool loadFirImpulseFile(const QString &wavPath);
     Q_INVOKABLE void clearCustomDsp();
 
     bool audioSubsystemInitialized() const { return m_audioSubsystemInitialized; }

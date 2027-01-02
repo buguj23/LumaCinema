@@ -309,7 +309,9 @@ Rectangle {
                         spacing: 1
                         Text { text: "时间码 · SMPTE"; color: "#8c93a2"; font.family: Theme.fontSans; font.pixelSize: 9 }
                         Text {
-                            text: hud.formatSmpte(Player.position, Player.liveStats.estimatedFps || Player.mediaInfo.fps || 24.0)
+                            text: (hud.visible && hud.viewfinderMode)
+                                  ? hud.formatSmpte(Player.position, Player.liveStats.estimatedFps || Player.mediaInfo.fps || 24.0)
+                                  : ""
                             color: "#f8f4e8"; font.family: Theme.fontMono; font.pixelSize: 15; font.weight: Font.Bold
                         }
                     }

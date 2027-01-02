@@ -1,4 +1,5 @@
 #include "audio/AudioMeterTap.hpp"
+#include "audio/PipeWireInit.hpp"
 
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
@@ -340,7 +341,6 @@ AudioMeterTap::AudioMeterTap(QObject *parent)
     : QObject(parent),
       m_impl(std::make_unique<Impl>()),
       m_emitter(std::make_shared<SafeEmitter<AudioMeterTap>>(this)) {
-    pw_init(nullptr, nullptr);
     m_spectrumBands.reserve(kSpectrumBands);
     for (int i = 0; i < kSpectrumBands; ++i) m_spectrumBands.append(0.0);
     m_channelLevels.reserve(kMaxMeterChannels);
@@ -404,6 +404,7 @@ void AudioMeterTap::evaluateActivation() {
 
 void AudioMeterTap::startLoopAndStream() {
     if (!m_impl || m_impl->loop) return;
+    ensurePipeWireInitialized();
     m_impl->loop = pw_thread_loop_new("luma-audio-meter", nullptr);
     if (!m_impl->loop) return;
     m_impl->context = pw_context_new(pw_thread_loop_get_loop(m_impl->loop), nullptr, 0);
