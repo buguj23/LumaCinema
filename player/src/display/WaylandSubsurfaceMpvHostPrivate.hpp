@@ -30,10 +30,7 @@ struct WaylandSubsurfaceMpvHost::Impl {
     WaylandSubsurfaceMpvHost *owner = nullptr;
     QPointer<WaylandDisplayAdapter> adapter;
     QPointer<QQuickWindow> observedWindow;
-    QMetaObject::Connection winWidthConn;
-    QMetaObject::Connection winHeightConn;
     QMetaObject::Connection winVisibleConn;
-    QMetaObject::Connection winScreenConn;
     QMetaObject::Connection winDestroyedConn;
 
     QTimer *resizeDebounceTimer = nullptr;
@@ -57,6 +54,8 @@ struct WaylandSubsurfaceMpvHost::Impl {
     uint32_t nextConfigureSerial = 1;
     uint32_t lastSentConfigureSerial = 0;
     uint32_t lastAckedConfigureSerial = 0;
+    bool serverClientsDirty = false;
+    uint64_t serverClientFlushCount = 0;
     bool fallbackSocketTaken = false;
     QString listeningSocketName;
 
@@ -158,7 +157,9 @@ struct WaylandSubsurfaceMpvHost::Impl {
 
     wl_display *hostDisplay() const;
     void flushHostDisplay() const;
-    void flushServerClients() const;
+    void markServerClientsDirty();
+    void flushServerClients();
+    void flushServerClientsIfDirty();
     void pumpHostQueue();
 
     uint32_t registerServerGlobal(const wl_interface *iface, uint32_t version,

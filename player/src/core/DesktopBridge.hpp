@@ -23,6 +23,7 @@
 #include <QPointer>
 #include <QQuickItem>
 #include <QQuickItemGrabResult>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QStyleHints>
 #include <QThreadPool>
@@ -41,7 +42,7 @@ namespace luma {
 //     * Native packages: `org.freedesktop.FileManager1.ShowItems` -> `QDesktopServices` fallback
 // - Live system light/dark colorScheme tracking (for `theme: system`)
 // - Non-blocking cached fileRevision() for artwork URL cache keys (async stat off GUI thread)
-// - Bounded QPixmapCache startup sizing & route-transition trimming
+// - Bounded QPixmapCache / QML_PIXMAP_CACHE_SIZE startup sizing & route-transition trimming
 class DesktopBridge : public QObject {
     Q_OBJECT
     QML_SINGLETON
@@ -69,6 +70,10 @@ public:
     void setPortalAdapter(PortalAdapter *portal, bool sandboxed) {
         m_portal = portal;
         m_sandboxed = sandboxed;
+    }
+
+    void setWindow(QQuickWindow *window) {
+        m_window = window;
     }
 
     bool systemDark() const { return m_systemDark; }
@@ -102,16 +107,6 @@ public:
         if (!movies.isEmpty() && QDir(movies).exists()) return movies;
         const QString home = QDir::homePath();
         for (const QString &cand : {QStringLiteral("/视频"), QStringLiteral("/Videos")}) {
-            if (QDir(home + cand).exists()) return home + cand;
-        }
-        return home;
-    }
-
-    Q_INVOKABLE QString picturesDir() const {
-        const QString pics = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
-        if (!pics.isEmpty() && QDir(pics).exists()) return pics;
-        const QString home = QDir::homePath();
-        for (const QString &cand : {QStringLiteral("/图片"), QStringLiteral("/Pictures")}) {
             if (QDir(home + cand).exists()) return home + cand;
         }
         return home;
@@ -259,6 +254,7 @@ private:
     }
 
     QPointer<PortalAdapter> m_portal;
+    QPointer<QQuickWindow> m_window;
     PortalAdapter *m_ownedPortal = nullptr;
     bool m_sandboxed = false;
     bool m_systemDark = false;

@@ -78,6 +78,7 @@ public:
     QSize currentLogicalSize() const;
     uint32_t lastSentConfigureSerial() const;
     uint32_t lastAckedConfigureSerial() const;
+    uint64_t serverClientFlushCount() const;
     QStringList forwardedGlobalNames() const;
     static QStringList supportedForwardedGlobals();
 

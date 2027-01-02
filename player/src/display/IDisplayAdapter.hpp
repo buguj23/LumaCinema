@@ -51,7 +51,6 @@ public:
     virtual bool setIdleInhibit(bool active) = 0;
 
     virtual void setVideoContentType(bool isVideo) = 0;
-    virtual void setBlurRegions(const QVariantList &rects) = 0;
     virtual void requestPresentationFeedback() = 0;
 
     virtual DisplayOutputMetrics outputMetrics() const = 0;

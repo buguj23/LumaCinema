@@ -107,9 +107,21 @@ void WaylandSubsurfaceMpvHost::Impl::flushHostDisplay() const {
     }
 }
 
-void WaylandSubsurfaceMpvHost::Impl::flushServerClients() const {
+void WaylandSubsurfaceMpvHost::Impl::markServerClientsDirty() {
+    serverClientsDirty = true;
+}
+
+void WaylandSubsurfaceMpvHost::Impl::flushServerClients() {
     if (serverDisplay) {
         wl_display_flush_clients(serverDisplay);
+        ++serverClientFlushCount;
+        serverClientsDirty = false;
+    }
+}
+
+void WaylandSubsurfaceMpvHost::Impl::flushServerClientsIfDirty() {
+    if (serverClientsDirty) {
+        flushServerClients();
     }
 }
 
@@ -117,7 +129,10 @@ void WaylandSubsurfaceMpvHost::Impl::pumpHostQueue() {
     if (tearingDown || !hostQueue) return;
     wl_display *dpy = hostDisplay();
     if (!dpy) return;
-    wl_display_dispatch_queue_pending(dpy, hostQueue);
+    const int dispatched = wl_display_dispatch_queue_pending(dpy, hostQueue);
+    if (dispatched > 0) {
+        markServerClientsDirty();
+    }
     if (tearingDown || !hostQueue) return;
 #ifdef Q_OS_UNIX
     if (adapter && adapter->isExternalDisplay()) {
@@ -131,13 +146,16 @@ void WaylandSubsurfaceMpvHost::Impl::pumpHostQueue() {
                 wl_display_cancel_read(dpy);
             }
             if (!tearingDown && hostQueue) {
-                wl_display_dispatch_queue_pending(dpy, hostQueue);
+                const int moreDispatched = wl_display_dispatch_queue_pending(dpy, hostQueue);
+                if (moreDispatched > 0) {
+                    markServerClientsDirty();
+                }
             }
         }
     }
 #endif
     if (!tearingDown) {
-        flushServerClients();
+        flushServerClientsIfDirty();
     }
 }
 
@@ -146,12 +164,17 @@ uint32_t WaylandSubsurfaceMpvHost::Impl::registerServerGlobal(const wl_interface
     if (!iface || !bindFn) return 0;
     const uint32_t sname = nextServerGlobalName++;
     serverGlobals.push_back(ServerGlobalEntry{sname, iface, version, bindData, bindFn});
+    bool sentAny = false;
     for (wl_resource *regRes : clientRegistries) {
         if (regRes) {
             wl_registry_send_global(regRes, sname, iface->name, version);
+            sentAny = true;
         }
     }
-    flushServerClients();
+    if (sentAny) {
+        markServerClientsDirty();
+        flushServerClientsIfDirty();
+    }
     return sname;
 }
 
@@ -161,12 +184,17 @@ void WaylandSubsurfaceMpvHost::Impl::unregisterServerGlobal(uint32_t sname) {
         std::remove_if(serverGlobals.begin(), serverGlobals.end(),
                        [sname](const ServerGlobalEntry &e) { return e.serverName == sname; }),
         serverGlobals.end());
+    bool sentAny = false;
     for (wl_resource *regRes : clientRegistries) {
         if (regRes) {
             wl_registry_send_global_remove(regRes, sname);
+            sentAny = true;
         }
     }
-    flushServerClients();
+    if (sentAny) {
+        markServerClientsDirty();
+        flushServerClientsIfDirty();
+    }
 }
 
 void WaylandSubsurfaceMpvHost::Impl::resolveDeferredClientSyncs() {
@@ -191,7 +219,8 @@ void WaylandSubsurfaceMpvHost::Impl::resolveDeferredClientSyncs() {
         }
     }
     if (!readySyncs.empty()) {
-        flushServerClients();
+        markServerClientsDirty();
+        flushServerClientsIfDirty();
     }
 }
 
@@ -439,7 +468,8 @@ void WaylandSubsurfaceMpvHost::Impl::sendToplevelConfigureNow() {
     lastSentConfigureSerial = serial;
     resizeConfigurePending = false;
     xdg_surface_send_configure(activeXdgSurface->xdgSurfaceRes, serial);
-    flushServerClients();
+    markServerClientsDirty();
+    flushServerClientsIfDirty();
 #endif
 }
 
@@ -634,10 +664,7 @@ void WaylandSubsurfaceMpvHost::Impl::setupHostGlobalForwarding() {
 #endif // LUMA_HAS_WAYLAND_NATIVE && LUMA_HAS_WAYLAND_SERVER
 
 void WaylandSubsurfaceMpvHost::Impl::disconnectWindowHooks() {
-    QObject::disconnect(winWidthConn);
-    QObject::disconnect(winHeightConn);
     QObject::disconnect(winVisibleConn);
-    QObject::disconnect(winScreenConn);
     QObject::disconnect(winDestroyedConn);
     observedWindow = nullptr;
 }
@@ -647,18 +674,9 @@ void WaylandSubsurfaceMpvHost::Impl::attachWindowHooks(QQuickWindow *win) {
     observedWindow = win;
     if (!win || !owner) return;
 
-    logicalRect = QRectF(0.0, 0.0, std::max(1, win->width()), std::max(1, win->height()));
-    devicePixelRatio = win->devicePixelRatio();
-
-    auto onResized = [this, win]() {
-        if (!win || !serverRunning) return;
-        owner->setViewportGeometry(
-            QRectF(logicalRect.x(), logicalRect.y(), std::max(1, win->width()), std::max(1, win->height())),
-            win->devicePixelRatio());
-    };
-    winWidthConn = QObject::connect(win, &QWindow::widthChanged, owner, onResized);
-    winHeightConn = QObject::connect(win, &QWindow::heightChanged, owner, onResized);
-    winScreenConn = QObject::connect(win, &QWindow::screenChanged, owner, onResized);
+    // Viewport geometry is owned exclusively by the viewport controller (VideoViewportItem ->
+    // MpvPlayerController -> DirectHdrLauncher -> setViewportGeometry). Only observe parent
+    // window visibility and destruction here so hidden or closed windows trigger clean teardown.
     winVisibleConn = QObject::connect(win, &QWindow::visibleChanged, owner, [this](bool visible) {
         if (!visible && serverRunning) {
             owner->handleParentWindowHidden();
@@ -719,7 +737,7 @@ bool WaylandSubsurfaceMpvHost::isReady() const {
 void WaylandSubsurfaceMpvHost::requestFrameUpdate() {
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
     if (m_impl && m_impl->serverRunning) {
-        m_impl->flushServerClients();
+        m_impl->flushServerClientsIfDirty();
         m_impl->flushHostDisplay();
     }
 #endif
@@ -832,7 +850,7 @@ bool WaylandSubsurfaceMpvHost::start() {
             wl_event_loop_dispatch(evLoop, 0);
         }
         if (m_impl && m_impl->serverDisplay && !m_impl->tearingDown) {
-            wl_display_flush_clients(m_impl->serverDisplay);
+            m_impl->flushServerClients();
             m_impl->flushHostDisplay();
         }
     });
@@ -961,6 +979,8 @@ void WaylandSubsurfaceMpvHost::teardown() {
     m_impl->completedSyncResizeCount = 0;
     m_impl->lastSentConfigureSerial = 0;
     m_impl->lastAckedConfigureSerial = 0;
+    m_impl->serverClientsDirty = false;
+    m_impl->serverClientFlushCount = 0;
     m_impl->fallbackSocketTaken = false;
     m_impl->listeningSocketName.clear();
     m_impl->tearingDown = false;
@@ -973,14 +993,21 @@ void WaylandSubsurfaceMpvHost::teardown() {
 
 void WaylandSubsurfaceMpvHost::setViewportGeometry(const QRectF &logicalRect, double devicePixelRatio) {
     if (!m_impl) return;
-    m_impl->logicalRect = QRectF(
+    const QRectF clampedRect(
         logicalRect.x(),
         logicalRect.y(),
         std::max(1.0, logicalRect.width()),
         std::max(1.0, logicalRect.height()));
-    if (std::isfinite(devicePixelRatio) && devicePixelRatio > 0.0) {
-        m_impl->devicePixelRatio = devicePixelRatio;
+    const double effectiveDpr =
+        (std::isfinite(devicePixelRatio) && devicePixelRatio > 0.0)
+            ? devicePixelRatio
+            : m_impl->devicePixelRatio;
+    if (clampedRect == m_impl->logicalRect && effectiveDpr == m_impl->devicePixelRatio) {
+        return;
     }
+
+    m_impl->logicalRect = clampedRect;
+    m_impl->devicePixelRatio = effectiveDpr;
 
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
     m_impl->updateStatsSnapshot();
@@ -1055,6 +1082,10 @@ uint32_t WaylandSubsurfaceMpvHost::lastSentConfigureSerial() const {
 
 uint32_t WaylandSubsurfaceMpvHost::lastAckedConfigureSerial() const {
     return m_impl ? m_impl->lastAckedConfigureSerial : 0;
+}
+
+uint64_t WaylandSubsurfaceMpvHost::serverClientFlushCount() const {
+    return m_impl ? m_impl->serverClientFlushCount : 0;
 }
 
 QStringList WaylandSubsurfaceMpvHost::forwardedGlobalNames() const {

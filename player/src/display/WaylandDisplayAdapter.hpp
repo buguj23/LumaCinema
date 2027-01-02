@@ -37,7 +37,6 @@ public:
 
     bool setIdleInhibit(bool active) override;
     void setVideoContentType(bool isVideo) override;
-    void setBlurRegions(const QVariantList &rects) override;
     void requestPresentationFeedback() override;
 
     DisplayOutputMetrics outputMetrics() const override { return m_metrics; }
@@ -83,8 +82,6 @@ private:
     bool m_connected = false;
     bool m_nativeBlurAvailable = false;
     bool m_nativeBlurActive = false;
-    bool m_idleInhibitActive = false;
-    bool m_videoContentActive = false;
     bool m_hasPresentationRefresh = false;
 };
 

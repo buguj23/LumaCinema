@@ -1,13 +1,5 @@
 use super::*;
-
-fn test_mcp_info() -> McpRuntimeInfo {
-    McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:47800/mcp".into(),
-        token_path: "/tmp/test.token".into(),
-        token: "abc".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    }
-}
+use std::sync::atomic::AtomicBool;
 
 #[tokio::test]
 async fn configuration_profiles_are_validated_atomic_and_persistent() {
@@ -15,12 +7,10 @@ async fn configuration_profiles_are_validated_atomic_and_persistent() {
     let _ = std::fs::remove_file(&db_path);
     let db = LibraryDb::open(&db_path).unwrap();
     let directory = std::env::temp_dir();
-    let mcp = test_mcp_info();
     let schema = dispatch_rpc_value(
         json!({ "id": 1, "method": "settings.schema" }),
         &db,
         &directory,
-        &mcp,
     )
     .await;
     assert_eq!(schema["result"]["schemaVersion"], 1);
@@ -30,27 +20,26 @@ async fn configuration_profiles_are_validated_atomic_and_persistent() {
         "params": { "schemaVersion": 1, "profile": "battery" } }),
         &db,
         &directory,
-        &mcp,
     )
     .await;
     assert_eq!(applied["result"]["ok"], true);
     assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
     assert_eq!(db.get_setting("interpolationMode").as_deref(), Some("off"));
     let invalid = dispatch_rpc_value(json!({ "id": 3, "method": "settings.apply",
-        "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "remoteCacheMB": 100000, "mcp_read_only": true } } }),
-        &db, &directory, &mcp).await;
+        "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "remoteCacheMB": 100000, "enhanceEnabled": true } } }),
+        &db, &directory).await;
     assert_eq!(invalid["result"]["ok"], false);
     assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
-    assert!(!mcp.read_only.load(Ordering::Acquire));
+    assert_ne!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
     let valid = dispatch_rpc_value(json!({ "id": 4, "method": "settings.apply",
-        "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "mcp_read_only": true } } }),
-        &db, &directory, &mcp).await;
+        "params": { "schemaVersion": 1, "values": { "localCacheMB": 64, "enhanceEnabled": true } } }),
+        &db, &directory).await;
     assert_eq!(valid["result"]["ok"], true);
-    assert!(mcp.read_only.load(Ordering::Acquire));
+    assert_eq!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
     drop(db);
     let reopened = LibraryDb::open(&db_path).unwrap();
     assert_eq!(reopened.get_setting("localCacheMB").as_deref(), Some("64"));
-    assert_eq!(reopened.get_setting("mcp_read_only").as_deref(), Some("1"));
+    assert_eq!(reopened.get_setting("enhanceEnabled").as_deref(), Some("1"));
     drop(reopened);
     let _ = std::fs::remove_file(&db_path);
 }
@@ -61,25 +50,22 @@ async fn api_dispatch_handles_settings_types_rating_clamp_and_m3u_import() {
     let _ = std::fs::remove_file(&db_path);
     let db = LibraryDb::open(&db_path).unwrap();
     let td = std::env::temp_dir().join(format!("luma_api_thumbs_{}", std::process::id()));
-    let mcp = test_mcp_info();
 
-    // 1. settings.set with boolean value flips mcp_read_only cleanly
+    // 1. settings.set with boolean value flips enhanceEnabled cleanly
     let resp = dispatch_rpc(
-        r#"{"jsonrpc":"2.0","id":1,"method":"settings.set","params":{"key":"mcp_read_only","value":true}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"settings.set","params":{"key":"enhanceEnabled","value":true}}"#,
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(resp["result"]["ok"], true);
-    assert!(mcp.read_only.load(Ordering::Acquire));
+    assert_eq!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
 
     // 2. tickets.create clamps huge i64 rating safely before i32 cast
     let tresp = dispatch_rpc(
         r#"{"jsonrpc":"2.0","id":2,"method":"tickets.create","params":{"path":"/media/a.mkv","title":"A","rating":999999999999}}"#,
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(tresp["result"]["ok"], true);
@@ -100,7 +86,7 @@ async fn api_dispatch_handles_settings_types_rating_clamp_and_m3u_import() {
         "method": "iptv.import",
         "params": { "source": file_url }
     });
-    let iresp = dispatch_rpc(&ireq.to_string(), &db, &td, &mcp).await;
+    let iresp = dispatch_rpc(&ireq.to_string(), &db, &td).await;
     assert_eq!(iresp["result"]["ok"], true);
     assert_eq!(iresp["result"]["imported"], 1);
 
@@ -118,7 +104,6 @@ async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
     let td = std::env::temp_dir().join(format!("luma_api_iptv_epg_thumbs_{pid}"));
     let _ = std::fs::remove_file(&db_path);
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     let m3u = "#EXTM3U\n\
                #EXTINF:-1 tvg-id=\"ch_news\" group-title=\"News\",News HD\n\
@@ -131,7 +116,7 @@ async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
         "method": "iptv.import",
         "params": { "source": m3u }
     });
-    let imp_resp = dispatch_rpc(&imp_req.to_string(), &db, &td, &mcp).await;
+    let imp_resp = dispatch_rpc(&imp_req.to_string(), &db, &td).await;
     assert_eq!(imp_resp["result"]["ok"], true);
     assert_eq!(imp_resp["result"]["imported"], 2);
     assert_eq!(imp_resp["result"]["epgRefreshTriggered"], false);
@@ -163,7 +148,7 @@ async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
         "method": "iptv.list",
         "params": { "limit": 20, "offset": 0 }
     });
-    let list_resp = dispatch_rpc(&list_req.to_string(), &db, &td, &mcp).await;
+    let list_resp = dispatch_rpc(&list_req.to_string(), &db, &td).await;
     assert_eq!(list_resp["result"]["ok"], true);
     let chs = list_resp["result"]["channels"].as_array().unwrap();
     assert_eq!(chs.len(), 2);
@@ -185,7 +170,7 @@ async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
         "method": "iptv.refresh_epg",
         "params": { "url": "http://127.0.0.1:9999/epg.xml" }
     });
-    let ssrf_resp = dispatch_rpc(&ssrf_req.to_string(), &db, &td, &mcp).await;
+    let ssrf_resp = dispatch_rpc(&ssrf_req.to_string(), &db, &td).await;
     assert_eq!(ssrf_resp["result"]["ok"], false);
     assert_eq!(ssrf_resp["result"]["feedsAttempted"], 1);
     assert_eq!(ssrf_resp["result"]["feedsSucceeded"], 0);
@@ -197,7 +182,7 @@ async fn api_iptv_epg_refresh_and_now_next_list_roundtrip() {
         "method": "iptv.clear",
         "params": {}
     });
-    let clr_resp = dispatch_rpc(&clr_req.to_string(), &db, &td, &mcp).await;
+    let clr_resp = dispatch_rpc(&clr_req.to_string(), &db, &td).await;
     assert_eq!(clr_resp["result"]["ok"], true);
 
     drop(db);
@@ -215,7 +200,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
     let db_path = dir.join("test.db");
     let td = dir.join("thumbs");
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     // Create a dummy film file + sidecar .srt subtitle
     let film = dir.join("InTheMoodForLove.mkv");
@@ -234,7 +218,7 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
         "method": "dialogue.index",
         "params": { "mediaPath": film.to_string_lossy(), "title": "花样年华", "allowEmbedded": false }
     });
-    let idx_resp = dispatch_rpc(&idx_req.to_string(), &db, &td, &mcp).await;
+    let idx_resp = dispatch_rpc(&idx_req.to_string(), &db, &td).await;
     assert_eq!(idx_resp["result"]["ok"], true);
     assert_eq!(idx_resp["result"]["indexedCues"], 2);
 
@@ -244,7 +228,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     let hits1 = s1["result"]["hits"].as_array().unwrap();
@@ -256,7 +239,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(s2["result"]["hits"].as_array().unwrap().len(), 1);
@@ -269,8 +251,7 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
         })
         .to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(cap["result"]["ok"], true);
@@ -280,7 +261,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
         &json!({"jsonrpc":"2.0","id":14,"method":"scrapbook.list","params":{}}).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(listed["result"]["frames"].as_array().unwrap().len(), 1);
@@ -290,7 +270,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(by_ids["result"]["frames"].as_array().unwrap().len(), 1);
@@ -300,7 +279,6 @@ async fn api_dialogue_jump_and_scrapbook_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(del["result"]["ok"], true);
@@ -318,7 +296,6 @@ async fn dialogue_index_paginates_past_2000_rows_and_indexes_tail_subtitle() {
     let db_path = dir.join("test.db");
     let td = dir.join("thumbs");
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     // Create 2005 rows: first 2004 synthetic entries with larger size_bytes so the real 2005th
     // file + sidecar .srt sorts AFTER position 2000 (on page 5 at offset 2004!).
@@ -362,7 +339,6 @@ async fn dialogue_index_paginates_past_2000_rows_and_indexes_tail_subtitle() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(resp["result"]["ok"], true);
@@ -384,7 +360,6 @@ async fn dialogue_index_paginates_past_2000_rows_and_indexes_tail_subtitle() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(search["result"]["ok"], true);
@@ -403,7 +378,6 @@ async fn api_dispatch_propagates_db_errors_instead_of_masking_as_ok() {
     let db_path = dir.join("fault.db");
     let td = dir.join("thumbs");
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     // Inject real schema corruption by dropping tables out from under the open LibraryDb
     {
@@ -427,7 +401,7 @@ async fn api_dispatch_propagates_db_errors_instead_of_masking_as_ok() {
 
     for req in cases {
         let method = req["method"].as_str().unwrap();
-        let resp = dispatch_rpc(&req.to_string(), &db, &td, &mcp).await;
+        let resp = dispatch_rpc(&req.to_string(), &db, &td).await;
         assert_eq!(
             resp["result"]["ok"], false,
             "{method} must report ok:false on DB error, got: {resp}"
@@ -455,14 +429,12 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
     std::fs::create_dir_all(td.join("ticket_audio")).unwrap();
     std::fs::create_dir_all(td.join("forge")).unwrap();
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     // 1. tickets.update on ghost ID returns { ok: true, updated: false }
     let ghost = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":1,"method":"tickets.update","params":{"id":999999,"title":"Nope"}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(ghost["result"]["ok"], true);
@@ -478,8 +450,7 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
         })
         .to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(created["result"]["ok"], true);
@@ -500,7 +471,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
         &json!({"jsonrpc":"2.0","id":3,"method":"cache.stats","params":{}}).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(cstats["result"]["ok"], true);
@@ -515,7 +485,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(clr_scrub["result"]["ok"], true);
@@ -526,7 +495,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(clr_all["result"]["ok"], true);
@@ -539,7 +507,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
         &json!({"jsonrpc":"2.0","id":6,"method":"tickets.delete","params":{"id":tid}}).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(del["result"]["ok"], true);
@@ -572,7 +539,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(p1["result"]["total"], 1150);
@@ -582,8 +548,7 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
     let summary_page = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":71,"method":"library.list","params":{"limit":500,"summary":true,"sort":"title","asc":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(summary_page["result"]["ok"], true);
@@ -626,7 +591,7 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
             "method": "library.list",
             "params": {"limit": 500, "summary": true, "sort": "title", "asc": true, "cursor": cursor}
         });
-        let page = dispatch_rpc(&request.to_string(), &db, &td, &mcp).await;
+        let page = dispatch_rpc(&request.to_string(), &db, &td).await;
         assert_eq!(page["result"]["ok"], true);
         pages += 1;
         for item in page["result"]["items"].as_array().unwrap() {
@@ -659,7 +624,6 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(detail["result"]["ok"], true);
@@ -676,8 +640,7 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
     let invalid_cursor = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":74,"method":"library.list","params":{"cursor":"not-an-object"}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(invalid_cursor["result"]["ok"], false);
@@ -685,8 +648,7 @@ async fn api_ghost_ticket_update_orphan_delete_color_beyond_1000_and_cache_rpcs(
     let sim = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":8,"method":"library.similar_color","params":{"hex":"#d4a853","limit":3}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(sim["result"]["ok"], true);
@@ -707,12 +669,6 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     let long_overview = "A".repeat(2000);
     let items: Vec<crate::db::MediaItem> = (0..20)
@@ -738,8 +694,7 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     let list_sum = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":1,"method":"library.list","params":{"limit":10,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(list_sum["result"]["ok"], true);
@@ -752,8 +707,7 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     let detail = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":2,"method":"library.details","params":{"path":"/p11/film_00.mkv"}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(
@@ -766,8 +720,7 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     let lim0 = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":3,"method":"library.list","params":{"limit":0,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(lim0["result"]["ok"], true);
@@ -780,8 +733,7 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     let hist_sum = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":4,"method":"history.list","params":{"limit":50,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(hist_sum["result"]["ok"], true);
@@ -790,8 +742,7 @@ async fn p1_11_summary_omits_overview_limit_zero_and_response_cap() {
     let fav_sum = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":5,"method":"favorites.list","params":{"limit":50,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(fav_sum["result"]["ok"], true);
@@ -821,12 +772,6 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     std::fs::create_dir_all(&dir).unwrap();
     let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     let mut items = Vec::new();
     for i in 0..60 {
@@ -902,7 +847,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
             "method": "history.list",
             "params": { "limit": 12, "summary": true, "cursor": cursor }
         });
-        let resp = dispatch_rpc(&req.to_string(), &db, &td, &mcp).await;
+        let resp = dispatch_rpc(&req.to_string(), &db, &td).await;
         assert_eq!(resp["result"]["ok"], true);
         assert_eq!(resp["result"]["total"], 62);
         for it in resp["result"]["items"].as_array().unwrap() {
@@ -924,8 +869,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let deep = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":2,"method":"history.list","params":{"query":"DeepNeedleXYZ","limit":20,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(deep["result"]["total"], 1);
@@ -937,8 +881,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let fname_hit = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":3,"method":"history.list","params":{"query":"Interstellar","limit":20,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(fname_hit["result"]["total"], 1);
@@ -948,15 +891,13 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let watching = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":4,"method":"history.list","params":{"status":"watching","limit":10,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     let finished = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":5,"method":"history.list","params":{"status":"finished","limit":10,"summary":true}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(
@@ -969,8 +910,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let rem = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":6,"method":"history.remove","params":{"path":"/hist/Interstellar.2014.mkv"}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(rem["result"]["ok"], true);
@@ -982,8 +922,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let after_rem = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":7,"method":"history.list","params":{"query":"Interstellar","limit":10}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(after_rem["result"]["total"], 0);
@@ -992,7 +931,6 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
         &json!({"jsonrpc":"2.0","id":8,"method":"history.restore","params":snap}).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(rest["result"]["ok"], true);
@@ -1001,8 +939,7 @@ async fn p1_09_and_p1_10_history_restore_exact_timestamp_search_and_cursor_pagin
     let after_rest = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":9,"method":"history.list","params":{"query":"Interstellar","limit":10}}).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(after_rest["result"]["total"], 1);
@@ -1038,12 +975,6 @@ async fn lnx_07_sources_add_never_writes_plaintext_to_sqlite_when_keyring_unavai
     let db_path = dir.join("library.db");
     let db = LibraryDb::open(&db_path).unwrap(); // default test store is DisabledSecretStore
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     // Bind & immediately drop a local port so probe gets deterministic fast connection-refused
     // (and bypasses any host HTTP_PROXY thanks to LNX-06!).
@@ -1070,7 +1001,6 @@ async fn lnx_07_sources_add_never_writes_plaintext_to_sqlite_when_keyring_unavai
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(add["result"]["ok"], true);
@@ -1116,7 +1046,6 @@ async fn lnx_07_sources_add_never_writes_plaintext_to_sqlite_when_keyring_unavai
         &json!({"jsonrpc":"2.0","id":2,"method":"sources.list","params":{}}).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(list["result"]["sources"][0]["secretStorage"], "memory");
@@ -1131,8 +1060,7 @@ async fn lnx_07_sources_add_never_writes_plaintext_to_sqlite_when_keyring_unavai
         })
         .to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(hdrs["result"]["httpHeaders"].as_array().unwrap().len(), 1);
@@ -1163,12 +1091,6 @@ async fn p2_01_and_p2_03_artwork_by_paths_and_full_library_oklab_spectrum_cursor
     std::fs::create_dir_all(&dir).unwrap();
     let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     let palette = [
         "#e63946", "#f4a261", "#e9c46a", "#2a9d8f", "#00b4d8", "#3a86ff", "#8338ec", "#ff006e",
@@ -1208,7 +1130,6 @@ async fn p2_01_and_p2_03_artwork_by_paths_and_full_library_oklab_spectrum_cursor
                     .to_string(),
                 &db,
                 &td,
-                &mcp,
             )
             .await;
             assert_eq!(resp["result"]["total"], 72);
@@ -1267,7 +1188,6 @@ async fn p2_01_and_p2_03_artwork_by_paths_and_full_library_oklab_spectrum_cursor
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(art["result"]["ok"], true);
@@ -1300,12 +1220,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     // Start a mock WebDAV/HTTP server requiring Basic auth (alice:StreamSecret42 -> Basic YWxpY2U6U3RyZWFtU2VjcmV0NDI=)
     let payload: Vec<u8> = (0..(24 * 1024))
@@ -1411,7 +1325,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(add["result"]["ok"], true);
@@ -1431,7 +1344,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(vid["result"]["ok"], true);
@@ -1467,7 +1379,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(aud["result"]["ok"], true);
@@ -1488,7 +1399,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(hls["result"]["ok"], true);
@@ -1513,7 +1423,6 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(dash["result"]["ok"], true);
@@ -1539,8 +1448,7 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         })
         .to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(unsafe_hls["result"]["ok"], false);
@@ -1554,16 +1462,10 @@ async fn sources_resolve_stream_proxies_authenticated_range_and_bypasses_hls() {
         json!({ "id": 7, "method": "sources.proxy_stats", "params": { "proxyToken": vid_tok } }),
         &db,
         &td,
-        &mcp,
     )
     .await;
-    let mstats = dispatch_rpc_value(
-        json!({ "id": 8, "method": "hub.memory_stats" }),
-        &db,
-        &td,
-        &mcp,
-    )
-    .await;
+    let mstats =
+        dispatch_rpc_value(json!({ "id": 8, "method": "hub.memory_stats" }), &db, &td).await;
     for payload in [&pstats["result"], &mstats["result"]] {
         assert_eq!(payload["ok"], true);
         for field in [
@@ -1616,14 +1518,12 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
     let db_path = dir.join("lib.db");
     let db = LibraryDb::open(&db_path).unwrap();
     let td = dir.join("thumbs");
-    let mcp = test_mcp_info();
 
     // 1. Apply battery profile and export snapshot
     let apply = dispatch_rpc_value(
         json!({ "id": 1, "method": "settings.apply_profile", "params": { "schemaVersion": 1, "profile": "battery" } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(apply["result"]["ok"], true);
@@ -1633,7 +1533,6 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
         json!({ "id": 2, "method": "settings.export", "params": {} }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(exported["result"]["ok"], true);
@@ -1659,7 +1558,6 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(dry["result"]["ok"], true);
@@ -1686,13 +1584,12 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
                     "localCacheMB": 256,
                     "remoteCacheMB": 999999,
                     "shaderPreset": "imaginary",
-                    "mcp_read_only": true
+                    "enhanceEnabled": true
                 }
             }
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(bad["result"]["ok"], false);
@@ -1708,7 +1605,7 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
             .any(|e| e["key"] == "shaderPreset" && e["code"] == "invalid_choice")
     );
     assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
-    assert!(!mcp.read_only.load(Ordering::Acquire));
+    assert_ne!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
 
     // 4. Future schemaVersion rejected cleanly without modifying DB
     let future = dispatch_rpc_value(
@@ -1722,7 +1619,6 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(future["result"]["ok"], false);
@@ -1732,7 +1628,7 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
     );
     assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("32"));
 
-    // 5. Real replace-mode v0 import commits atomically & updates mcp_read_only
+    // 5. Real replace-mode v0 import commits atomically & updates enhanceEnabled
     let applied = dispatch_rpc_value(
         json!({
             "id": 6,
@@ -1741,7 +1637,7 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
                 "mode": "replace",
                 "settings": {
                     "shaderPreset": "anime4k-fast",
-                    "mcp_read_only": true,
+                    "enhanceEnabled": true,
                     "localCacheMB": 128,
                     "homeShell": "legacy"
                 }
@@ -1749,7 +1645,6 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(applied["result"]["ok"], true);
@@ -1760,14 +1655,13 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
     assert_eq!(db.get_setting("homeShell").as_deref(), Some("legacy"));
     // Old battery-profile-only key cleared in replace mode
     assert_eq!(db.get_setting("remoteCacheMB"), None);
-    assert!(mcp.read_only.load(Ordering::Acquire));
+    assert_eq!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
 
     // 6. Round-trip exported document back into import cleanly
     let exp2 = dispatch_rpc_value(
         json!({ "id": 7, "method": "settings.export", "params": { "includeDefaults": false } }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     let rt = dispatch_rpc_value(
@@ -1781,14 +1675,13 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(rt["result"]["ok"], true);
     assert_eq!(rt["result"]["migrated"], false);
     assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("artcnn"));
 
-    // 7. SQLite trigger abort mid-import (replace mode) rolls back atomically & preserves mcp_read_only
+    // 7. SQLite trigger abort mid-import (replace mode) rolls back atomically & preserves enhanceEnabled
     {
         let raw = rusqlite::Connection::open(&db_path).unwrap();
         raw.execute_batch(
@@ -1805,23 +1698,22 @@ async fn settings_export_import_dry_run_migration_and_atomic_rollback() {
                 "mode": "replace",
                 "settings": {
                     "localCacheMB": 32,
-                    "mcp_read_only": false,
+                    "enhanceEnabled": false,
                     "trigger_fail_key": "boom"
                 }
             }
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(aborted["result"]["ok"], false);
     assert_eq!(aborted["result"]["applied"], false);
     assert_eq!(aborted["result"]["rolledBack"], true);
-    // Existing settings AND mcp_read_only remain intact after rolled-back replace import!
+    // Existing settings AND enhanceEnabled remain intact after rolled-back replace import!
     assert_eq!(db.get_setting("shaderPreset").as_deref(), Some("artcnn"));
     assert_eq!(db.get_setting("localCacheMB").as_deref(), Some("128"));
-    assert!(mcp.read_only.load(Ordering::Acquire));
+    assert_eq!(db.get_setting("enhanceEnabled").as_deref(), Some("1"));
 
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
@@ -1857,7 +1749,6 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let td = dir.join("thumbs");
     let shaders_dir = dir.join("shaders");
     std::fs::create_dir_all(&shaders_dir).unwrap();
-    let mcp = test_mcp_info();
 
     // Populate a valid extension, a shared shader extension, and a symlink escape attempt
     std::fs::write(shaders_dir.join("shared.glsl"), "//!HOOK MAIN\n").unwrap();
@@ -1884,8 +1775,7 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let val_ok = dispatch_rpc_value(
         json!({ "id": 1, "method": "extensions.validate", "params": { "manifest": "local.keep.json" } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(val_ok["result"]["ok"], true);
@@ -1896,8 +1786,7 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let val_sym = dispatch_rpc_value(
         json!({ "id": 2, "method": "extensions.validate", "params": { "manifest": "escape.json" } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(val_sym["result"]["ok"], false);
@@ -1906,8 +1795,7 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let val_trav = dispatch_rpc_value(
         json!({ "id": 3, "method": "extensions.validate", "params": { "manifest": "../escape.json" } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(val_trav["result"]["ok"], false);
@@ -1929,7 +1817,6 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(rec_ok["result"]["ok"], true);
@@ -1943,7 +1830,6 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
         }),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(rec_bad["result"]["ok"], false);
@@ -1953,13 +1839,8 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     );
 
     // 4. List extensions -> 2 valid (with recorded compile_failed status) + 1 invalid symlink
-    let listed = dispatch_rpc_value(
-        json!({ "id": 6, "method": "extensions.list" }),
-        &db,
-        &td,
-        &mcp,
-    )
-    .await;
+    let listed =
+        dispatch_rpc_value(json!({ "id": 6, "method": "extensions.list" }), &db, &td).await;
     assert_eq!(listed["result"]["ok"], true);
     assert_eq!(listed["result"]["extensions"].as_array().unwrap().len(), 2);
     assert_eq!(
@@ -1982,8 +1863,7 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let rem_sym = dispatch_rpc_value(
         json!({ "id": 7, "method": "extensions.remove", "params": { "manifest": "escape.json", "removeShaders": true } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(rem_sym["result"]["ok"], false);
@@ -1994,8 +1874,7 @@ async fn shader_extension_lifecycle_rpcs_enforce_confinement_and_status_reportin
     let rem_ok = dispatch_rpc_value(
         json!({ "id": 8, "method": "extensions.remove", "params": { "id": "local.drop", "removeShaders": true } }),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(rem_ok["result"]["ok"], true);
@@ -2083,7 +1962,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
     let thumb_dir = base.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).unwrap();
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
-    let mcp = test_mcp_info();
 
     // 1. Unconfigured public provider returns needsSetup prompt
     let search_resp = dispatch_rpc(
@@ -2096,7 +1974,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(search_resp["result"]["ok"], true);
@@ -2120,7 +1997,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(set_resp["result"]["ok"], true);
@@ -2137,7 +2013,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(get_resp["result"]["apiKeyConfigured"], true);
@@ -2153,7 +2028,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert!(!settings_resp.to_string().contains(secret_key));
@@ -2175,7 +2049,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(bad_dl["result"]["ok"], false);
@@ -2195,7 +2068,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(bad_ext["result"]["ok"], false);
@@ -2255,7 +2127,6 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(ssrf_dl["result"]["ok"], false);
@@ -2297,7 +2168,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
     let db = LibraryDb::open(&base.join("test.db")).unwrap();
     let thumb_dir = base.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).unwrap();
-    let mcp = test_mcp_info();
 
     // 1. Mock Jellyfin server that records playback sync POST requests
     let received: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -2359,7 +2229,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(r1["result"]["ok"], true);
@@ -2383,7 +2252,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(r2["result"]["ok"], true);
@@ -2407,7 +2275,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(r3["result"]["ok"], true);
@@ -2470,7 +2337,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     let elapsed = t0.elapsed();
@@ -2510,7 +2376,6 @@ async fn history_save_non_blocking_remote_sync_debounces_and_never_stalls_local_
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(r_dav["result"]["ok"], true);
@@ -2546,7 +2411,6 @@ fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
 
     let db_path = base.join("library.db");
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     // Insert a directory, a missing file, and a valid regular file into the DB for bulk indexing
     let make_item = |p: &Path, title: &str| crate::db::MediaItem {
@@ -2585,7 +2449,6 @@ fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
             .to_string(),
             &db,
             &thumb_dir,
-            &mcp,
         )
         .await;
         assert_eq!(dir_resp["result"]["ok"], true);
@@ -2603,7 +2466,6 @@ fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
             .to_string(),
             &db,
             &thumb_dir,
-            &mcp,
         )
         .await;
         assert_eq!(missing_resp["result"]["ok"], true);
@@ -2621,7 +2483,6 @@ fn dialogue_index_rejects_directory_and_missing_file_on_two_thread_runtime() {
             .to_string(),
             &db,
             &thumb_dir,
-            &mcp,
         )
         .await;
         assert_eq!(bulk_resp["result"]["ok"], true);
@@ -2647,12 +2508,6 @@ async fn rpc_include_total_false_omits_total_for_library_and_history() {
     let thumb_dir = base.join("thumbs");
     let _ = std::fs::create_dir_all(&thumb_dir);
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = McpRuntimeInfo {
-        endpoint: String::new(),
-        token_path: String::new(),
-        token: String::new(),
-        read_only: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-    };
 
     let items: Vec<crate::db::MediaItem> = (0..5)
         .map(|i| crate::db::MediaItem {
@@ -2674,8 +2529,7 @@ async fn rpc_include_total_false_omits_total_for_library_and_history() {
     let lib_p1 = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":1,"method":"library.list","params":{"limit":2,"summary":true}}).to_string(),
         &db,
-        &thumb_dir,
-        &mcp,
+        &thumb_dir
     )
     .await;
     assert_eq!(lib_p1["result"]["ok"], true);
@@ -2695,7 +2549,6 @@ async fn rpc_include_total_false_omits_total_for_library_and_history() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(lib_p2["result"]["ok"], true);
@@ -2710,8 +2563,7 @@ async fn rpc_include_total_false_omits_total_for_library_and_history() {
     let hist_p1 = dispatch_rpc(
         &json!({"jsonrpc":"2.0","id":3,"method":"history.list","params":{"limit":2,"summary":true}}).to_string(),
         &db,
-        &thumb_dir,
-        &mcp,
+        &thumb_dir
     )
     .await;
     assert_eq!(hist_p1["result"]["ok"], true);
@@ -2731,7 +2583,6 @@ async fn rpc_include_total_false_omits_total_for_library_and_history() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(hist_p2["result"]["ok"], true);
@@ -2753,7 +2604,6 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
     let td = std::env::temp_dir().join(format!("luma_api_iptv_keyset_thumbs_{pid}"));
     let _ = std::fs::remove_file(&db_path);
     let db = LibraryDb::open(&db_path).unwrap();
-    let mcp = test_mcp_info();
 
     let m3u = "#EXTM3U x-tvg-url=\"https://epg.example.com/guide.xml\"\n\
                #EXTINF:-1 tvg-id=\"ch1\" catchup=\"default\" group-title=\"News\",News 1\n\
@@ -2771,7 +2621,6 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(imp["result"]["imported"], 5);
@@ -2781,7 +2630,6 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "iptv.list", "params": {} }).to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(empty_resp["result"]["ok"], true);
@@ -2803,7 +2651,6 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
             .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(count_only["result"]["ok"], true);
@@ -2819,8 +2666,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
     let fav_on = dispatch_rpc(
         &json!({ "jsonrpc": "2.0", "id": 4, "method": "iptv.toggle_fav", "params": { "id": ch5_id } }).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(fav_on["result"]["ok"], true);
@@ -2829,8 +2675,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
     let fav_off = dispatch_rpc(
         &json!({ "jsonrpc": "2.0", "id": 5, "method": "iptv.toggle_fav", "params": { "id": ch5_id } }).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(fav_off["result"]["ok"], true);
@@ -2842,8 +2687,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
         let r = dispatch_rpc(
             &json!({ "jsonrpc": "2.0", "id": 6, "method": "iptv.toggle_fav", "params": { "id": cid } }).to_string(),
             &db,
-            &td,
-            &mcp,
+            &td
         )
         .await;
         assert_eq!(r["result"]["isFavorite"], true);
@@ -2854,8 +2698,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
     let p0 = dispatch_rpc(
         &json!({ "jsonrpc": "2.0", "id": 10, "method": "iptv.list", "params": { "limit": 2, "offset": 0, "includeMeta": true } }).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     assert_eq!(p0["result"]["total"], 5);
@@ -2881,8 +2724,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
             })
             .to_string(),
             &db,
-            &td,
-            &mcp,
+            &td
         )
         .await;
         assert_eq!(pn["result"]["ok"], true);
@@ -2902,8 +2744,7 @@ async fn api_iptv_keyset_pagination_meta_and_toggle_fav_roundtrip() {
     let full = dispatch_rpc(
         &json!({ "jsonrpc": "2.0", "id": 12, "method": "iptv.list", "params": { "limit": 50, "offset": 0 } }).to_string(),
         &db,
-        &td,
-        &mcp,
+        &td
     )
     .await;
     let expected_ids: Vec<i64> = full["result"]["channels"]
@@ -2944,7 +2785,6 @@ async fn library_scan_rpc_reports_depth_limited_and_complete_fields() {
 
     let td = base.join("thumbs");
     let db = LibraryDb::open(&base.join("test.db")).unwrap();
-    let mcp = test_mcp_info();
 
     let deep_resp = dispatch_rpc(
         &json!({
@@ -2956,7 +2796,6 @@ async fn library_scan_rpc_reports_depth_limited_and_complete_fields() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(deep_resp["result"]["ok"], false);
@@ -2980,7 +2819,6 @@ async fn library_scan_rpc_reports_depth_limited_and_complete_fields() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(ok_resp["result"]["ok"], true);
@@ -3035,12 +2873,6 @@ async fn similar_color_topk_matches_baseline_and_skips_discarded_hydration() {
     std::fs::create_dir_all(&dir).unwrap();
     let db = LibraryDb::open(&dir.join("lib.db")).unwrap();
     let td = dir.join("thumbs");
-    let mcp = McpRuntimeInfo {
-        endpoint: "http://127.0.0.1:0/mcp".into(),
-        token_path: dir.join("tok").to_string_lossy().into(),
-        token: "test-tok".into(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     // Seed 1,250 local accented items including intentional color ties, extras,
     // and rich JSON columns (badges, genres, actors) to exercise tie-breaking and hydration.
@@ -3140,7 +2972,6 @@ async fn similar_color_topk_matches_baseline_and_skips_discarded_hydration() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(rpc["result"]["ok"], true);
@@ -3269,7 +3100,6 @@ async fn tickets_update_returns_resolved_accent_color() {
     let db = LibraryDb::open(&dir.join("test.db")).unwrap();
     let td = dir.join("thumbs");
     std::fs::create_dir_all(&td).unwrap();
-    let mcp = test_mcp_info();
 
     let created = dispatch_rpc(
         &json!({
@@ -3286,7 +3116,6 @@ async fn tickets_update_returns_resolved_accent_color() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(created["result"]["ok"], true);
@@ -3307,7 +3136,6 @@ async fn tickets_update_returns_resolved_accent_color() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(explicit["result"]["ok"], true);
@@ -3328,7 +3156,6 @@ async fn tickets_update_returns_resolved_accent_color() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(note_only["result"]["ok"], true);
@@ -3359,7 +3186,6 @@ async fn tickets_update_returns_resolved_accent_color() {
         .to_string(),
         &db,
         &td,
-        &mcp,
     )
     .await;
     assert_eq!(with_still["result"]["ok"], true);
@@ -3391,12 +3217,6 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
     std::fs::create_dir_all(&media_dir).unwrap();
     std::fs::create_dir_all(&thumb_dir).unwrap();
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
-    let mcp = McpRuntimeInfo {
-        endpoint: String::new(),
-        token_path: String::new(),
-        token: String::new(),
-        read_only: Arc::new(AtomicBool::new(false)),
-    };
 
     // 1. Completed library.scan triggers post-work reclamation
     let before_scan = idle_reclaim_count();
@@ -3410,7 +3230,6 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(scan_resp["result"]["ok"], true);
@@ -3424,8 +3243,7 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
     let srv = tokio::spawn(run_unix_rpc_server(
         sock_path.clone(),
         db.clone(),
-        thumb_dir.clone(),
-        mcp.clone(),
+        thumb_dir.clone().clone(),
     ));
     let mut client = None;
     for _ in 0..50 {
@@ -3462,6 +3280,377 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
 }
 
 #[tokio::test]
+async fn subtitles_search_runs_providers_concurrently_with_deterministic_order() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!("luma_sub_parallel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = test_mcp_info();
+
+    // Mock Jellyfin server: 200ms delay on both /Items and /RemoteSearch/Subtitles
+    let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jf_addr = jf_listener.local_addr().unwrap();
+    let jf_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = jf_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let body = if path.starts_with("/Items?") {
+                    json!({
+                        "Items": [{
+                            "Id": "item-par-1",
+                            "Name": "Interstellar",
+                            "MediaSources": [{
+                                "Id": "ms-par-1",
+                                "MediaStreams": [{
+                                    "Type": "Subtitle",
+                                    "Index": 1,
+                                    "Codec": "subrip",
+                                    "Language": "eng",
+                                    "DisplayTitle": "Jellyfin External",
+                                    "IsExternal": true,
+                                    "IsForced": false
+                                }]
+                            }]
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!([{
+                        "Id": "jf-rem-1",
+                        "Name": "Interstellar JF Remote",
+                        "Format": "srt",
+                        "ThreeLetterISOLanguageName": "eng",
+                        "DownloadCount": 100,
+                        "CommunityRating": 5.0,
+                        "IsHashMatch": false
+                    }])
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Mock OpenSubtitles server: configurable delay via AtomicU64 (initially 200ms)
+    let os_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(200));
+    let os_delay_c = Arc::clone(&os_delay_ms);
+    let os_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let os_addr = os_listener.local_addr().unwrap();
+    let os_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = os_listener.accept().await else {
+                break;
+            };
+            let delay = os_delay_c.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let body = json!({
+                    "data": [{
+                        "id": "os-sub-1",
+                        "attributes": {
+                            "language": "en",
+                            "release": "Interstellar.2014.1080p",
+                            "download_count": 2000,
+                            "ratings": 9.0,
+                            "moviehash_match": true,
+                            "hearing_impaired": false,
+                            "foreign_parts_only": false,
+                            "files": [{
+                                "file_id": 9991,
+                                "file_name": "Interstellar.2014.1080p.srt"
+                            }]
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let jf_sid = db
+        .add_source_ex(
+            "Mock JF Sub",
+            "jellyfin",
+            &format!("http://{jf_addr}"),
+            "viewer",
+            "JfSubSecret1",
+            false,
+        )
+        .unwrap()
+        .id;
+
+    let set_resp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "subtitles.config_set",
+            "params": {
+                "apiKey": "MockOsApiKey123",
+                "baseUrl": format!("http://{os_addr}")
+            }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(set_resp["result"]["ok"], true);
+
+    let req_json = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "subtitles.search",
+        "params": {
+            "query": "Interstellar",
+            "language": "en",
+            "sourceId": jf_sid,
+            "itemId": "item-par-1",
+            "provider": "all"
+        }
+    })
+    .to_string();
+
+    // 1. Both providers delayed by 200ms -> parallel fan-out finishes in < 320ms
+    let started = std::time::Instant::now();
+    let resp = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(320),
+        "Expected concurrent subtitles.search across two 200ms providers to finish in < 320ms, took {elapsed:?}"
+    );
+    assert_eq!(resp["result"]["ok"], true);
+
+    let providers = resp["result"]["providers"].as_array().unwrap();
+    let provider_ids: Vec<&str> = providers
+        .iter()
+        .map(|p| p["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(provider_ids, vec!["jellyfin", "opensubtitles"]);
+
+    let results = resp["result"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let ids_first_run: Vec<&str> = results.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids_first_run[0], "stream:ms-par-1:1"); // score 120.0
+    assert_eq!(ids_first_run[1], "9991"); // OpenSubtitles hash match + downloads + rating (~109.0)
+    assert_eq!(ids_first_run[2], "remote:jf-rem-1"); // Jellyfin remote (~86.0)
+
+    // 2. Make OpenSubtitles finish much faster (20ms) than Jellyfin (200ms):
+    //    providers metadata order and sorted candidate IDs must remain identical.
+    os_delay_ms.store(20, Ordering::Relaxed);
+    let resp2 = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    assert_eq!(resp2["result"]["ok"], true);
+    let provider_ids2: Vec<&str> = resp2["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(provider_ids2, vec!["jellyfin", "opensubtitles"]);
+    let ids_second_run: Vec<&str> = resp2["result"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_second_run, ids_first_run);
+
+    jf_srv.abort();
+    os_srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn refresh_epg_feeds_bounds_concurrency_to_four_and_beats_sequential() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!("luma_epg_parallel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    let now = chrono::Utc::now();
+    let start_str = (now - chrono::Duration::minutes(10))
+        .format("%Y%m%d%H%M%S +0000")
+        .to_string();
+    let stop_str = (now + chrono::Duration::minutes(50))
+        .format("%Y%m%d%H%M%S +0000")
+        .to_string();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_c = Arc::clone(&in_flight);
+    let peak_c = Arc::clone(&peak_in_flight);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cur = Arc::clone(&in_flight_c);
+            let peak = Arc::clone(&peak_c);
+            let start = start_str.clone();
+            let stop = stop_str.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+
+                let resp = if path.contains("fail") {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let feed_id = path.trim_start_matches("/epg/").trim_end_matches(".xml");
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <programme start="{start}" stop="{stop}" channel="ch_{feed_id}">
+    <title>Show {feed_id}</title>
+  </programme>
+</tv>"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let urls: Vec<String> = (0..8)
+        .map(|i| format!("http://{addr}/epg/{i}.xml"))
+        .collect();
+
+    let client_c = client.clone();
+    let started = std::time::Instant::now();
+    let res = iptv::refresh_epg_feeds_with_fetcher(db.clone(), urls, move |url| {
+        let http = client_c.clone();
+        async move {
+            let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            resp.text().await.map_err(|e| e.to_string())
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["feedsAttempted"], 8);
+    assert_eq!(res["feedsSucceeded"], 8);
+    assert_eq!(res["programsStored"], 8);
+    assert_eq!(res["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(res["error"], "");
+
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= 4,
+        "Expected EPG concurrency to be capped at 4, observed peak {peak}"
+    );
+    assert!(
+        peak >= 2,
+        "Expected concurrent EPG fetches (peak >= 2), observed peak {peak}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "Expected 8 x 150ms EPG feeds with cap 4 to finish in < 500ms (sequential >= 1200ms), took {elapsed:?}"
+    );
+
+    // Partial failure test: verifies feedsAttempted/feedsSucceeded/programsStored/errors/error
+    let mixed_urls = vec![
+        format!("http://{addr}/epg/ok_a.xml"),
+        format!("http://{addr}/epg/fail_b.xml"),
+        format!("http://{addr}/epg/ok_c.xml"),
+    ];
+    let mixed_res = iptv::refresh_epg_feeds_with_fetcher(db.clone(), mixed_urls, move |url| {
+        let http = client.clone();
+        async move {
+            let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            resp.text().await.map_err(|e| e.to_string())
+        }
+    })
+    .await;
+    assert_eq!(mixed_res["ok"], true);
+    assert_eq!(mixed_res["feedsAttempted"], 3);
+    assert_eq!(mixed_res["feedsSucceeded"], 2);
+    assert_eq!(mixed_res["programsStored"], 2);
+    assert_eq!(mixed_res["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed_res["error"], "");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3479,7 +3668,6 @@ async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
     }
 
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
-    let mcp = test_mcp_info();
     let sock_path = sock_dir.join("hub.sock");
 
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
@@ -3498,7 +3686,6 @@ async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
         sock_path.clone(),
         db.clone(),
         thumb_dir.clone(),
-        mcp.clone(),
         Some(ready_tx),
     ));
 
@@ -3553,7 +3740,6 @@ async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
         sock_path.clone(),
         db.clone(),
         thumb_dir.clone(),
-        mcp.clone(),
         Some(fail_tx),
     )
     .await;

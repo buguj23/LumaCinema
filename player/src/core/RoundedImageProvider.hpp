@@ -134,6 +134,14 @@ public:
         const double scale = (logicalW > 0) ? (static_cast<double>(outW) / static_cast<double>(logicalW)) : 1.0;
         const double rPx = okR ? std::clamp(radiusLogical * scale, 0.0, std::min(outW, outH) * 0.5) : 0.0;
 
+        const QRectF fullSrcRect(0.0, 0.0, src.width(), src.height());
+        if (rPx <= 0.5 && src.width() == outW && src.height() == outH && srcRect == fullSrcRect) {
+            if (size) {
+                *size = src.size();
+            }
+            return src;
+        }
+
         QImage out(outW, outH, QImage::Format_ARGB32_Premultiplied);
         out.fill(Qt::transparent);
 

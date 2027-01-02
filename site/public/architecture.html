@@ -47,7 +47,7 @@
           </button>
         </div>
       </div>
-      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1">
+      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1 max-h-[calc(100vh-5.5rem)] overflow-y-auto">
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="index.html">Overview</a>
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="downloads.html">Downloads</a>
         <a aria-current="page" class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-primary bg-surface-container-high font-medium transition-colors" href="architecture.html">Architecture</a>
@@ -137,21 +137,21 @@
                 <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">ROUTE A 3-TIER MATRIX</span>
               </div>
               <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
-                <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+                <div class="min-w-0 p-4 bento-control bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="font-mono text-[12px] text-primary">Tier 0 · WaylandSubsurfaceMpvHost</span>
                     <span class="px-2 py-0.5 rounded-full bg-hdr-gold/10 border border-hdr-gold/30 font-mono text-[11px] text-hdr-gold">PLANNED TARGET</span>
                   </div>
                   <p class="text-[13px] text-ink-secondary">Planned primary single-window Wayland path (not yet shipped in <code class="font-mono text-[12px] text-ink-primary">main</code>): unmodified stock Vulkan <code class="font-mono text-[12px] text-ink-primary">mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan</code> in a <code class="font-mono text-[12px]">wl_subsurface</code> beneath the matte Bento UI.</p>
                 </div>
-                <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+                <div class="min-w-0 p-4 bento-control bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="font-mono text-[12px] text-status-emerald">Tier 1 · MpvPlayerController</span>
                     <span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-mono text-[11px] text-status-emerald">SHIPPED FALLBACK</span>
                   </div>
                   <p class="text-[13px] text-ink-secondary">Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> baseline (<code class="font-mono text-[12px] text-ink-primary">libmpv</code> embedded OpenGL interop + external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR) and isolated X11 <code class="font-mono text-[12px]">--wid</code> / OpenGL fallback for non-Wayland or constrained environments.</p>
                 </div>
-                <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
+                <div class="min-w-0 p-4 bento-control bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="font-mono text-[12px] text-ink-secondary">Frozen · NativeVideoEngine</span>
                     <span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-mono text-[11px] text-ink-tertiary">FROZEN · DEFAULT-OFF</span>
@@ -217,15 +217,15 @@
             <p class="text-ink-secondary leading-relaxed">Coordinates shared PipeWire graphs and optional ALSA Exclusive sessions alongside a separately licensed managed <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">luma-camilladsp</code> sidecar (with in-graph <code class="font-mono text-[12px]">lavfi</code> fallback).</p>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-4 border-t hairline-divider">
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">ReserveDevice1</div>
               <div class="font-mono text-[12px] text-ink-primary mt-1 tabular-nums">3s release</div>
             </div>
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Relink Debounce</div>
               <div class="font-mono text-[12px] text-ink-primary mt-1 tabular-nums">300ms grace</div>
             </div>
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Hardware Path</div>
               <div class="font-mono text-[12px] text-audio-emerald mt-1">ALSA / PipeWire</div>
             </div>
@@ -239,22 +239,22 @@
               <span class="font-mono text-[11px] text-ink-tertiary">luma-hub</span>
             </div>
             <h3 class="font-serif text-[26px] leading-8 text-ink-primary">Rust luma-hub</h3>
-            <p class="text-ink-secondary leading-relaxed">Memory-safe Tokio daemon isolating SQLite WAL indexing, MCP 2025-11-25, remote Range caching, and credentials outside the C++ playback process.</p>
+            <p class="text-ink-secondary leading-relaxed">Memory-safe Tokio daemon isolating SQLite WAL indexing, Landlock sandboxing, remote Range caching, and credentials outside the C++ playback process.</p>
           </div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-4 border-t hairline-divider">
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Loopback Proxy</div>
               <div class="font-mono text-[12px] text-ink-primary mt-1 [overflow-wrap:anywhere]">MediaStreamProxy</div>
             </div>
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Range Cache</div>
               <div class="font-mono text-[12px] text-ink-primary mt-1 [overflow-wrap:anywhere]">ConcurrentRangeCache</div>
             </div>
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Sandbox</div>
               <div class="font-mono text-[12px] text-gold-accent mt-1">Landlock ABI</div>
             </div>
-            <div class="p-3 rounded-lg bg-sunken-chrome min-w-0">
+            <div class="p-3 bento-control bg-sunken-chrome min-w-0">
               <div class="font-mono text-[11px] text-ink-tertiary">Keyring</div>
               <div class="font-mono text-[12px] text-ink-primary mt-1">D-Bus / Secret Portal</div>
             </div>
@@ -276,7 +276,7 @@
       <div class="bento-tile overflow-hidden bg-theater-backdrop min-w-0">
         <div class="bg-sunken-chrome px-3 py-2 border-b hairline-divider flex items-center justify-between gap-3 min-w-0">
           <code tabindex="0" role="region" aria-label="Hardware HIL probe CLI command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded">scripts/luma-hil-check.sh --check-native-hdr</code>
-          <button class="inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] px-3 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-ink-secondary hover:text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-json-btn" data-copy-target="pipeline-json" data-copy-label="pipeline diagnostics JSON" type="button">
+          <button class="inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] px-3 py-2 bento-control bg-surface-container hover:bg-surface-container-high text-ink-secondary hover:text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-json-btn" data-copy-target="pipeline-json" data-copy-label="pipeline diagnostics JSON" type="button">
             <span class="material-symbols-outlined text-[14px]" aria-hidden="true">content_copy</span>
             <span id="copy-json-label" data-copy-btn-label>Copy JSON</span>
           </button>
@@ -304,7 +304,7 @@
     </section>
   </main>
 
-  <footer class="bg-canvas-background border-t border-white/10 mt-auto">
+  <footer class="bg-canvas-background border-t hairline-divider mt-auto">
     <div class="flex flex-col md:flex-row justify-between items-start md:items-center w-full max-w-7xl mx-auto px-6 py-8 gap-6">
       <div class="max-w-2xl space-y-1.5 min-w-0">
         <p class="text-[13px] text-ink-primary">&copy; 2026 LumaCinema Contributors &middot; First-party source licensed under MIT.</p>

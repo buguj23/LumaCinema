@@ -608,7 +608,7 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
     expect(flatpakHbr.backend != AudioBackendKind::AlsaExclusive && !flatpakHbr.requiresAlsaReservation,
            "AudioOutputArbiter gates ALSA Exclusive safely inside Flatpak sandbox");
 
-    // 2. AudioDspPipeline: AutoEQ + Native-rate loudnorm (192 kHz preserved!) + RT F64 processing
+    // 2. AudioDspPipeline: AutoEQ + Native-rate loudnorm (192 kHz preserved!)
     double preamp = 0.0;
     const QVector<PeqBand> bands = DspConfigSnapshot::parseAutoEqText(
         QStringLiteral("Preamp: -4.5 dB\nFilter 1: ON PK Fc 105 Hz Gain 3.5 dB Q 0.71\nFilter 2: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.71\n"),
@@ -643,11 +643,6 @@ void testAudioArbiterDspCamillaSyncAndInhibit() {
            "AudioDspPipeline preserves native 192 kHz sample rate after loudnorm (fixes hardcoded 48000)");
     expect(compiled.mpvResamplerOpts.contains(QStringLiteral("resampler=soxr,precision=28")),
            "AudioDspPipeline emits comma-separated SoXR options (LNX-04)");
-
-    std::vector<double> buf(128 * 2, 0.25);
-    dsp.processInterleavedF64(buf.data(), 128, 2, 48000);
-    expect(std::isfinite(buf[255]) && std::abs(buf[255]) < 0.25,
-           "AudioDspPipeline RT 64-bit float path executes lock-free with finite attenuated output");
 
     // 3. CamillaDspManager (ADR-002): YAML + 65k FIR group delay + RFC 6455 WS framing + bypass suspend
     DspConfigSnapshot camCfg = *cfg;

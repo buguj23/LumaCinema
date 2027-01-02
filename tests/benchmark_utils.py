@@ -29,7 +29,39 @@ TESTS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TESTS_DIR.parent
 DEFAULT_SCHEMA_PATH = TESTS_DIR / "benchmark_schema.json"
 
-VALID_HARNESSES = ("performance_stress", "luma_hil", "frame_pacer_benchmark")
+VALID_HARNESSES = ("performance_stress", "luma_hil", "frame_pacer_benchmark", "mpv_comparison")
+
+HOME_PATH_RE = re.compile(r"(?:^|(?<=[\s`'\"(=:]))(/(?:home|Users)/[^/\s`'\"()]+(?:/[^\s`'\"()]*)?)")
+
+
+def redact_home_paths(text: str) -> str:
+    """Redact personal /home/<user>/ or /Users/<user>/ paths from arbitrary text."""
+    def _replace(match: re.Match[str]) -> str:
+        raw = match.group(1)
+        parts = raw.split("/", 3)
+        if len(parts) >= 4 and parts[3]:
+            return f"<redacted-home>/{parts[3]}"
+        return "<redacted-home>"
+
+    return HOME_PATH_RE.sub(_replace, text)
+
+
+def find_home_path_leaks(obj: Any, *, prefix: str = "") -> list[str]:
+    """Recursively scan a JSON-like structure for personal /home/<user>/ path leaks."""
+    leaks: list[str] = []
+    if isinstance(obj, str):
+        for match in HOME_PATH_RE.finditer(obj):
+            loc = prefix or "<root>"
+            leaks.append(f"{loc}: {match.group(1)}")
+    elif isinstance(obj, dict):
+        for k, v in obj.items():
+            key_path = f"{prefix}.{k}" if prefix else str(k)
+            leaks.extend(find_home_path_leaks(v, prefix=key_path))
+    elif isinstance(obj, (list, tuple)):
+        for idx, item in enumerate(obj):
+            item_path = f"{prefix}[{idx}]"
+            leaks.extend(find_home_path_leaks(item, prefix=item_path))
+    return leaks
 
 DEFAULT_THRESHOLDS: dict[str, float | int] = {
     "max_latency_regression_pct": 20.0,
@@ -571,6 +603,8 @@ def validate_benchmark_document(doc: Any, schema_path: Path | None = None) -> li
                 errors.append(f"host.{key} must be a string")
         if "is_software_rasterizer" in host and not isinstance(host["is_software_rasterizer"], bool):
             errors.append("host.is_software_rasterizer must be a boolean")
+        if "software_decode" in host and host["software_decode"] is not None and not isinstance(host["software_decode"], bool):
+            errors.append("host.software_decode must be a boolean or null")
         if "logical_cpus" in host and host["logical_cpus"] is not None:
             if not isinstance(host["logical_cpus"], int) or isinstance(host["logical_cpus"], bool) or host["logical_cpus"] < 1:
                 errors.append("host.logical_cpus must be an integer >= 1 or null")
@@ -618,6 +652,65 @@ def validate_benchmark_document(doc: Any, schema_path: Path | None = None) -> li
                         if not isinstance(pdata, dict) or pdata.get("status") not in ("ok", "unavailable"):
                             errors.append(f"invalid metrics.power.phases.{pname}.status")
 
+        mpv_cmp = metrics.get("mpv_comparison")
+        if mpv_cmp is not None:
+            if not isinstance(mpv_cmp, dict):
+                errors.append("metrics.mpv_comparison must be an object or null")
+            else:
+                if mpv_cmp.get("source_kind") not in ("synthetic_fixtures", "user_media_dir", "reference_workstation"):
+                    errors.append(f"invalid metrics.mpv_comparison.source_kind: {mpv_cmp.get('source_kind')!r}")
+                if not isinstance(mpv_cmp.get("window_size"), str) or not mpv_cmp["window_size"].strip():
+                    errors.append("metrics.mpv_comparison.window_size must be a non-empty string")
+                if not _is_num(mpv_cmp.get("duration_sec")) or float(mpv_cmp["duration_sec"]) <= 0:
+                    errors.append("metrics.mpv_comparison.duration_sec must be a positive number")
+                if "software_labeled" in mpv_cmp and not isinstance(mpv_cmp["software_labeled"], bool):
+                    errors.append("metrics.mpv_comparison.software_labeled must be a boolean")
+                tel = mpv_cmp.get("telemetry_availability")
+                if tel is not None:
+                    if not isinstance(tel, dict):
+                        errors.append("metrics.mpv_comparison.telemetry_availability must be an object")
+                    else:
+                        for tkey in ("rapl", "gpu_power", "vapoursynth"):
+                            if tkey in tel and tel[tkey] not in ("available", "unavailable"):
+                                errors.append(f"invalid metrics.mpv_comparison.telemetry_availability.{tkey}: {tel[tkey]!r}")
+                entries = mpv_cmp.get("entries")
+                if not isinstance(entries, list) or not entries:
+                    errors.append("metrics.mpv_comparison.entries must be a non-empty list")
+                else:
+                    for idx, entry in enumerate(entries):
+                        if not isinstance(entry, dict):
+                            errors.append(f"metrics.mpv_comparison.entries[{idx}] must be an object")
+                            continue
+                        for req_str in ("clip", "player", "mode", "active_decode"):
+                            if not isinstance(entry.get(req_str), str) or not entry[req_str].strip():
+                                errors.append(f"metrics.mpv_comparison.entries[{idx}].{req_str} must be a non-empty string")
+                        for opt_num in (
+                            "cold_start_ms",
+                            "first_frame_ms",
+                            "rss_peak_mb",
+                            "pss_peak_mb",
+                            "cpu_percent",
+                            "rapl_avg_watts",
+                            "gpu_power_watts",
+                            "gpu_util_percent",
+                            "measured_fps",
+                            "p50_frame_ms",
+                            "p99_frame_ms",
+                        ):
+                            val = entry.get(opt_num)
+                            if val is not None and not _is_num(val):
+                                errors.append(f"metrics.mpv_comparison.entries[{idx}].{opt_num} must be numeric or null")
+                        dropped = entry.get("dropped_frames")
+                        if dropped is not None and (not isinstance(dropped, int) or isinstance(dropped, bool) or dropped < 0):
+                            errors.append(f"metrics.mpv_comparison.entries[{idx}].dropped_frames must be an integer >= 0 or null")
+                        if "is_software_decode" in entry and not isinstance(entry["is_software_decode"], bool):
+                            errors.append(f"metrics.mpv_comparison.entries[{idx}].is_software_decode must be a boolean")
+                        for status_key in ("rapl_status", "gpu_telemetry_status"):
+                            if status_key in entry and entry[status_key] not in ("ok", "unavailable"):
+                                errors.append(f"invalid metrics.mpv_comparison.entries[{idx}].{status_key}: {entry[status_key]!r}")
+        elif doc.get("harness") == "mpv_comparison":
+            errors.append("harness='mpv_comparison' requires metrics.mpv_comparison")
+
     thresholds = doc.get("thresholds")
     if thresholds is not None:
         if not isinstance(thresholds, dict):
@@ -631,6 +724,9 @@ def validate_benchmark_document(doc: Any, schema_path: Path | None = None) -> li
     if notes is not None:
         if not isinstance(notes, list) or not all(isinstance(n, str) for n in notes):
             errors.append("notes must be a list of strings")
+
+    for leak in find_home_path_leaks(doc):
+        errors.append(f"personal home path leak detected at {leak}")
 
     return errors
 
@@ -853,6 +949,27 @@ def compare_benchmarks(
             diffs.append(_eval_metric(f"power.{phase}.rss_peak_mb", "rss", "MB", base_pwr[phase].get("rss_peak_mb"), cur_pwr[phase].get("rss_peak_mb"), eff_thresholds))
         if "fd_peak" in cur_pwr[phase] or "fd_peak" in base_pwr[phase]:
             diffs.append(_eval_metric(f"power.{phase}.fd_peak", "fd", "fds", base_pwr[phase].get("fd_peak"), cur_pwr[phase].get("fd_peak"), eff_thresholds))
+
+    # 8. mpv comparison entries
+    cur_cmp = {
+        f"{e.get('clip')}:{e.get('player')}:{e.get('mode')}": e
+        for e in ((cur_m.get("mpv_comparison") or {}).get("entries") or [])
+        if isinstance(e, dict) and e.get("clip") and e.get("player")
+    }
+    base_cmp = {
+        f"{e.get('clip')}:{e.get('player')}:{e.get('mode')}": e
+        for e in ((base_m.get("mpv_comparison") or {}).get("entries") or [])
+        if isinstance(e, dict) and e.get("clip") and e.get("player")
+    }
+    for key in sorted(set(cur_cmp) & set(base_cmp)):
+        for field in ("cold_start_ms", "first_frame_ms", "p50_frame_ms", "p99_frame_ms"):
+            if field in cur_cmp[key] or field in base_cmp[key]:
+                diffs.append(_eval_metric(f"mpv_comparison.{key}.{field}", "latency", "ms", base_cmp[key].get(field), cur_cmp[key].get(field), eff_thresholds))
+        for field in ("rss_peak_mb", "pss_peak_mb"):
+            if field in cur_cmp[key] or field in base_cmp[key]:
+                diffs.append(_eval_metric(f"mpv_comparison.{key}.{field}", "rss", "MB", base_cmp[key].get(field), cur_cmp[key].get(field), eff_thresholds))
+        if "rapl_avg_watts" in cur_cmp[key] or "rapl_avg_watts" in base_cmp[key]:
+            diffs.append(_eval_metric(f"mpv_comparison.{key}.rapl_avg_watts", "power", "W", base_cmp[key].get("rapl_avg_watts"), cur_cmp[key].get("rapl_avg_watts"), eff_thresholds))
 
     regressions = [d for d in diffs if d["status"] == "regressed"]
     if not host_compat["compatible"] and not allow_host_mismatch:

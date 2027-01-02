@@ -134,7 +134,6 @@ private:
     uint32_t m_preferredVendorId = 0;
     uint32_t m_preferredDeviceId = 0;
     QByteArray m_preferredUuid;
-    QString m_preferredDeviceName;
     QString m_primaryGpuName = QStringLiteral("GPU 按需探测（待机节能中）");
     QString m_vaapiDriverHint;
     QString m_driverInfo;
