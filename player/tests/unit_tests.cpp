@@ -4739,15 +4739,28 @@ void testHubClientWatchdogIdleAndTrafficReset() {
     };
 
     HubClient client(nullptr);
+    expect(client.watchdogIntervalMsForTest() >= 120000,
+           "HubClient relaxes default foreground watchdog interval to >= 120s (>= 4x fewer wakeups than 25s)");
     client.setSocketPath(sockPath);
     client.setPingTimeoutForTest(250);
-    client.setWatchdogIntervalForTest(140);
 
+    // 0. With default relaxed foreground watchdog (>= 120s), quiet foreground idle sends no spurious pings
     client.ping();
     expect(waitUntil([&]() { return client.connected(); }),
            "HubClient connects and enters Ready state for watchdog idle/traffic test");
     expect(client.isWatchdogTimerActiveForTest(),
            "HubClient starts m_watchdogTimer when active and Ready");
+    const int pingsAfterConnect = pingCount;
+    QElapsedTimer quietForegroundTimer;
+    quietForegroundTimer.start();
+    while (quietForegroundTimer.elapsed() < 260) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(pingCount == pingsAfterConnect,
+           "HubClient sends zero watchdog hub.ping wakeups during quiet foreground idle under default interval");
+
+    client.setWatchdogIntervalForTest(140);
 
     // 1. Active RPC traffic resets m_watchdogTimer so no redundant hub.ping fires during steady RPC responses
     const int pingsBeforeTraffic = pingCount;
