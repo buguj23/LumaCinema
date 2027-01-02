@@ -396,6 +396,10 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume, std::optional<bool> paused) {
     if (!m_mpv) return;
+    if (m_native) {
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (m_native->suppressMpv && !m_native->startingMpv) {
         m_native->generation = m_session.generation();
         m_native->pendingNative.reset();
@@ -653,6 +657,11 @@ void MpvPlayerController::togglePause() {
 }
 
 void MpvPlayerController::setPaused(bool pause) {
+    if (m_native && !pause) {
+        m_native->desiredPaused = false;
+        m_native->pauseAfterFallbackSeek = false;
+        m_native->pauseAfterFallbackSeekGeneration = 0;
+    }
     if (nativePlaybackSelected() || nativeTransitionPending()) {
         if (pause) flushProgress();
         m_native->desiredPaused = m_paused = pause;
