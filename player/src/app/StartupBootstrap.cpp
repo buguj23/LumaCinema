@@ -916,9 +916,26 @@ int runSelfTestMode(QGuiApplication &app,
             IVideoEngine &videoEngine = player;
             videoEngine.openMedia(request);
         });
-        QTimer::singleShot(cli.selfTestDurationMs + 600, &app, [finishSelfTest]() {
-            finishSelfTest(-1);
-        });
+        const bool waitForVideoFrame =
+            (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"));
+        if (waitForVideoFrame) {
+            auto playbackTimerStarted = std::make_shared<bool>(false);
+            QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app,
+                             [playbackTimerStarted, durationMs = cli.selfTestDurationMs, &app, finishSelfTest]() {
+                                 if (*playbackTimerStarted) return;
+                                 *playbackTimerStarted = true;
+                                 QTimer::singleShot(durationMs, &app, [finishSelfTest]() {
+                                     finishSelfTest(-1);
+                                 });
+                             });
+            QTimer::singleShot(cli.selfTestDurationMs + 8000, &app, [finishSelfTest]() {
+                finishSelfTest(-1);
+            });
+        } else {
+            QTimer::singleShot(cli.selfTestDurationMs + 600, &app, [finishSelfTest]() {
+                finishSelfTest(-1);
+            });
+        }
     }
 
     return app.exec();

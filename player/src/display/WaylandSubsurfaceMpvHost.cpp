@@ -1,23 +1,13 @@
-#include "display/WaylandSubsurfaceMpvHost.hpp"
-#include "display/WaylandDisplayAdapter.hpp"
-#include "display/WaylandSubsurfaceHostClient.hpp"
+#include "display/WaylandSubsurfaceMpvHostPrivate.hpp"
 
 #include <QAbstractEventDispatcher>
 #include <QCoreApplication>
 #include <QDebug>
-#include <QPointer>
-#include <QQuickWindow>
-#include <QSocketNotifier>
-#include <QTimer>
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstring>
-#include <unordered_map>
-#include <unordered_set>
-#include <vector>
 
 #ifdef Q_OS_UNIX
 #include <cerrno>
@@ -29,9 +19,6 @@
 #endif
 
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
-#include <wayland-client-core.h>
-#include <wayland-server.h>
-
 #ifdef LUMA_HAS_WL_XDG_SHELL
 #include "wayland-xdg-shell-server-protocol.h"
 #endif
@@ -64,81 +51,8 @@ namespace {
 
 constexpr int kDefaultResizeDebounceMs = 16;
 constexpr int kSyncResizeFallbackMs = 160;
-constexpr int kMaxWaylandArgs = 20;
 
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
-
-int parseSignatureTokens(const char *sig, char *outTokens, bool *outNullable, int maxTokens) {
-    if (!sig) return 0;
-    const char *p = sig;
-    // Skip optional leading since-version digits
-    while (*p >= '0' && *p <= '9') {
-        ++p;
-    }
-    int count = 0;
-    bool nullable = false;
-    while (*p && count < maxTokens) {
-        if (*p == '?') {
-            nullable = true;
-            ++p;
-            continue;
-        }
-        outTokens[count] = *p;
-        if (outNullable) outNullable[count] = nullable;
-        nullable = false;
-        ++count;
-        ++p;
-    }
-    return count;
-}
-
-void closeAllMessageFds(const wl_message *msg, wl_argument *args) {
-#ifdef Q_OS_UNIX
-    if (!msg || !args) return;
-    char tokens[kMaxWaylandArgs];
-    const int n = parseSignatureTokens(msg->signature, tokens, nullptr, kMaxWaylandArgs);
-    for (int i = 0; i < n; ++i) {
-        if (tokens[i] == 'h' && args[i].h >= 0) {
-            ::close(args[i].h);
-            args[i].h = -1;
-        }
-    }
-#else
-    Q_UNUSED(msg);
-    Q_UNUSED(args);
-#endif
-}
-
-bool isDestructorRequest(const wl_interface *iface, const char *reqName) {
-    if (!reqName) return false;
-    if (std::strcmp(reqName, "destroy") == 0 || std::strcmp(reqName, "release") == 0) {
-        return true;
-    }
-    if (iface && iface->name && std::strcmp(reqName, "create") == 0) {
-        if (std::strcmp(iface->name, "wp_image_description_creator_params_v1") == 0
-            || std::strcmp(iface->name, "wp_image_description_creator_icc_v1") == 0
-            || std::strcmp(iface->name, "wp_image_description_creator_windows_scrgb_v1") == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool isSelfDestroyingEvent(const wl_interface *iface, const char *evtName) {
-    if (!iface || !iface->name || !evtName) return false;
-    if (std::strcmp(iface->name, "wl_callback") == 0 && std::strcmp(evtName, "done") == 0) {
-        return true;
-    }
-    if (std::strcmp(iface->name, "wp_presentation_feedback") == 0
-        && (std::strcmp(evtName, "presented") == 0 || std::strcmp(evtName, "discarded") == 0)) {
-        return true;
-    }
-    if (std::strcmp(iface->name, "wp_image_description_info_v1") == 0
-        && std::strcmp(evtName, "done") == 0) {
-        return true;
-    }
-    return false;
-}
 
 const wl_interface *resolveForwardedInterface(const char *ifaceName, uint32_t *maxVersionOut) {
     if (!ifaceName) return nullptr;
@@ -181,1336 +95,583 @@ const wl_interface *resolveForwardedInterface(const char *ifaceName, uint32_t *m
 
 } // namespace
 
-struct WaylandSubsurfaceMpvHost::Impl {
-    WaylandSubsurfaceMpvHost *owner = nullptr;
-    QPointer<WaylandDisplayAdapter> adapter;
-    QPointer<QQuickWindow> observedWindow;
-    QMetaObject::Connection winWidthConn;
-    QMetaObject::Connection winHeightConn;
-    QMetaObject::Connection winVisibleConn;
-    QMetaObject::Connection winScreenConn;
-    QMetaObject::Connection winDestroyedConn;
-
-    QTimer *resizeDebounceTimer = nullptr;
-    QTimer *syncFallbackTimer = nullptr;
-    int resizeDebounceMs = kDefaultResizeDebounceMs;
-
-    QRectF logicalRect{0.0, 0.0, 1280.0, 720.0};
-    double devicePixelRatio = 1.0;
-    VideoPostParams postParams;
-    SurfaceHostStats stats;
-
-    bool serverRunning = false;
-    bool subsurfaceAttached = false;
-    bool placedBelowParent = false;
-    bool emptyInputRegion = false;
-    bool syncResizeActive = false;
-    bool resizeConfigurePending = false;
-    bool tearingDown = false;
-    bool ready = false;
-    int completedSyncResizeCount = 0;
-    uint32_t nextConfigureSerial = 1;
-    uint32_t lastSentConfigureSerial = 0;
-    uint32_t lastAckedConfigureSerial = 0;
-    int clientSocketFd = -1;
-    QString listeningSocketName;
-
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
-    struct ForwardedGlobal {
-        Impl *impl = nullptr;
-        uint32_t hostName = 0;
-        uint32_t serverName = 0;
-        uint32_t version = 1;
-        const wl_interface *interface = nullptr;
-    };
 
-    struct ServerGlobalEntry {
-        uint32_t serverName = 0;
-        const wl_interface *interface = nullptr;
-        uint32_t version = 1;
-        void *bindData = nullptr;
-        wl_global_bind_func_t bindFn = nullptr;
-    };
+wl_display *WaylandSubsurfaceMpvHost::Impl::hostDisplay() const {
+    return adapter ? adapter->nativeDisplay() : nullptr;
+}
 
-    struct PendingHostSync {
-        uint64_t seq = 0;
-        wl_host::HostSyncBarrier *barrier = nullptr;
-    };
-
-    struct DeferredClientSync {
-        Impl *impl = nullptr;
-        wl_resource *callbackRes = nullptr;
-        uint64_t waitForHostSeq = 0;
-        wl_listener destroyListener{};
-    };
-
-    struct ProxyObject {
-        Impl *impl = nullptr;
-        const wl_interface *interface = nullptr;
-        wl_resource *clientRes = nullptr;
-        wl_proxy *hostProxy = nullptr;
-        bool hostOwned = true;
-    };
-
-    struct LocalSurface {
-        Impl *impl = nullptr;
-        wl_resource *surfaceRes = nullptr;
-        wl_surface *hostSurface = nullptr; // non-null when bridged to host compositor
-        bool isSubsurface = false;
-    };
-
-    struct XdgSurfaceState {
-        Impl *impl = nullptr;
-        wl_resource *xdgSurfaceRes = nullptr;
-        wl_resource *toplevelRes = nullptr;
-        wl_resource *clientSurfaceRes = nullptr;
-        wl_surface *hostSurface = nullptr;
-    };
-
-    wl_display *serverDisplay = nullptr;
-    wl_client *client = nullptr;
-    wl_listener clientCreatedListener{};
-    bool clientCreatedListenerRegistered = false;
-    wl_listener clientDestroyListener{};
-    bool clientDestroyListenerRegistered = false;
-    QSocketNotifier *socketNotifier = nullptr;
-    QTimer *hostSyncPumpTimer = nullptr;
-    wl_event_queue *hostQueue = nullptr;
-    QMetaObject::Connection hostQueueAwakeConn;
-    QMetaObject::Connection hostQueueBlockConn;
-
-    wl_host::HostRegistry *hostRegistry = nullptr;
-    std::vector<std::unique_ptr<ForwardedGlobal>> forwardedGlobals;
-    uint32_t nextServerGlobalName = 1;
-    std::vector<ServerGlobalEntry> serverGlobals;
-    std::unordered_set<wl_resource *> clientRegistries;
-
-    uint64_t nextHostSyncSeq = 0;
-    uint64_t completedHostSyncSeq = 0;
-    uint64_t initialGlobalsSyncSeq = 0;
-    bool hostGlobalsReady = false;
-    std::vector<PendingHostSync> pendingHostSyncs;
-    std::vector<DeferredClientSync *> deferredClientSyncs;
-
-    std::unordered_map<wl_resource *, ProxyObject *> resourceToProxy;
-    std::unordered_map<wl_proxy *, ProxyObject *> hostToProxy;
-    std::unordered_map<wl_resource *, LocalSurface *> localSurfaces;
-    std::unordered_set<XdgSurfaceState *> xdgSurfaces;
-    std::unordered_map<wl_surface *, wp_viewport *> clientOwnedViewports;
-
-    wl_surface *activeMpvHostSurface = nullptr;
-    wl_subsurface *hostSubsurface = nullptr;
-    wp_viewport *hostViewport = nullptr;
-    bool hostViewportOwned = false;
-    XdgSurfaceState *activeXdgSurface = nullptr;
-
-    wl_display *hostDisplay() const {
-        return adapter ? adapter->nativeDisplay() : nullptr;
+void WaylandSubsurfaceMpvHost::Impl::flushHostDisplay() const {
+    if (wl_display *dpy = hostDisplay()) {
+        wl_display_flush(dpy);
     }
+}
 
-    void flushHostDisplay() const {
-        if (wl_display *dpy = hostDisplay()) {
-            wl_display_flush(dpy);
-        }
+void WaylandSubsurfaceMpvHost::Impl::flushServerClients() const {
+    if (serverDisplay) {
+        wl_display_flush_clients(serverDisplay);
     }
+}
 
-    void flushServerClients() const {
-        if (serverDisplay) {
-            wl_display_flush_clients(serverDisplay);
-        }
-    }
-
-    void pumpHostQueue() {
-        if (tearingDown || !hostQueue) return;
-        wl_display *dpy = hostDisplay();
-        if (!dpy) return;
-        wl_display_dispatch_queue_pending(dpy, hostQueue);
-        if (tearingDown || !hostQueue) return;
+void WaylandSubsurfaceMpvHost::Impl::pumpHostQueue() {
+    if (tearingDown || !hostQueue) return;
+    wl_display *dpy = hostDisplay();
+    if (!dpy) return;
+    wl_display_dispatch_queue_pending(dpy, hostQueue);
+    if (tearingDown || !hostQueue) return;
 #ifdef Q_OS_UNIX
-        if (adapter && adapter->isExternalDisplay()) {
-            if (wl_display_prepare_read_queue(dpy, hostQueue) == 0) {
-                struct pollfd pfd{};
-                pfd.fd = wl_display_get_fd(dpy);
-                pfd.events = POLLIN;
-                if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
-                    wl_display_read_events(dpy);
-                } else {
-                    wl_display_cancel_read(dpy);
-                }
-                if (!tearingDown && hostQueue) {
-                    wl_display_dispatch_queue_pending(dpy, hostQueue);
-                }
-            }
-        }
-#endif
-        if (!tearingDown) {
-            flushServerClients();
-        }
-    }
-
-    uint32_t registerServerGlobal(const wl_interface *iface, uint32_t version,
-                                  void *bindData, wl_global_bind_func_t bindFn) {
-        if (!iface || !bindFn) return 0;
-        const uint32_t sname = nextServerGlobalName++;
-        serverGlobals.push_back(ServerGlobalEntry{sname, iface, version, bindData, bindFn});
-        for (wl_resource *regRes : clientRegistries) {
-            if (regRes) {
-                wl_registry_send_global(regRes, sname, iface->name, version);
-            }
-        }
-        flushServerClients();
-        return sname;
-    }
-
-    void unregisterServerGlobal(uint32_t sname) {
-        if (sname == 0) return;
-        serverGlobals.erase(
-            std::remove_if(serverGlobals.begin(), serverGlobals.end(),
-                           [sname](const ServerGlobalEntry &e) { return e.serverName == sname; }),
-            serverGlobals.end());
-        for (wl_resource *regRes : clientRegistries) {
-            if (regRes) {
-                wl_registry_send_global_remove(regRes, sname);
-            }
-        }
-        flushServerClients();
-    }
-
-    void resolveDeferredClientSyncs() {
-        if (tearingDown || !serverDisplay) return;
-        std::vector<DeferredClientSync *> readySyncs;
-        for (auto it = deferredClientSyncs.begin(); it != deferredClientSyncs.end();) {
-            DeferredClientSync *ds = *it;
-            if (ds && ds->waitForHostSeq <= completedHostSyncSeq) {
-                readySyncs.push_back(ds);
-                it = deferredClientSyncs.erase(it);
+    if (adapter && adapter->isExternalDisplay()) {
+        if (wl_display_prepare_read_queue(dpy, hostQueue) == 0) {
+            struct pollfd pfd{};
+            pfd.fd = wl_display_get_fd(dpy);
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                wl_display_read_events(dpy);
             } else {
-                ++it;
+                wl_display_cancel_read(dpy);
             }
-        }
-        for (DeferredClientSync *ds : readySyncs) {
-            wl_list_remove(&ds->destroyListener.link);
-            wl_resource *cbRes = ds->callbackRes;
-            delete ds;
-            if (cbRes) {
-                wl_callback_send_done(cbRes, wl_display_next_serial(serverDisplay));
-                wl_resource_destroy(cbRes);
+            if (!tearingDown && hostQueue) {
+                wl_display_dispatch_queue_pending(dpy, hostQueue);
             }
-        }
-        if (!readySyncs.empty()) {
-            flushServerClients();
         }
     }
-
-    void updateHostQueuePumpTimer() {
-        if (!hostSyncPumpTimer) return;
-        if (tearingDown || !hostQueue) {
-            hostSyncPumpTimer->stop();
-            return;
-        }
-        const bool syncPending = (!hostGlobalsReady || completedHostSyncSeq < nextHostSyncSeq);
-        if (syncPending) {
-            if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 2) {
-                hostSyncPumpTimer->start(2);
-            }
-            return;
-        }
-        if (!hostToProxy.empty()) {
-            if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 4) {
-                hostSyncPumpTimer->start(4);
-            }
-            return;
-        }
-        hostSyncPumpTimer->stop();
+#endif
+    if (!tearingDown) {
+        flushServerClients();
     }
+}
 
-    void completeHostSyncBarrier(uint64_t seq) {
-        if (tearingDown) return;
-        for (auto it = pendingHostSyncs.begin(); it != pendingHostSyncs.end(); ++it) {
-            if (it->seq == seq) {
-                wl_host::HostSyncBarrier *b = it->barrier;
-                pendingHostSyncs.erase(it);
-                wl_host::destroyHostSyncBarrier(b);
-                break;
-            }
+uint32_t WaylandSubsurfaceMpvHost::Impl::registerServerGlobal(const wl_interface *iface, uint32_t version,
+                                                              void *bindData, wl_global_bind_func_t bindFn) {
+    if (!iface || !bindFn) return 0;
+    const uint32_t sname = nextServerGlobalName++;
+    serverGlobals.push_back(ServerGlobalEntry{sname, iface, version, bindData, bindFn});
+    for (wl_resource *regRes : clientRegistries) {
+        if (regRes) {
+            wl_registry_send_global(regRes, sname, iface->name, version);
         }
-        if (seq > completedHostSyncSeq) {
-            completedHostSyncSeq = seq;
-        }
-        resolveDeferredClientSyncs();
-        updateHostQueuePumpTimer();
     }
+    flushServerClients();
+    return sname;
+}
 
-    void enqueueHostSyncBarrier() {
-        if (tearingDown || !hostRegistry) return;
-        const uint64_t seq = ++nextHostSyncSeq;
-        wl_host::HostSyncBarrier *barrier = wl_host::createHostSyncBarrier(
-            hostRegistry, [this, seq]() { completeHostSyncBarrier(seq); });
-        if (!barrier) {
-            completeHostSyncBarrier(seq);
-            return;
+void WaylandSubsurfaceMpvHost::Impl::unregisterServerGlobal(uint32_t sname) {
+    if (sname == 0) return;
+    serverGlobals.erase(
+        std::remove_if(serverGlobals.begin(), serverGlobals.end(),
+                       [sname](const ServerGlobalEntry &e) { return e.serverName == sname; }),
+        serverGlobals.end());
+    for (wl_resource *regRes : clientRegistries) {
+        if (regRes) {
+            wl_registry_send_global_remove(regRes, sname);
         }
-        pendingHostSyncs.push_back(PendingHostSync{seq, barrier});
-        updateHostQueuePumpTimer();
     }
+    flushServerClients();
+}
 
-    void cancelPendingSyncsForTeardown() {
-        for (auto &ps : pendingHostSyncs) {
-            if (ps.barrier) {
-                wl_host::destroyHostSyncBarrier(ps.barrier);
-                ps.barrier = nullptr;
-            }
+void WaylandSubsurfaceMpvHost::Impl::resolveDeferredClientSyncs() {
+    if (tearingDown || !serverDisplay) return;
+    std::vector<DeferredClientSync *> readySyncs;
+    for (auto it = deferredClientSyncs.begin(); it != deferredClientSyncs.end();) {
+        DeferredClientSync *ds = *it;
+        if (ds && ds->waitForHostSeq <= completedHostSyncSeq) {
+            readySyncs.push_back(ds);
+            it = deferredClientSyncs.erase(it);
+        } else {
+            ++it;
         }
-        pendingHostSyncs.clear();
-
-        for (DeferredClientSync *ds : deferredClientSyncs) {
-            if (ds) {
-                wl_list_remove(&ds->destroyListener.link);
-                delete ds;
-            }
-        }
-        deferredClientSyncs.clear();
     }
-
-    static void onDeferredClientSyncDestroyed(wl_listener *listener, void *) {
-        DeferredClientSync *ds = wl_container_of(listener, ds, destroyListener);
-        if (!ds) return;
+    for (DeferredClientSync *ds : readySyncs) {
         wl_list_remove(&ds->destroyListener.link);
-        if (ds->impl) {
-            auto &vec = ds->impl->deferredClientSyncs;
-            vec.erase(std::remove(vec.begin(), vec.end(), ds), vec.end());
-        }
+        wl_resource *cbRes = ds->callbackRes;
         delete ds;
-    }
-
-    static void onClientRegistryDestroy(wl_resource *res) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(res));
-        if (impl) {
-            impl->clientRegistries.erase(res);
+        if (cbRes) {
+            wl_callback_send_done(cbRes, wl_display_next_serial(serverDisplay));
+            wl_resource_destroy(cbRes);
         }
     }
+    if (!readySyncs.empty()) {
+        flushServerClients();
+    }
+}
 
-    static void clientRegistryBind(wl_client *wlClient, wl_resource *regRes, uint32_t name,
-                                   const char *interfaceName, uint32_t version, uint32_t id) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(regRes));
-        if (!impl || impl->tearingDown || !interfaceName) return;
-        for (const auto &entry : impl->serverGlobals) {
-            if (entry.serverName == name) {
-                if (!entry.interface || std::strcmp(entry.interface->name, interfaceName) != 0
-                    || version == 0 || version > entry.version) {
-                    wl_resource_post_error(
-                        regRes, WL_DISPLAY_ERROR_INVALID_OBJECT,
-                        "invalid interface or version for global %u", name);
-                    return;
-                }
-                entry.bindFn(wlClient, entry.bindData, version, id);
+void WaylandSubsurfaceMpvHost::Impl::updateHostQueuePumpTimer() {
+    if (!hostSyncPumpTimer) return;
+    if (tearingDown || !hostQueue) {
+        hostSyncPumpTimer->stop();
+        return;
+    }
+    const bool syncPending = (!hostGlobalsReady || completedHostSyncSeq < nextHostSyncSeq);
+    if (syncPending) {
+        if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 2) {
+            hostSyncPumpTimer->start(2);
+        }
+        return;
+    }
+    if (!hostToProxy.empty()) {
+        if (!hostSyncPumpTimer->isActive() || hostSyncPumpTimer->interval() != 4) {
+            hostSyncPumpTimer->start(4);
+        }
+        return;
+    }
+    hostSyncPumpTimer->stop();
+}
+
+void WaylandSubsurfaceMpvHost::Impl::completeHostSyncBarrier(uint64_t seq) {
+    if (tearingDown) return;
+    for (auto it = pendingHostSyncs.begin(); it != pendingHostSyncs.end(); ++it) {
+        if (it->seq == seq) {
+            wl_host::HostSyncBarrier *b = it->barrier;
+            pendingHostSyncs.erase(it);
+            wl_host::destroyHostSyncBarrier(b);
+            break;
+        }
+    }
+    if (seq > completedHostSyncSeq) {
+        completedHostSyncSeq = seq;
+    }
+    resolveDeferredClientSyncs();
+    updateHostQueuePumpTimer();
+}
+
+void WaylandSubsurfaceMpvHost::Impl::enqueueHostSyncBarrier() {
+    if (tearingDown || !hostRegistry) return;
+    const uint64_t seq = ++nextHostSyncSeq;
+    wl_host::HostSyncBarrier *barrier = wl_host::createHostSyncBarrier(
+        hostRegistry, [this, seq]() { completeHostSyncBarrier(seq); });
+    if (!barrier) {
+        completeHostSyncBarrier(seq);
+        return;
+    }
+    pendingHostSyncs.push_back(PendingHostSync{seq, barrier});
+    updateHostQueuePumpTimer();
+}
+
+void WaylandSubsurfaceMpvHost::Impl::cancelPendingSyncsForTeardown() {
+    for (auto &ps : pendingHostSyncs) {
+        if (ps.barrier) {
+            wl_host::destroyHostSyncBarrier(ps.barrier);
+            ps.barrier = nullptr;
+        }
+    }
+    pendingHostSyncs.clear();
+
+    for (DeferredClientSync *ds : deferredClientSyncs) {
+        if (ds) {
+            wl_list_remove(&ds->destroyListener.link);
+            delete ds;
+        }
+    }
+    deferredClientSyncs.clear();
+}
+
+void WaylandSubsurfaceMpvHost::Impl::onDeferredClientSyncDestroyed(wl_listener *listener, void *) {
+    DeferredClientSync *ds = wl_container_of(listener, ds, destroyListener);
+    if (!ds) return;
+    wl_list_remove(&ds->destroyListener.link);
+    if (ds->impl) {
+        auto &vec = ds->impl->deferredClientSyncs;
+        vec.erase(std::remove(vec.begin(), vec.end(), ds), vec.end());
+    }
+    delete ds;
+}
+
+void WaylandSubsurfaceMpvHost::Impl::onClientRegistryDestroy(wl_resource *res) {
+    auto *impl = static_cast<Impl *>(wl_resource_get_user_data(res));
+    if (impl) {
+        impl->clientRegistries.erase(res);
+    }
+}
+
+void WaylandSubsurfaceMpvHost::Impl::clientRegistryBind(wl_client *wlClient, wl_resource *regRes, uint32_t name,
+                                                        const char *interfaceName, uint32_t version, uint32_t id) {
+    auto *impl = static_cast<Impl *>(wl_resource_get_user_data(regRes));
+    if (!impl || impl->tearingDown || !interfaceName) return;
+    for (const auto &entry : impl->serverGlobals) {
+        if (entry.serverName == name) {
+            if (!entry.interface || std::strcmp(entry.interface->name, interfaceName) != 0
+                || version == 0 || version > entry.version) {
+                wl_resource_post_error(
+                    regRes, WL_DISPLAY_ERROR_INVALID_OBJECT,
+                    "invalid interface or version for global %u", name);
                 return;
             }
-        }
-    }
-
-    static void clientDisplaySync(wl_client *wlClient, wl_resource *displayRes, uint32_t callbackId) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(displayRes));
-        if (!impl || impl->tearingDown || !impl->serverDisplay) return;
-        wl_resource *cbRes = wl_resource_create(wlClient, &wl_callback_interface, 1, callbackId);
-        if (!cbRes) {
-            wl_client_post_no_memory(wlClient);
+            entry.bindFn(wlClient, entry.bindData, version, id);
             return;
         }
-        if (impl->hostDisplay() && impl->completedHostSyncSeq < impl->nextHostSyncSeq) {
-            auto *ds = new DeferredClientSync();
-            ds->impl = impl;
-            ds->callbackRes = cbRes;
-            ds->waitForHostSeq = impl->nextHostSyncSeq;
-            ds->destroyListener.notify = &Impl::onDeferredClientSyncDestroyed;
-            wl_resource_add_destroy_listener(cbRes, &ds->destroyListener);
-            impl->deferredClientSyncs.push_back(ds);
-            impl->updateHostQueuePumpTimer();
-            return;
-        }
-        wl_callback_send_done(cbRes, wl_display_next_serial(impl->serverDisplay));
-        wl_resource_destroy(cbRes);
     }
+}
 
-    static void clientDisplayGetRegistry(wl_client *wlClient, wl_resource *displayRes, uint32_t registryId) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(displayRes));
-        if (!impl || impl->tearingDown) return;
-        wl_resource *regRes = wl_resource_create(wlClient, &wl_registry_interface, 1, registryId);
-        if (!regRes) {
-            wl_client_post_no_memory(wlClient);
-            return;
-        }
-        static const struct wl_registry_interface kRegImpl = {
-            &Impl::clientRegistryBind,
-        };
-        wl_resource_set_implementation(regRes, &kRegImpl, impl, &Impl::onClientRegistryDestroy);
-        impl->clientRegistries.insert(regRes);
-        for (const auto &entry : impl->serverGlobals) {
-            if (entry.interface && entry.interface->name) {
-                wl_registry_send_global(regRes, entry.serverName, entry.interface->name, entry.version);
-            }
-        }
+void WaylandSubsurfaceMpvHost::Impl::clientDisplaySync(wl_client *wlClient, wl_resource *displayRes, uint32_t callbackId) {
+    auto *impl = static_cast<Impl *>(wl_resource_get_user_data(displayRes));
+    if (!impl || impl->tearingDown || !impl->serverDisplay) return;
+    wl_resource *cbRes = wl_resource_create(wlClient, &wl_callback_interface, 1, callbackId);
+    if (!cbRes) {
+        wl_client_post_no_memory(wlClient);
+        return;
     }
+    if (impl->hostDisplay() && impl->completedHostSyncSeq < impl->nextHostSyncSeq) {
+        auto *ds = new DeferredClientSync();
+        ds->impl = impl;
+        ds->callbackRes = cbRes;
+        ds->waitForHostSeq = impl->nextHostSyncSeq;
+        ds->destroyListener.notify = &Impl::onDeferredClientSyncDestroyed;
+        wl_resource_add_destroy_listener(cbRes, &ds->destroyListener);
+        impl->deferredClientSyncs.push_back(ds);
+        impl->updateHostQueuePumpTimer();
+        return;
+    }
+    wl_callback_send_done(cbRes, wl_display_next_serial(impl->serverDisplay));
+    wl_resource_destroy(cbRes);
+}
 
-    static void onClientCreated(wl_listener *listener, void *data) {
-        Impl *impl = wl_container_of(listener, impl, clientCreatedListener);
-        auto *wlClient = static_cast<wl_client *>(data);
-        if (!impl || !wlClient || impl->tearingDown) return;
-        wl_resource *displayRes = wl_client_get_object(wlClient, 1);
-        if (displayRes) {
-            static const struct wl_display_interface kDispImpl = {
-                &Impl::clientDisplaySync,
-                &Impl::clientDisplayGetRegistry,
-            };
-            wl_resource_set_implementation(displayRes, &kDispImpl, impl, nullptr);
+void WaylandSubsurfaceMpvHost::Impl::clientDisplayGetRegistry(wl_client *wlClient, wl_resource *displayRes, uint32_t registryId) {
+    auto *impl = static_cast<Impl *>(wl_resource_get_user_data(displayRes));
+    if (!impl || impl->tearingDown) return;
+    wl_resource *regRes = wl_resource_create(wlClient, &wl_registry_interface, 1, registryId);
+    if (!regRes) {
+        wl_client_post_no_memory(wlClient);
+        return;
+    }
+    static const struct wl_registry_interface kRegImpl = {
+        &Impl::clientRegistryBind,
+    };
+    wl_resource_set_implementation(regRes, &kRegImpl, impl, &Impl::onClientRegistryDestroy);
+    impl->clientRegistries.insert(regRes);
+    for (const auto &entry : impl->serverGlobals) {
+        if (entry.interface && entry.interface->name) {
+            wl_registry_send_global(regRes, entry.serverName, entry.interface->name, entry.version);
         }
     }
+}
 
-    QSize computePhysicalPixelSize() const {
-        const double scale = (std::isfinite(devicePixelRatio) && devicePixelRatio > 0.0) ? devicePixelRatio : 1.0;
-        const int pw = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.width()) * scale)));
-        const int ph = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.height()) * scale)));
-        return QSize(pw, ph);
+QSize WaylandSubsurfaceMpvHost::Impl::computePhysicalPixelSize() const {
+    const double scale = (std::isfinite(devicePixelRatio) && devicePixelRatio > 0.0) ? devicePixelRatio : 1.0;
+    const int pw = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.width()) * scale)));
+    const int ph = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.height()) * scale)));
+    return QSize(pw, ph);
+}
+
+QSize WaylandSubsurfaceMpvHost::Impl::computeLogicalSize() const {
+    const int lw = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.width()))));
+    const int lh = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.height()))));
+    return QSize(lw, lh);
+}
+
+void WaylandSubsurfaceMpvHost::Impl::updateStatsSnapshot() {
+    stats.hostKind = SurfaceHostKind::WaylandSubsurface;
+    stats.syncMode = InteropSyncMode::SharedVulkanQueue;
+    stats.fboCopiesPerFrame = 0;
+    stats.ringSlotCount = 0;
+    stats.surfacePixelSize = computePhysicalPixelSize();
+    stats.rendererName = QStringLiteral("mpv-waylandvk-subsurface");
+    stats.zeroGlFinishStall = true;
+}
+
+void WaylandSubsurfaceMpvHost::Impl::setReadyState(bool r) {
+    if (ready != r) {
+        ready = r;
+        if (owner) emit owner->readyChanged(ready);
     }
+}
 
-    QSize computeLogicalSize() const {
-        const int lw = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.width()))));
-        const int lh = std::max(1, static_cast<int>(std::lround(std::max(1.0, logicalRect.height()))));
-        return QSize(lw, lh);
+void WaylandSubsurfaceMpvHost::Impl::detachActiveSubsurface() {
+    if (hostViewport && hostViewportOwned) {
+        wl_host::destroyHostViewport(hostViewport);
     }
-
-    void updateStatsSnapshot() {
-        stats.hostKind = SurfaceHostKind::WaylandSubsurface;
-        stats.syncMode = InteropSyncMode::SharedVulkanQueue;
-        stats.fboCopiesPerFrame = 0;
-        stats.ringSlotCount = 0;
-        stats.surfacePixelSize = computePhysicalPixelSize();
-        stats.rendererName = QStringLiteral("mpv-waylandvk-subsurface");
-        stats.zeroGlFinishStall = true;
+    hostViewport = nullptr;
+    hostViewportOwned = false;
+    if (hostSubsurface) {
+        wl_host::destroyHostSubsurface(hostSubsurface);
+        hostSubsurface = nullptr;
     }
+    activeMpvHostSurface = nullptr;
+    subsurfaceAttached = false;
+    placedBelowParent = false;
+    emptyInputRegion = false;
+    syncResizeActive = false;
+    resizeConfigurePending = false;
+    flushHostDisplay();
+}
 
-    void setReadyState(bool r) {
-        if (ready != r) {
-            ready = r;
-            if (owner) emit owner->readyChanged(ready);
-        }
+void WaylandSubsurfaceMpvHost::Impl::applyViewportDestination() {
+    const QSize logical = computeLogicalSize();
+    if (hostSubsurface) {
+        wl_host::setSubsurfacePosition(
+            hostSubsurface,
+            static_cast<int32_t>(std::lround(logicalRect.x())),
+            static_cast<int32_t>(std::lround(logicalRect.y())));
     }
-
-    void detachActiveSubsurface() {
-        if (hostViewport && hostViewportOwned) {
-            wl_host::destroyHostViewport(hostViewport);
-        }
-        hostViewport = nullptr;
-        hostViewportOwned = false;
-        if (hostSubsurface) {
-            wl_host::destroyHostSubsurface(hostSubsurface);
-            hostSubsurface = nullptr;
-        }
-        activeMpvHostSurface = nullptr;
-        subsurfaceAttached = false;
-        placedBelowParent = false;
-        emptyInputRegion = false;
-        syncResizeActive = false;
-        resizeConfigurePending = false;
-        flushHostDisplay();
+    if (hostViewport && hostViewportOwned) {
+        wl_host::setHostViewportDestination(hostViewport, logical.width(), logical.height());
     }
+    flushHostDisplay();
+}
 
-    void applyViewportDestination() {
-        const QSize logical = computeLogicalSize();
-        if (hostSubsurface) {
-            wl_host::setSubsurfacePosition(
-                hostSubsurface,
-                static_cast<int32_t>(std::lround(logicalRect.x())),
-                static_cast<int32_t>(std::lround(logicalRect.y())));
-        }
-        if (hostViewport && hostViewportOwned) {
-            wl_host::setHostViewportDestination(hostViewport, logical.width(), logical.height());
-        }
-        flushHostDisplay();
-    }
-
-    void sendToplevelConfigureNow() {
+void WaylandSubsurfaceMpvHost::Impl::sendToplevelConfigureNow() {
 #ifdef LUMA_HAS_WL_XDG_SHELL
-        if (!activeXdgSurface || !activeXdgSurface->xdgSurfaceRes || !activeXdgSurface->toplevelRes) {
-            return;
+    if (!activeXdgSurface || !activeXdgSurface->xdgSurfaceRes || !activeXdgSurface->toplevelRes) {
+        return;
+    }
+    const QSize logical = computeLogicalSize();
+    wl_array states;
+    wl_array_init(&states);
+    // Include all four tiled states (xdg_toplevel v2+) so stock mpv strictly constrains
+    // its swapchain and wp_viewport destination to the exact Qt video-hole logical rect
+    // instead of expanding to the raw 4K/8K video frame size.
+    static constexpr uint32_t kEmbeddedStates[] = {
+        XDG_TOPLEVEL_STATE_MAXIMIZED,
+        XDG_TOPLEVEL_STATE_ACTIVATED,
+        XDG_TOPLEVEL_STATE_TILED_LEFT,
+        XDG_TOPLEVEL_STATE_TILED_RIGHT,
+        XDG_TOPLEVEL_STATE_TILED_TOP,
+        XDG_TOPLEVEL_STATE_TILED_BOTTOM,
+    };
+    for (uint32_t st : kEmbeddedStates) {
+        if (auto *slot = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
+            *slot = st;
         }
-        const QSize logical = computeLogicalSize();
-        wl_array states;
-        wl_array_init(&states);
-        // Include all four tiled states (xdg_toplevel v2+) so stock mpv strictly constrains
-        // its swapchain and wp_viewport destination to the exact Qt video-hole logical rect
-        // instead of expanding to the raw 4K/8K video frame size.
-        static constexpr uint32_t kEmbeddedStates[] = {
-            XDG_TOPLEVEL_STATE_MAXIMIZED,
-            XDG_TOPLEVEL_STATE_ACTIVATED,
-            XDG_TOPLEVEL_STATE_TILED_LEFT,
-            XDG_TOPLEVEL_STATE_TILED_RIGHT,
-            XDG_TOPLEVEL_STATE_TILED_TOP,
-            XDG_TOPLEVEL_STATE_TILED_BOTTOM,
-        };
-        for (uint32_t st : kEmbeddedStates) {
-            if (auto *slot = static_cast<uint32_t *>(wl_array_add(&states, sizeof(uint32_t)))) {
-                *slot = st;
-            }
-        }
-        xdg_toplevel_send_configure(activeXdgSurface->toplevelRes, logical.width(), logical.height(), &states);
-        wl_array_release(&states);
+    }
+    xdg_toplevel_send_configure(activeXdgSurface->toplevelRes, logical.width(), logical.height(), &states);
+    wl_array_release(&states);
 
-        const uint32_t serial = nextConfigureSerial++;
-        lastSentConfigureSerial = serial;
-        resizeConfigurePending = false;
-        xdg_surface_send_configure(activeXdgSurface->xdgSurfaceRes, serial);
-        flushServerClients();
+    const uint32_t serial = nextConfigureSerial++;
+    lastSentConfigureSerial = serial;
+    resizeConfigurePending = false;
+    xdg_surface_send_configure(activeXdgSurface->xdgSurfaceRes, serial);
+    flushServerClients();
 #endif
-    }
+}
 
-    void enterSyncResize() {
-        resizeConfigurePending = true;
-        if (!syncResizeActive) {
-            syncResizeActive = true;
-            if (hostSubsurface) {
-                wl_host::setSubsurfaceSync(hostSubsurface);
-                flushHostDisplay();
-            }
-        }
-        applyViewportDestination();
-        if (resizeDebounceTimer) {
-            resizeDebounceTimer->start(std::max(0, resizeDebounceMs));
-        }
-        if (syncFallbackTimer) {
-            syncFallbackTimer->start(kSyncResizeFallbackMs);
-        }
-    }
-
-    void completeSyncResize() {
-        if (!syncResizeActive) return;
-        syncResizeActive = false;
-        resizeConfigurePending = false;
-        ++completedSyncResizeCount;
-        if (syncFallbackTimer) syncFallbackTimer->stop();
+void WaylandSubsurfaceMpvHost::Impl::enterSyncResize() {
+    resizeConfigurePending = true;
+    if (!syncResizeActive) {
+        syncResizeActive = true;
         if (hostSubsurface) {
-            wl_host::setSubsurfaceDesync(hostSubsurface);
-            if (adapter && adapter->parentSurface()) {
-                wl_host::commitHostSurface(adapter->parentSurface());
-            }
+            wl_host::setSubsurfaceSync(hostSubsurface);
             flushHostDisplay();
         }
     }
+    applyViewportDestination();
+    if (resizeDebounceTimer) {
+        resizeDebounceTimer->start(std::max(0, resizeDebounceMs));
+    }
+    if (syncFallbackTimer) {
+        syncFallbackTimer->start(kSyncResizeFallbackMs);
+    }
+}
 
-    void attachSubsurfaceForXdgToplevel(XdgSurfaceState *xdg) {
-        if (!xdg) return;
-        activeXdgSurface = xdg;
-        updateStatsSnapshot();
+void WaylandSubsurfaceMpvHost::Impl::completeSyncResize() {
+    if (!syncResizeActive) return;
+    syncResizeActive = false;
+    resizeConfigurePending = false;
+    ++completedSyncResizeCount;
+    if (syncFallbackTimer) syncFallbackTimer->stop();
+    if (hostSubsurface) {
+        wl_host::setSubsurfaceDesync(hostSubsurface);
+        if (adapter && adapter->parentSurface()) {
+            wl_host::commitHostSurface(adapter->parentSurface());
+        }
+        flushHostDisplay();
+    }
+}
 
-        if (xdg->hostSurface && adapter && adapter->subcompositor() && adapter->parentSurface()) {
-            detachActiveSubsurface();
-            activeMpvHostSurface = xdg->hostSurface;
-            hostSubsurface = wl_host::createHostSubsurface(
-                adapter->subcompositor(), xdg->hostSurface, adapter->parentSurface());
-            if (hostSubsurface) {
-                wl_host::placeSubsurfaceBelow(hostSubsurface, adapter->parentSurface());
-                placedBelowParent = true;
-                if (adapter->compositor()) {
-                    wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
-                    emptyInputRegion = true;
-                }
-                auto vit = clientOwnedViewports.find(xdg->hostSurface);
-                if (vit != clientOwnedViewports.end() && vit->second) {
-                    hostViewport = vit->second;
-                    hostViewportOwned = false;
-                } else if (adapter->viewporter()) {
-                    hostViewport = wl_host::createHostViewport(adapter->viewporter(), xdg->hostSurface);
-                    hostViewportOwned = (hostViewport != nullptr);
-                }
-                applyViewportDestination();
-                wl_host::setSubsurfaceDesync(hostSubsurface);
-                wl_host::commitHostSurface(adapter->parentSurface());
-                flushHostDisplay();
-                subsurfaceAttached = true;
+void WaylandSubsurfaceMpvHost::Impl::attachSubsurfaceForXdgToplevel(XdgSurfaceState *xdg) {
+    if (!xdg) return;
+    activeXdgSurface = xdg;
+    activeXdgClient = xdg->client;
+    updateStatsSnapshot();
+
+    if (xdg->hostSurface && adapter && adapter->subcompositor() && adapter->parentSurface()) {
+        detachActiveSubsurface();
+        activeMpvHostSurface = xdg->hostSurface;
+        hostSubsurface = wl_host::createHostSubsurface(
+            adapter->subcompositor(), xdg->hostSurface, adapter->parentSurface());
+        if (hostSubsurface) {
+            wl_host::placeSubsurfaceBelow(hostSubsurface, adapter->parentSurface());
+            placedBelowParent = true;
+            if (adapter->compositor()) {
+                wl_host::setEmptyInputRegion(adapter->compositor(), xdg->hostSurface);
+                emptyInputRegion = true;
             }
-        } else if (xdg->clientSurfaceRes) {
-            // Standalone / offscreen test mode without a host compositor
+            auto vit = clientOwnedViewports.find(xdg->hostSurface);
+            if (vit != clientOwnedViewports.end() && vit->second) {
+                hostViewport = vit->second;
+                hostViewportOwned = false;
+            } else if (adapter->viewporter()) {
+                hostViewport = wl_host::createHostViewport(adapter->viewporter(), xdg->hostSurface);
+                hostViewportOwned = (hostViewport != nullptr);
+            }
+            applyViewportDestination();
+            wl_host::setSubsurfaceDesync(hostSubsurface);
+            wl_host::commitHostSurface(adapter->parentSurface());
+            flushHostDisplay();
             subsurfaceAttached = true;
         }
-
-        sendToplevelConfigureNow();
-        setReadyState(subsurfaceAttached);
+    } else if (xdg->clientSurfaceRes) {
+        // Standalone / offscreen test mode without a host compositor
+        subsurfaceAttached = true;
     }
 
-    // --- Generic ProxyObject dispatchers ---
+    sendToplevelConfigureNow();
+    setReadyState(subsurfaceAttached);
+}
 
-    static void onProxyResourceDestroy(wl_resource *res) {
-        auto *obj = static_cast<ProxyObject *>(wl_resource_get_user_data(res));
-        if (!obj) return;
-        Impl *impl = obj->impl;
-        if (impl) {
-            impl->resourceToProxy.erase(res);
-        }
-        obj->clientRes = nullptr;
+void WaylandSubsurfaceMpvHost::Impl::onClientCreated(wl_listener *listener, void *data) {
+    Impl *impl = wl_container_of(listener, impl, clientCreatedListener);
+    auto *client = static_cast<wl_client *>(data);
+    if (!impl || !client || impl->tearingDown) return;
 
-        if (obj->hostProxy) {
-            if (impl) {
-                if (reinterpret_cast<wl_surface *>(obj->hostProxy) == impl->activeMpvHostSurface) {
-                    impl->detachActiveSubsurface();
-                }
-                if (obj->interface && obj->interface->name && std::strcmp(obj->interface->name, "wl_surface") == 0) {
-                    impl->clientOwnedViewports.erase(reinterpret_cast<wl_surface *>(obj->hostProxy));
-                }
-                if (obj->interface && obj->interface->name && std::strcmp(obj->interface->name, "wp_viewport") == 0) {
-                    for (auto it = impl->clientOwnedViewports.begin(); it != impl->clientOwnedViewports.end();) {
-                        if (it->second == reinterpret_cast<wp_viewport *>(obj->hostProxy)) {
-                            it = impl->clientOwnedViewports.erase(it);
-                        } else {
-                            ++it;
-                        }
-                    }
-                }
-                if (reinterpret_cast<wp_viewport *>(obj->hostProxy) == impl->hostViewport && !impl->hostViewportOwned) {
-                    impl->hostViewport = nullptr;
-                }
-                impl->hostToProxy.erase(obj->hostProxy);
-            }
-            if (obj->hostOwned) {
-                wl_proxy_destroy(obj->hostProxy);
-            }
-            obj->hostProxy = nullptr;
-            if (impl) {
-                impl->flushHostDisplay();
-                impl->updateHostQueuePumpTimer();
-            }
-        }
-        delete obj;
+    wl_resource *displayRes = wl_client_get_object(client, 1);
+    if (displayRes) {
+        static const struct wl_display_interface kDispImpl = {
+            &Impl::clientDisplaySync,
+            &Impl::clientDisplayGetRegistry,
+        };
+        wl_resource_set_implementation(displayRes, &kDispImpl, impl, nullptr);
     }
 
-    static int onHostEvent(const void *, void *target, uint32_t opcode,
-                           const wl_message *msg, wl_argument *args) {
-        auto *hostProxy = static_cast<wl_proxy *>(target);
-        auto *obj = static_cast<ProxyObject *>(wl_proxy_get_user_data(hostProxy));
-        if (!obj || !obj->impl || !obj->clientRes || obj->impl->tearingDown) {
-            closeAllMessageFds(msg, args);
-            return 0;
-        }
-        Impl *impl = obj->impl;
+    if (impl->trackedClients.find(client) != impl->trackedClients.end()) return;
 
-        char tokens[kMaxWaylandArgs];
-        bool nullable[kMaxWaylandArgs];
-        const int n = parseSignatureTokens(msg->signature, tokens, nullable, kMaxWaylandArgs);
-        wl_argument outArgs[kMaxWaylandArgs];
-        int fdsToClose[kMaxWaylandArgs];
-        int fdCount = 0;
+    auto tracked = std::make_unique<TrackedClient>();
+    tracked->impl = impl;
+    tracked->client = client;
+    tracked->destroyListener.notify = &Impl::onClientDestroyed;
+    wl_client_add_destroy_listener(client, &tracked->destroyListener);
+    impl->trackedClients.emplace(client, std::move(tracked));
+}
 
-        wl_client *targetClient = wl_resource_get_client(obj->clientRes);
-        for (int i = 0; i < n; ++i) {
-            outArgs[i] = args[i];
-            switch (tokens[i]) {
-            case 'h':
-                if (args[i].h >= 0) {
-                    fdsToClose[fdCount++] = args[i].h;
-                }
-                break;
-            case 'o': {
-                auto *argProxy = reinterpret_cast<wl_proxy *>(args[i].o);
-                if (!argProxy) {
-                    if (nullable[i]) {
-                        outArgs[i].o = nullptr;
-                    } else {
-                        for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-                            ::close(fdsToClose[k]);
-#endif
-                        }
-                        return 0;
-                    }
-                } else {
-                    auto it = impl->hostToProxy.find(argProxy);
-                    if (it != impl->hostToProxy.end() && it->second && it->second->clientRes
-                        && wl_resource_get_client(it->second->clientRes) == targetClient) {
-                        outArgs[i].o = reinterpret_cast<wl_object *>(it->second->clientRes);
-                    } else if (nullable[i]) {
-                        outArgs[i].o = nullptr;
-                    } else {
-                        // Unmapped non-nullable object (e.g. host wl_output owned by Qt): skip safely.
-                        for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-                            ::close(fdsToClose[k]);
-#endif
-                        }
-                        return 0;
-                    }
-                }
-                break;
-            }
-            case 'n': {
-                auto *childProxy = reinterpret_cast<wl_proxy *>(args[i].o);
-                const wl_interface *childIface = msg->types ? msg->types[i] : nullptr;
-                if (!childProxy || !childIface || !targetClient) {
-                    for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-                        ::close(fdsToClose[k]);
-#endif
-                    }
-                    return 0;
-                }
-                const uint32_t ver = wl_proxy_get_version(childProxy);
-                wl_resource *childRes = wl_resource_create(targetClient, childIface, static_cast<int>(ver), 0);
-                if (!childRes) {
-                    wl_proxy_destroy(childProxy);
-                    for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-                        ::close(fdsToClose[k]);
-#endif
-                    }
-                    return 0;
-                }
-                impl->registerProxyPair(childRes, childProxy, childIface);
-                outArgs[i].o = reinterpret_cast<wl_object *>(childRes);
-                break;
-            }
-            default:
-                break;
-            }
-        }
+void WaylandSubsurfaceMpvHost::Impl::onClientDestroyed(wl_listener *listener, void *data) {
+    TrackedClient *tracked = wl_container_of(listener, tracked, destroyListener);
+    if (!tracked || !tracked->impl) return;
+    Impl *impl = tracked->impl;
+    wl_client *disconnectingClient = tracked->client ? tracked->client : static_cast<wl_client *>(data);
 
-        wl_resource_post_event_array(obj->clientRes, opcode, outArgs);
-        for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-            ::close(fdsToClose[k]);
-#endif
-        }
-        impl->flushServerClients();
+    const bool ownedActiveSurface =
+        (impl->activeXdgSurface && impl->activeXdgSurface->client == disconnectingClient)
+        || (impl->activeXdgClient && impl->activeXdgClient == disconnectingClient);
 
-        if (isSelfDestroyingEvent(obj->interface, msg->name)) {
-            wl_resource *res = obj->clientRes;
-            if (res) {
-                wl_resource_destroy(res);
-            }
+    wl_list_remove(&tracked->destroyListener.link);
+    if (impl->activeXdgClient == disconnectingClient) {
+        impl->activeXdgClient = nullptr;
+    }
+    impl->trackedClients.erase(disconnectingClient);
+    // `tracked` is destroyed above; do not dereference it below.
+
+    const bool wasLastClient = impl->trackedClients.empty();
+    if (!impl->tearingDown && (ownedActiveSurface || wasLastClient)) {
+        impl->detachActiveSubsurface();
+        impl->setReadyState(false);
+        QPointer<WaylandSubsurfaceMpvHost> ownerGuard(impl->owner);
+        if (ownerGuard) {
+            emit ownerGuard->clientDisconnected();
         }
-        return 0;
+        if (ownerGuard) {
+            emit ownerGuard->surfaceLost(QStringLiteral("Wayland proxy client disconnected (EOF)"));
+        }
+    }
+}
+
+void WaylandSubsurfaceMpvHost::Impl::setupHostGlobalForwarding() {
+    wl_display *dpy = hostDisplay();
+    if (!dpy) {
+        // Standalone / offscreen mode: expose a minimal local wl_compositor for tests.
+        registerServerGlobal(&wl_compositor_interface, 4, this, &Impl::onLocalCompositorBind);
+        hostGlobalsReady = true;
+        return;
     }
 
-    static int onClientRequest(const void *, void *target, uint32_t opcode,
-                               const wl_message *msg, wl_argument *args) {
-        auto *clientRes = static_cast<wl_resource *>(target);
-        auto *obj = static_cast<ProxyObject *>(wl_resource_get_user_data(clientRes));
-        if (!obj || !obj->impl || !obj->hostProxy || obj->impl->tearingDown) {
-            closeAllMessageFds(msg, args);
-            return 0;
+    hostGlobalsReady = false;
+    initialGlobalsSyncSeq = ++nextHostSyncSeq;
+
+    wl_host::RegistryCallbacks cbs;
+    cbs.onGlobal = [this](uint32_t name, const char *interface, uint32_t version) {
+        if (tearingDown) return;
+        uint32_t maxVer = 1;
+        const wl_interface *iface = resolveForwardedInterface(interface, &maxVer);
+        if (!iface || !serverDisplay) return;
+        const uint32_t advVer = std::min<uint32_t>(version, maxVer);
+        auto fg = std::make_unique<ForwardedGlobal>();
+        fg->impl = this;
+        fg->hostName = name;
+        fg->version = advVer;
+        fg->interface = iface;
+        fg->serverName = registerServerGlobal(iface, advVer, fg.get(), &Impl::onForwardedGlobalBind);
+        if (fg->serverName != 0) {
+            forwardedGlobals.push_back(std::move(fg));
         }
-        Impl *impl = obj->impl;
-        const char *ifaceName = obj->interface ? obj->interface->name : "";
-
-        // Guardrail: Keep empty input mask on mpv's subsurface so Qt Quick overlay receives all input.
-        if (std::strcmp(ifaceName, "wl_surface") == 0
-            && std::strcmp(msg->name, "set_input_region") == 0
-            && reinterpret_cast<wl_surface *>(obj->hostProxy) == impl->activeMpvHostSurface) {
-            if (impl->adapter && impl->adapter->compositor()) {
-                wl_host::setEmptyInputRegion(impl->adapter->compositor(), impl->activeMpvHostSurface);
-                impl->flushHostDisplay();
-            }
-            return 0;
-        }
-
-        // Guardrail: NEVER call wp_color_manager_v1.get_surface on Qt's parent wl_surface.
-        if (std::strcmp(ifaceName, "wp_color_manager_v1") == 0
-            && std::strcmp(msg->name, "get_surface") == 0) {
-            auto *surfRes = reinterpret_cast<wl_resource *>(args[1].o);
-            auto it = impl->resourceToProxy.find(surfRes);
-            wl_surface *targetSurf = (it != impl->resourceToProxy.end() && it->second)
-                                         ? reinterpret_cast<wl_surface *>(it->second->hostProxy)
-                                         : nullptr;
-            if (!targetSurf || (impl->adapter && targetSurf == impl->adapter->parentSurface())) {
-                qWarning() << "[WaylandSubsurfaceMpvHost] Blocked wp_color_manager_v1.get_surface on non-child surface";
-                return 0;
-            }
-        }
-
-        // Avoid wp_viewporter::viewport_exists if mpv creates its own wp_viewport before or after get_toplevel.
-        wl_surface *mpvViewportTargetSurf = nullptr;
-        if (std::strcmp(ifaceName, "wp_viewporter") == 0
-            && std::strcmp(msg->name, "get_viewport") == 0) {
-            auto *surfRes = reinterpret_cast<wl_resource *>(args[1].o);
-            auto it = impl->resourceToProxy.find(surfRes);
-            wl_surface *targetSurf = (it != impl->resourceToProxy.end() && it->second)
-                                         ? reinterpret_cast<wl_surface *>(it->second->hostProxy)
-                                         : nullptr;
-            mpvViewportTargetSurf = targetSurf;
-            if (targetSurf && targetSurf == impl->activeMpvHostSurface && impl->hostViewport && impl->hostViewportOwned) {
-                wl_host::destroyHostViewport(impl->hostViewport);
-                impl->hostViewport = nullptr;
-                impl->hostViewportOwned = false;
-            }
-        }
-
-        char tokens[kMaxWaylandArgs];
-        const int n = parseSignatureTokens(msg->signature, tokens, nullptr, kMaxWaylandArgs);
-        wl_argument hostArgs[kMaxWaylandArgs];
-        int fdsToClose[kMaxWaylandArgs];
-        int fdCount = 0;
-
-        int newIdIndex = -1;
-        uint32_t newIdValue = 0;
-        const wl_interface *newIdIface = nullptr;
-
-        for (int i = 0; i < n; ++i) {
-            hostArgs[i] = args[i];
-            switch (tokens[i]) {
-            case 'h':
-                if (args[i].h >= 0) {
-                    fdsToClose[fdCount++] = args[i].h;
-                }
-                break;
-            case 'o': {
-                auto *argRes = reinterpret_cast<wl_resource *>(args[i].o);
-                if (!argRes) {
-                    hostArgs[i].o = nullptr;
-                } else {
-                    auto it = impl->resourceToProxy.find(argRes);
-                    hostArgs[i].o = (it != impl->resourceToProxy.end() && it->second)
-                                        ? reinterpret_cast<wl_object *>(it->second->hostProxy)
-                                        : nullptr;
-                }
-                break;
-            }
-            case 'n':
-                newIdIndex = i;
-                newIdValue = args[i].n;
-                newIdIface = msg->types ? msg->types[i] : nullptr;
-                hostArgs[i].o = nullptr;
-                break;
-            default:
+    };
+    cbs.onGlobalRemove = [this](uint32_t name) {
+        if (tearingDown) return;
+        for (auto it = forwardedGlobals.begin(); it != forwardedGlobals.end(); ++it) {
+            if ((*it)->hostName == name) {
+                unregisterServerGlobal((*it)->serverName);
+                forwardedGlobals.erase(it);
                 break;
             }
         }
-
-        // Clamp mpv's wp_viewport.set_destination on the active subsurface to the Qt video-hole
-        // logical geometry so a 4K/8K stream can never overflow the parent Qt window.
-        if (std::strcmp(ifaceName, "wp_viewport") == 0
-            && std::strcmp(msg->name, "set_destination") == 0
-            && reinterpret_cast<wp_viewport *>(obj->hostProxy) == impl->hostViewport
-            && n >= 2 && tokens[0] == 'i' && tokens[1] == 'i') {
-            const QSize logical = impl->computeLogicalSize();
-            hostArgs[0].i = logical.width();
-            hostArgs[1].i = logical.height();
+    };
+    const uint64_t initSeq = initialGlobalsSyncSeq;
+    cbs.onInitialGlobalsDone = [this, initSeq]() {
+        if (tearingDown) return;
+        hostGlobalsReady = true;
+        if (initSeq > completedHostSyncSeq) {
+            completedHostSyncSeq = initSeq;
         }
-
-        const bool isDestructor = isDestructorRequest(obj->interface, msg->name);
-        const uint32_t flags = isDestructor ? WL_MARSHAL_FLAG_DESTROY : 0u;
-        const uint32_t parentVer = wl_proxy_get_version(obj->hostProxy);
-
-        wl_proxy *childHostProxy = wl_proxy_marshal_array_flags(
-            obj->hostProxy,
-            opcode,
-            newIdIface,
-            newIdIface ? std::min<uint32_t>(parentVer, static_cast<uint32_t>(newIdIface->version)) : parentVer,
-            flags,
-            hostArgs);
-
-        // Strict FD hygiene: close every received FD immediately after marshaling to libwayland-client.
-        for (int k = 0; k < fdCount; ++k) {
-#ifdef Q_OS_UNIX
-            ::close(fdsToClose[k]);
-#endif
-        }
-
-        if (newIdIndex >= 0 && newIdIface && childHostProxy) {
-            const uint32_t childVer = wl_proxy_get_version(childHostProxy);
-            wl_resource *childRes = wl_resource_create(
-                wl_resource_get_client(clientRes), newIdIface, static_cast<int>(childVer), newIdValue);
-            if (childRes) {
-                impl->registerProxyPair(childRes, childHostProxy, newIdIface);
-                if (mpvViewportTargetSurf) {
-                    impl->clientOwnedViewports[mpvViewportTargetSurf] = reinterpret_cast<wp_viewport *>(childHostProxy);
-                    if (mpvViewportTargetSurf == impl->activeMpvHostSurface) {
-                        impl->hostViewport = reinterpret_cast<wp_viewport *>(childHostProxy);
-                        impl->hostViewportOwned = false;
-                    }
-                }
-            } else {
-                wl_proxy_destroy(childHostProxy);
-                wl_resource_post_no_memory(clientRes);
-            }
-        }
-
-        // Track presented frames & synchronized resize completion on wl_surface.commit.
-        if (std::strcmp(ifaceName, "wl_surface") == 0 && std::strcmp(msg->name, "commit") == 0) {
-            if (reinterpret_cast<wl_surface *>(obj->hostProxy) == impl->activeMpvHostSurface) {
-                ++impl->stats.presentedFrames;
-                if (impl->syncResizeActive && !impl->resizeConfigurePending
-                    && impl->lastAckedConfigureSerial >= impl->lastSentConfigureSerial
-                    && impl->lastSentConfigureSerial > 0) {
-                    impl->completeSyncResize();
-                }
-                if (impl->owner) emit impl->owner->statsChanged();
-            }
-        }
-
-        if (isDestructor) {
-            // hostProxy was already destroyed by WL_MARSHAL_FLAG_DESTROY.
-            if (reinterpret_cast<wl_surface *>(obj->hostProxy) == impl->activeMpvHostSurface) {
-                impl->detachActiveSubsurface();
-            }
-            impl->hostToProxy.erase(obj->hostProxy);
-            obj->hostProxy = nullptr;
-            obj->hostOwned = false;
-            wl_resource_destroy(clientRes);
-        }
-
-        impl->flushHostDisplay();
-
-        // Enqueue an asynchronous wl_display_sync barrier on hostQueue so any subsequent client
-        // wl_display.sync is deferred until the host compositor finishes its reply burst
-        // (critical for NVIDIA Vulkan WSI zwp_linux_dmabuf_v1.get_surface_feedback and
-        // wp_color_manager_v1 / wp_image_description_v1 queries).
-        if ((std::strcmp(ifaceName, "zwp_linux_dmabuf_v1") == 0
-             && (std::strcmp(msg->name, "get_default_feedback") == 0
-                 || std::strcmp(msg->name, "get_surface_feedback") == 0))
-            || (std::strcmp(ifaceName, "wp_color_manager_v1") == 0
-                && std::strcmp(msg->name, "get_surface_feedback") == 0)
-            || (std::strcmp(ifaceName, "wp_color_management_surface_feedback_v1") == 0
-                && std::strcmp(msg->name, "get_preferred") == 0)
-            || (std::strcmp(ifaceName, "wp_image_description_v1") == 0
-                && std::strcmp(msg->name, "get_information") == 0)) {
-            impl->enqueueHostSyncBarrier();
-        }
-        return 0;
-    }
-
-    ProxyObject *registerProxyPair(wl_resource *clientRes, wl_proxy *hostProxy, const wl_interface *iface) {
-        auto *obj = new ProxyObject();
-        obj->impl = this;
-        obj->interface = iface;
-        obj->clientRes = clientRes;
-        obj->hostProxy = hostProxy;
-        obj->hostOwned = true;
-
-        resourceToProxy[clientRes] = obj;
-        hostToProxy[hostProxy] = obj;
-
-        if (hostQueue && hostProxy) {
-            wl_proxy_set_queue(hostProxy, hostQueue);
-        }
-        wl_resource_set_dispatcher(clientRes, &Impl::onClientRequest, nullptr, obj, &Impl::onProxyResourceDestroy);
-        wl_proxy_add_dispatcher(hostProxy, &Impl::onHostEvent, nullptr, obj);
+        resolveDeferredClientSyncs();
         updateHostQueuePumpTimer();
-        return obj;
-    }
-
-    static void onForwardedGlobalBind(wl_client *wlClient, void *data, uint32_t version, uint32_t id) {
-        auto *fg = static_cast<ForwardedGlobal *>(data);
-        if (!fg || !fg->impl || !fg->interface || !fg->impl->hostRegistry) return;
-        Impl *impl = fg->impl;
-        const uint32_t bindVer = std::min<uint32_t>(version, fg->version);
-        wl_resource *res = wl_resource_create(wlClient, fg->interface, static_cast<int>(bindVer), id);
-        if (!res) {
-            wl_client_post_no_memory(wlClient);
-            return;
-        }
-        wl_proxy *hostProxy = wl_host::bindHostGlobal(impl->hostRegistry, fg->hostName, fg->interface, bindVer);
-        if (!hostProxy) {
-            wl_resource_destroy(res);
-            return;
-        }
-        impl->registerProxyPair(res, hostProxy, fg->interface);
-        impl->flushHostDisplay();
-        const char *iname = fg->interface->name ? fg->interface->name : "";
-        if (std::strcmp(iname, "zwp_linux_dmabuf_v1") == 0
-            || std::strcmp(iname, "wl_shm") == 0
-            || std::strcmp(iname, "wl_output") == 0
-            || std::strcmp(iname, "wp_presentation") == 0
-            || std::strcmp(iname, "wp_color_manager_v1") == 0
-            || std::strcmp(iname, "wp_color_representation_manager_v1") == 0) {
-            impl->enqueueHostSyncBarrier();
+    };
+    hostRegistry = wl_host::createHostRegistry(dpy, hostQueue, std::move(cbs));
+    if (!hostRegistry || hostRegistry->initialSyncDone) {
+        hostGlobalsReady = true;
+        if (initSeq > completedHostSyncSeq) {
+            completedHostSyncSeq = initSeq;
         }
     }
+    updateHostQueuePumpTimer();
+}
 
-    // --- Local fallback wl_compositor (used only in standalone/offscreen test mode without host wl_display) ---
-
-    static void onLocalSurfaceDestroy(wl_resource *res) {
-        auto *ls = static_cast<LocalSurface *>(wl_resource_get_user_data(res));
-        if (!ls) return;
-        if (ls->impl) {
-            ls->impl->localSurfaces.erase(res);
-        }
-        delete ls;
-    }
-
-    static void localSurfaceDestroyReq(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-    static void localSurfaceAttach(wl_client *, wl_resource *, wl_resource *, int32_t, int32_t) {}
-    static void localSurfaceDamage(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-    static void localSurfaceFrame(wl_client *c, wl_resource *, uint32_t cbId) {
-        wl_resource *cb = wl_resource_create(c, &wl_callback_interface, 1, cbId);
-        if (cb) {
-            wl_callback_send_done(cb, 0);
-            wl_resource_destroy(cb);
-        }
-    }
-    static void localSurfaceSetOpaqueRegion(wl_client *, wl_resource *, wl_resource *) {}
-    static void localSurfaceSetInputRegion(wl_client *, wl_resource *, wl_resource *) {}
-    static void localSurfaceCommit(wl_client *, wl_resource *res) {
-        auto *ls = static_cast<LocalSurface *>(wl_resource_get_user_data(res));
-        if (!ls || !ls->impl) return;
-        Impl *impl = ls->impl;
-        ++impl->stats.presentedFrames;
-        if (impl->syncResizeActive && !impl->resizeConfigurePending
-            && impl->lastAckedConfigureSerial >= impl->lastSentConfigureSerial
-            && impl->lastSentConfigureSerial > 0) {
-            impl->completeSyncResize();
-        }
-        if (impl->owner) emit impl->owner->statsChanged();
-    }
-    static void localSurfaceSetBufferTransform(wl_client *, wl_resource *, int32_t) {}
-    static void localSurfaceSetBufferScale(wl_client *, wl_resource *, int32_t) {}
-    static void localSurfaceDamageBuffer(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-    static void localSurfaceOffset(wl_client *, wl_resource *, int32_t, int32_t) {}
-
-    static void localRegionDestroy(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-    static void localRegionAdd(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-    static void localRegionSubtract(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-
-    static void localCompositorCreateSurface(wl_client *c, wl_resource *res, uint32_t id) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(res));
-        wl_resource *surf = wl_resource_create(c, &wl_surface_interface, wl_resource_get_version(res), id);
-        if (!surf) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        static const struct wl_surface_interface kSurfaceImpl = {
-            &Impl::localSurfaceDestroyReq,
-            &Impl::localSurfaceAttach,
-            &Impl::localSurfaceDamage,
-            &Impl::localSurfaceFrame,
-            &Impl::localSurfaceSetOpaqueRegion,
-            &Impl::localSurfaceSetInputRegion,
-            &Impl::localSurfaceCommit,
-            &Impl::localSurfaceSetBufferTransform,
-            &Impl::localSurfaceSetBufferScale,
-            &Impl::localSurfaceDamageBuffer,
-#ifdef WL_SURFACE_OFFSET_SINCE_VERSION
-            &Impl::localSurfaceOffset,
-#endif
-        };
-        auto *ls = new LocalSurface();
-        ls->impl = impl;
-        ls->surfaceRes = surf;
-        if (impl) impl->localSurfaces[surf] = ls;
-        wl_resource_set_implementation(surf, &kSurfaceImpl, ls, &Impl::onLocalSurfaceDestroy);
-    }
-
-    static void localCompositorCreateRegion(wl_client *c, wl_resource *, uint32_t id) {
-        wl_resource *reg = wl_resource_create(c, &wl_region_interface, 1, id);
-        if (!reg) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        static const struct wl_region_interface kRegionImpl = {
-            &Impl::localRegionDestroy,
-            &Impl::localRegionAdd,
-            &Impl::localRegionSubtract,
-        };
-        wl_resource_set_implementation(reg, &kRegionImpl, nullptr, nullptr);
-    }
-
-    static void onLocalCompositorBind(wl_client *c, void *data, uint32_t version, uint32_t id) {
-        const uint32_t bindVer = std::min<uint32_t>(version, 4);
-        wl_resource *res = wl_resource_create(c, &wl_compositor_interface, static_cast<int>(bindVer), id);
-        if (!res) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        static const struct wl_compositor_interface kCompImpl = {
-            &Impl::localCompositorCreateSurface,
-            &Impl::localCompositorCreateRegion,
-        };
-        wl_resource_set_implementation(res, &kCompImpl, data, nullptr);
-    }
-
-    // --- Local xdg_wm_base / xdg_surface / xdg_toplevel interception ---
-
-#ifdef LUMA_HAS_WL_XDG_SHELL
-    static void onXdgToplevelDestroy(wl_resource *res) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (!xdg) return;
-        if (xdg->toplevelRes == res) {
-            xdg->toplevelRes = nullptr;
-        }
-        if (xdg->impl && xdg->impl->activeXdgSurface == xdg) {
-            xdg->impl->detachActiveSubsurface();
-            xdg->impl->activeXdgSurface = nullptr;
-            xdg->impl->setReadyState(false);
-        }
-    }
-
-    static void onXdgSurfaceDestroy(wl_resource *res) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (!xdg) return;
-        if (xdg->toplevelRes) {
-            wl_resource_set_user_data(xdg->toplevelRes, nullptr);
-            xdg->toplevelRes = nullptr;
-        }
-        if (xdg->impl) {
-            if (xdg->impl->activeXdgSurface == xdg) {
-                xdg->impl->detachActiveSubsurface();
-                xdg->impl->activeXdgSurface = nullptr;
-                xdg->impl->setReadyState(false);
-            }
-            xdg->impl->xdgSurfaces.erase(xdg);
-        }
-        delete xdg;
-    }
-
-    static void xdgToplevelDestroyReq(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-    static void xdgToplevelSetParent(wl_client *, wl_resource *, wl_resource *) {}
-    static void xdgToplevelSetTitle(wl_client *, wl_resource *, const char *) {}
-    static void xdgToplevelSetAppId(wl_client *, wl_resource *, const char *) {}
-    static void xdgToplevelShowWindowMenu(wl_client *, wl_resource *, wl_resource *, uint32_t, int32_t, int32_t) {}
-    static void xdgToplevelMove(wl_client *, wl_resource *, wl_resource *, uint32_t) {}
-    static void xdgToplevelResize(wl_client *, wl_resource *, wl_resource *, uint32_t, uint32_t) {}
-    static void xdgToplevelSetMaxSize(wl_client *, wl_resource *, int32_t, int32_t) {}
-    static void xdgToplevelSetMinSize(wl_client *, wl_resource *, int32_t, int32_t) {}
-    static void xdgToplevelSetMaximized(wl_client *, wl_resource *res) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
-            xdg->impl->sendToplevelConfigureNow();
-        }
-    }
-    static void xdgToplevelUnsetMaximized(wl_client *, wl_resource *res) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
-            xdg->impl->sendToplevelConfigureNow();
-        }
-    }
-    static void xdgToplevelSetFullscreen(wl_client *, wl_resource *res, wl_resource *) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
-            xdg->impl->sendToplevelConfigureNow();
-        }
-    }
-    static void xdgToplevelUnsetFullscreen(wl_client *, wl_resource *res) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (xdg && xdg->impl && xdg->impl->activeXdgSurface == xdg) {
-            xdg->impl->sendToplevelConfigureNow();
-        }
-    }
-    static void xdgToplevelSetMinimized(wl_client *, wl_resource *) {}
-
-    static void xdgSurfaceDestroyReq(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-
-    static void xdgSurfaceGetToplevel(wl_client *c, wl_resource *res, uint32_t id) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (!xdg || !xdg->impl) return;
-        wl_resource *toplevel = wl_resource_create(c, &xdg_toplevel_interface, wl_resource_get_version(res), id);
-        if (!toplevel) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        static const struct xdg_toplevel_interface kToplevelImpl = {
-            &Impl::xdgToplevelDestroyReq,
-            &Impl::xdgToplevelSetParent,
-            &Impl::xdgToplevelSetTitle,
-            &Impl::xdgToplevelSetAppId,
-            &Impl::xdgToplevelShowWindowMenu,
-            &Impl::xdgToplevelMove,
-            &Impl::xdgToplevelResize,
-            &Impl::xdgToplevelSetMaxSize,
-            &Impl::xdgToplevelSetMinSize,
-            &Impl::xdgToplevelSetMaximized,
-            &Impl::xdgToplevelUnsetMaximized,
-            &Impl::xdgToplevelSetFullscreen,
-            &Impl::xdgToplevelUnsetFullscreen,
-            &Impl::xdgToplevelSetMinimized,
-        };
-        xdg->toplevelRes = toplevel;
-        wl_resource_set_implementation(toplevel, &kToplevelImpl, xdg, &Impl::onXdgToplevelDestroy);
-        xdg->impl->attachSubsurfaceForXdgToplevel(xdg);
-    }
-
-    static void xdgSurfaceGetPopup(wl_client *c, wl_resource *res, uint32_t id, wl_resource *, wl_resource *) {
-        wl_resource *popup = wl_resource_create(c, &xdg_popup_interface, wl_resource_get_version(res), id);
-        if (popup) {
-            wl_resource_destroy(popup);
-        }
-    }
-
-    static void xdgSurfaceSetWindowGeometry(wl_client *, wl_resource *, int32_t, int32_t, int32_t, int32_t) {}
-
-    static void xdgSurfaceAckConfigure(wl_client *, wl_resource *res, uint32_t serial) {
-        auto *xdg = static_cast<XdgSurfaceState *>(wl_resource_get_user_data(res));
-        if (xdg && xdg->impl) {
-            xdg->impl->lastAckedConfigureSerial = serial;
-        }
-    }
-
-    static void xdgWmBaseDestroyReq(wl_client *, wl_resource *res) { wl_resource_destroy(res); }
-
-    static void xdgWmBaseCreatePositioner(wl_client *c, wl_resource *res, uint32_t id) {
-        wl_resource *pos = wl_resource_create(c, &xdg_positioner_interface, wl_resource_get_version(res), id);
-        if (pos) {
-            wl_resource_destroy(pos);
-        }
-    }
-
-    static void xdgWmBaseGetXdgSurface(wl_client *c, wl_resource *res, uint32_t id, wl_resource *surfaceRes) {
-        auto *impl = static_cast<Impl *>(wl_resource_get_user_data(res));
-        if (!impl) return;
-        wl_resource *xdgRes = wl_resource_create(c, &xdg_surface_interface, wl_resource_get_version(res), id);
-        if (!xdgRes) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        auto *xdg = new XdgSurfaceState();
-        xdg->impl = impl;
-        xdg->xdgSurfaceRes = xdgRes;
-        xdg->clientSurfaceRes = surfaceRes;
-        auto it = impl->resourceToProxy.find(surfaceRes);
-        if (it != impl->resourceToProxy.end() && it->second && it->second->hostProxy) {
-            xdg->hostSurface = reinterpret_cast<wl_surface *>(it->second->hostProxy);
-        }
-        impl->xdgSurfaces.insert(xdg);
-
-        static const struct xdg_surface_interface kXdgSurfaceImpl = {
-            &Impl::xdgSurfaceDestroyReq,
-            &Impl::xdgSurfaceGetToplevel,
-            &Impl::xdgSurfaceGetPopup,
-            &Impl::xdgSurfaceSetWindowGeometry,
-            &Impl::xdgSurfaceAckConfigure,
-        };
-        wl_resource_set_implementation(xdgRes, &kXdgSurfaceImpl, xdg, &Impl::onXdgSurfaceDestroy);
-    }
-
-    static void xdgWmBasePong(wl_client *, wl_resource *, uint32_t) {}
-
-    static void onXdgWmBaseBind(wl_client *c, void *data, uint32_t version, uint32_t id) {
-        const uint32_t bindVer = std::min<uint32_t>(version, 3);
-        wl_resource *res = wl_resource_create(c, &xdg_wm_base_interface, static_cast<int>(bindVer), id);
-        if (!res) {
-            wl_client_post_no_memory(c);
-            return;
-        }
-        static const struct xdg_wm_base_interface kXdgWmBaseImpl = {
-            &Impl::xdgWmBaseDestroyReq,
-            &Impl::xdgWmBaseCreatePositioner,
-            &Impl::xdgWmBaseGetXdgSurface,
-            &Impl::xdgWmBasePong,
-        };
-        wl_resource_set_implementation(res, &kXdgWmBaseImpl, data, nullptr);
-    }
-#endif // LUMA_HAS_WL_XDG_SHELL
-
-    static void onClientDestroyed(wl_listener *listener, void *) {
-        Impl *impl = wl_container_of(listener, impl, clientDestroyListener);
-        if (!impl) return;
-        impl->client = nullptr;
-        impl->clientDestroyListenerRegistered = false;
-        if (!impl->tearingDown) {
-            impl->detachActiveSubsurface();
-            impl->setReadyState(false);
-            if (impl->owner) {
-                emit impl->owner->clientDisconnected();
-                emit impl->owner->surfaceLost(QStringLiteral("Wayland proxy client disconnected (EOF)"));
-            }
-        }
-    }
-
-    void setupHostGlobalForwarding() {
-        wl_display *dpy = hostDisplay();
-        if (!dpy) {
-            // Standalone / offscreen mode: expose a minimal local wl_compositor for tests.
-            registerServerGlobal(&wl_compositor_interface, 4, this, &Impl::onLocalCompositorBind);
-            hostGlobalsReady = true;
-            return;
-        }
-
-        hostGlobalsReady = false;
-        initialGlobalsSyncSeq = ++nextHostSyncSeq;
-
-        wl_host::RegistryCallbacks cbs;
-        cbs.onGlobal = [this](uint32_t name, const char *interface, uint32_t version) {
-            if (tearingDown) return;
-            uint32_t maxVer = 1;
-            const wl_interface *iface = resolveForwardedInterface(interface, &maxVer);
-            if (!iface || !serverDisplay) return;
-            const uint32_t advVer = std::min<uint32_t>(version, maxVer);
-            auto fg = std::make_unique<ForwardedGlobal>();
-            fg->impl = this;
-            fg->hostName = name;
-            fg->version = advVer;
-            fg->interface = iface;
-            fg->serverName = registerServerGlobal(iface, advVer, fg.get(), &Impl::onForwardedGlobalBind);
-            if (fg->serverName != 0) {
-                forwardedGlobals.push_back(std::move(fg));
-            }
-        };
-        cbs.onGlobalRemove = [this](uint32_t name) {
-            if (tearingDown) return;
-            for (auto it = forwardedGlobals.begin(); it != forwardedGlobals.end(); ++it) {
-                if ((*it)->hostName == name) {
-                    unregisterServerGlobal((*it)->serverName);
-                    forwardedGlobals.erase(it);
-                    break;
-                }
-            }
-        };
-        const uint64_t initSeq = initialGlobalsSyncSeq;
-        cbs.onInitialGlobalsDone = [this, initSeq]() {
-            if (tearingDown) return;
-            hostGlobalsReady = true;
-            if (initSeq > completedHostSyncSeq) {
-                completedHostSyncSeq = initSeq;
-            }
-            resolveDeferredClientSyncs();
-            updateHostQueuePumpTimer();
-        };
-        hostRegistry = wl_host::createHostRegistry(dpy, hostQueue, std::move(cbs));
-        if (!hostRegistry || hostRegistry->initialSyncDone) {
-            hostGlobalsReady = true;
-            if (initSeq > completedHostSyncSeq) {
-                completedHostSyncSeq = initSeq;
-            }
-        }
-        updateHostQueuePumpTimer();
-    }
 #endif // LUMA_HAS_WAYLAND_NATIVE && LUMA_HAS_WAYLAND_SERVER
 
-    void disconnectWindowHooks() {
-        QObject::disconnect(winWidthConn);
-        QObject::disconnect(winHeightConn);
-        QObject::disconnect(winVisibleConn);
-        QObject::disconnect(winScreenConn);
-        QObject::disconnect(winDestroyedConn);
+void WaylandSubsurfaceMpvHost::Impl::disconnectWindowHooks() {
+    QObject::disconnect(winWidthConn);
+    QObject::disconnect(winHeightConn);
+    QObject::disconnect(winVisibleConn);
+    QObject::disconnect(winScreenConn);
+    QObject::disconnect(winDestroyedConn);
+    observedWindow = nullptr;
+}
+
+void WaylandSubsurfaceMpvHost::Impl::attachWindowHooks(QQuickWindow *win) {
+    disconnectWindowHooks();
+    observedWindow = win;
+    if (!win || !owner) return;
+
+    logicalRect = QRectF(0.0, 0.0, std::max(1, win->width()), std::max(1, win->height()));
+    devicePixelRatio = win->devicePixelRatio();
+
+    auto onResized = [this, win]() {
+        if (!win || !serverRunning) return;
+        owner->setViewportGeometry(
+            QRectF(logicalRect.x(), logicalRect.y(), std::max(1, win->width()), std::max(1, win->height())),
+            win->devicePixelRatio());
+    };
+    winWidthConn = QObject::connect(win, &QWindow::widthChanged, owner, onResized);
+    winHeightConn = QObject::connect(win, &QWindow::heightChanged, owner, onResized);
+    winScreenConn = QObject::connect(win, &QWindow::screenChanged, owner, onResized);
+    winVisibleConn = QObject::connect(win, &QWindow::visibleChanged, owner, [this](bool visible) {
+        if (!visible && serverRunning) {
+            owner->handleParentWindowHidden();
+        }
+    });
+    winDestroyedConn = QObject::connect(win, &QObject::destroyed, owner, [this]() {
         observedWindow = nullptr;
-    }
-
-    void attachWindowHooks(QQuickWindow *win) {
-        disconnectWindowHooks();
-        observedWindow = win;
-        if (!win || !owner) return;
-
-        logicalRect = QRectF(0.0, 0.0, std::max(1, win->width()), std::max(1, win->height()));
-        devicePixelRatio = win->devicePixelRatio();
-
-        auto onResized = [this, win]() {
-            if (!win || !serverRunning) return;
-            owner->setViewportGeometry(
-                QRectF(logicalRect.x(), logicalRect.y(), std::max(1, win->width()), std::max(1, win->height())),
-                win->devicePixelRatio());
-        };
-        winWidthConn = QObject::connect(win, &QWindow::widthChanged, owner, onResized);
-        winHeightConn = QObject::connect(win, &QWindow::heightChanged, owner, onResized);
-        winScreenConn = QObject::connect(win, &QWindow::screenChanged, owner, onResized);
-        winVisibleConn = QObject::connect(win, &QWindow::visibleChanged, owner, [this](bool visible) {
-            if (!visible && serverRunning) {
-                owner->handleParentWindowHidden();
-            }
-        });
-        winDestroyedConn = QObject::connect(win, &QObject::destroyed, owner, [this]() {
-            observedWindow = nullptr;
-            if (serverRunning) {
-                owner->teardown();
-                emit owner->surfaceLost(QStringLiteral("Parent window destroyed"));
-            }
-        });
-    }
-};
+        if (serverRunning) {
+            owner->teardown();
+            emit owner->surfaceLost(QStringLiteral("Parent window destroyed"));
+        }
+    });
+}
 
 WaylandSubsurfaceMpvHost::WaylandSubsurfaceMpvHost(WaylandDisplayAdapter *adapter, QObject *parent)
     : QObject(parent), m_impl(std::make_unique<Impl>()) {
@@ -1608,16 +769,8 @@ bool WaylandSubsurfaceMpvHost::start() {
     teardown();
 
 #if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
-    int fds[2] = {-1, -1};
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
-        qWarning() << "[WaylandSubsurfaceMpvHost] socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC) failed:" << errno;
-        return false;
-    }
-
     m_impl->serverDisplay = wl_display_create();
     if (!m_impl->serverDisplay) {
-        ::close(fds[0]);
-        ::close(fds[1]);
         return false;
     }
 
@@ -1664,21 +817,6 @@ bool WaylandSubsurfaceMpvHost::start() {
         }
     }
 
-    // wl_client_create takes ownership of fds[0] on success.
-    m_impl->client = wl_client_create(m_impl->serverDisplay, fds[0]);
-    if (!m_impl->client) {
-        ::close(fds[0]);
-        ::close(fds[1]);
-        teardown();
-        return false;
-    }
-
-    m_impl->clientDestroyListener.notify = &Impl::onClientDestroyed;
-    wl_client_add_destroy_listener(m_impl->client, &m_impl->clientDestroyListener);
-    m_impl->clientDestroyListenerRegistered = true;
-
-    m_impl->clientSocketFd = fds[1];
-
     wl_event_loop *loop = wl_display_get_event_loop(m_impl->serverDisplay);
     const int loopFd = loop ? wl_event_loop_get_fd(loop) : -1;
     if (loopFd < 0) {
@@ -1704,6 +842,7 @@ bool WaylandSubsurfaceMpvHost::start() {
     }
 
     m_impl->serverRunning = true;
+    m_impl->fallbackSocketTaken = false;
     m_impl->updateStatsSnapshot();
     emit statsChanged();
     return true;
@@ -1713,10 +852,28 @@ bool WaylandSubsurfaceMpvHost::start() {
 }
 
 int WaylandSubsurfaceMpvHost::takeClientSocketFd() {
-    if (!m_impl || m_impl->clientSocketFd < 0) return -1;
-    const int fd = m_impl->clientSocketFd;
-    m_impl->clientSocketFd = -1;
-    return fd;
+#if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
+    if (!m_impl || !m_impl->serverRunning || !m_impl->serverDisplay || m_impl->tearingDown
+        || m_impl->fallbackSocketTaken) {
+        return -1;
+    }
+    int fds[2] = {-1, -1};
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) {
+        qWarning() << "[WaylandSubsurfaceMpvHost] socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC) failed:" << errno;
+        return -1;
+    }
+    // wl_client_create takes ownership of fds[0] on success and triggers clientCreatedListener.
+    wl_client *fallbackClient = wl_client_create(m_impl->serverDisplay, fds[0]);
+    if (!fallbackClient) {
+        ::close(fds[0]);
+        ::close(fds[1]);
+        return -1;
+    }
+    m_impl->fallbackSocketTaken = true;
+    return fds[1];
+#else
+    return -1;
+#endif
 }
 
 QString WaylandSubsurfaceMpvHost::waylandSocketName() const {
@@ -1729,13 +886,6 @@ void WaylandSubsurfaceMpvHost::teardown() {
 
     if (m_impl->resizeDebounceTimer) m_impl->resizeDebounceTimer->stop();
     if (m_impl->syncFallbackTimer) m_impl->syncFallbackTimer->stop();
-
-#ifdef Q_OS_UNIX
-    if (m_impl->clientSocketFd >= 0) {
-        ::close(m_impl->clientSocketFd);
-        m_impl->clientSocketFd = -1;
-    }
-#endif
 
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER)
     if (m_impl->socketNotifier) {
@@ -1756,16 +906,17 @@ void WaylandSubsurfaceMpvHost::teardown() {
     m_impl->cancelPendingSyncsForTeardown();
     m_impl->detachActiveSubsurface();
 
-    if (m_impl->client && m_impl->clientDestroyListenerRegistered) {
-        wl_list_remove(&m_impl->clientDestroyListener.link);
-        m_impl->clientDestroyListenerRegistered = false;
-    }
-    m_impl->client = nullptr;
-
     if (m_impl->clientCreatedListenerRegistered) {
         wl_list_remove(&m_impl->clientCreatedListener.link);
         m_impl->clientCreatedListenerRegistered = false;
     }
+    for (auto &entry : m_impl->trackedClients) {
+        if (entry.second) {
+            wl_list_remove(&entry.second->destroyListener.link);
+        }
+    }
+    m_impl->trackedClients.clear();
+    m_impl->activeXdgClient = nullptr;
 
     if (m_impl->serverDisplay) {
         // Destroys all clients and resources (triggering onProxyResourceDestroy / onXdgSurfaceDestroy).
@@ -1810,6 +961,7 @@ void WaylandSubsurfaceMpvHost::teardown() {
     m_impl->completedSyncResizeCount = 0;
     m_impl->lastSentConfigureSerial = 0;
     m_impl->lastAckedConfigureSerial = 0;
+    m_impl->fallbackSocketTaken = false;
     m_impl->listeningSocketName.clear();
     m_impl->tearingDown = false;
 
