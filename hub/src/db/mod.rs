@@ -428,6 +428,8 @@ const READ_CACHE_SIZE_KIB: i64 = -4000; // 4 MiB private page cache per reader/s
 const MMAP_SIZE_BYTES: i64 = 33_554_432; // 32 MiB shared OS page cache mmap
 const SCHEMA_VERSION: i64 = 11;
 pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
+pub const IPTV_CHANNEL_BATCH_TX_SIZE: usize = 250;
+pub const EPG_PROGRAM_BATCH_TX_SIZE: usize = 1000;
 
 #[derive(Debug, Clone)]
 pub struct SubtitleBatchUpdate {
@@ -536,6 +538,10 @@ pub struct LibraryDb {
     memory_secrets: Arc<Mutex<HashMap<String, String>>>,
     #[cfg(test)]
     subtitle_write_tx_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    iptv_channel_write_tx_count: Arc<AtomicUsize>,
+    #[cfg(test)]
+    iptv_epg_write_tx_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -698,6 +704,26 @@ impl LibraryDb {
     #[cfg(test)]
     pub(crate) fn reset_subtitle_write_tx_count(&self) {
         self.subtitle_write_tx_count.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iptv_channel_write_tx_count(&self) -> usize {
+        self.iptv_channel_write_tx_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_iptv_channel_write_tx_count(&self) {
+        self.iptv_channel_write_tx_count.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn iptv_epg_write_tx_count(&self) -> usize {
+        self.iptv_epg_write_tx_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset_iptv_epg_write_tx_count(&self) {
+        self.iptv_epg_write_tx_count.store(0, Ordering::Relaxed);
     }
 
     fn classify_secret_storage(stored: &str) -> String {
