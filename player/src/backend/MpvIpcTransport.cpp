@@ -4,6 +4,7 @@
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QLocalSocket>
+#include <QPointer>
 #include <QTimer>
 
 namespace luma {
@@ -189,13 +190,50 @@ void MpvIpcTransport::onReadyRead() {
         return;
     }
 
-    while (true) {
-        const int nl = m_readBuffer.indexOf('\n');
-        if (nl < 0) break;
-        const QByteArray line = m_readBuffer.left(nl).trimmed();
-        m_readBuffer.remove(0, nl + 1);
-        if (line.isEmpty()) continue;
-        processIncomingLine(line);
+    const qsizetype lastNl = m_readBuffer.lastIndexOf('\n');
+    if (lastNl < 0) {
+        return;
+    }
+
+    // Detach complete frames into a local buffer and leave only any trailing
+    // incomplete fragment in m_readBuffer before re-entrant dispatch.
+    QByteArray batch = std::move(m_readBuffer);
+    m_readBuffer.clear();
+    const qsizetype trailingStart = lastNl + 1;
+    if (trailingStart < batch.size()) {
+        m_readBuffer = QByteArray(batch.constData() + trailingStart, batch.size() - trailingStart);
+    }
+
+    const char *const data = batch.constData();
+    QPointer<MpvIpcTransport> guard(this);
+    QLocalSocket *const activeSocket = m_socket;
+    qsizetype readPos = 0;
+    while (readPos <= lastNl) {
+        if (!guard || !m_active || m_socket != activeSocket) {
+            break;
+        }
+        const qsizetype nl = batch.indexOf('\n', readPos);
+        if (nl < 0 || nl > lastNl) {
+            break;
+        }
+        qsizetype lineStart = readPos;
+        qsizetype lineEnd = nl;
+        while (lineStart < lineEnd
+               && (data[lineStart] == ' ' || data[lineStart] == '\t' || data[lineStart] == '\r')) {
+            ++lineStart;
+        }
+        while (lineEnd > lineStart
+               && (data[lineEnd - 1] == ' ' || data[lineEnd - 1] == '\t' || data[lineEnd - 1] == '\r')) {
+            --lineEnd;
+        }
+        readPos = nl + 1;
+        if (lineStart >= lineEnd) {
+            continue;
+        }
+
+        // Zero-copy view into the detached local batch buffer.
+        const QByteArray lineView = QByteArray::fromRawData(data + lineStart, lineEnd - lineStart);
+        processIncomingLine(lineView);
     }
 }
 
