@@ -169,19 +169,6 @@ void HubClient::resolveAndPlay(const QString &path, double resumeSec, const QStr
                  });
 }
 
-void HubClient::resolveStream(const QString &path,
-                              int sourceId,
-                              bool preferProxy,
-                              bool liveStream,
-                              bool isAudio) {
-    const uint64_t seq = m_resolveStreamRequest.begin();
-    resolveStreamAsync(path, sourceId, preferProxy, liveStream, isAudio,
-                       [this, seq](const ResolvedStreamInfo &info) {
-                           if (!m_resolveStreamRequest.isCurrent(seq)) return;
-                           emit streamProxyResolved(info.toVariantMap());
-                       });
-}
-
 void HubClient::resolveStreamAsync(const QString &path,
                                    int sourceId,
                                    bool preferProxy,

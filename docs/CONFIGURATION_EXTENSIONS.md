@@ -53,8 +53,10 @@ manifest and its independently licensed `.glsl`/`.hook` files in
 }
 ```
 
-`Player.loadShaderExtension(manifestPath)` validates the manifest then feeds the
-existing ordered custom-shader transport for embedded/external mpv. Only the
+`ShaderChainManager::loadExtension(manifestPath, customShadersDir)` validates
+the manifest against the custom shader directory so its validated shader list
+can be passed to the existing ordered custom-shader transport for
+embedded/external mpv. Only the
 explicit `gpu-shader` permission is accepted; no network/filesystem or process
 execution permission is granted. This is user opt-in GPU code, not a GPU
 time/memory sandbox or signature system. Authors retain license obligations;

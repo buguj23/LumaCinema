@@ -96,27 +96,6 @@ fn is_unsafe_probe_error(err: &str) -> bool {
 /// - Unsafe schemes, embedded URL credentials, header smuggling, SSRF/range corruption, or
 ///   non-proxyable streams under `require_proxy = true` are rejected with
 ///   `confinement_mode = "rejected_unsafe"`.
-#[allow(dead_code)]
-pub async fn resolve_playback_stream(
-    target_url: &str,
-    source_id: i64,
-    upstream_headers: Vec<String>,
-    prefer_proxy: bool,
-    live_hint: bool,
-    audio_hint: bool,
-) -> Result<StreamHandle, StreamResolveError> {
-    resolve_playback_stream_with_policy(
-        target_url,
-        source_id,
-        upstream_headers,
-        prefer_proxy,
-        live_hint,
-        audio_hint,
-        false,
-    )
-    .await
-}
-
 pub async fn resolve_playback_stream_with_policy(
     target_url: &str,
     source_id: i64,

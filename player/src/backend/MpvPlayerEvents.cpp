@@ -1306,7 +1306,6 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.codec = m_mediaInfo.value(QStringLiteral("videoCodec")).toString();
     rep.video.pixFmt = m_mediaInfo.value(QStringLiteral("pixelFormat")).toString();
     rep.video.bitDepth = buildCurrentVideoStreamSpec().bitDepth;
-    rep.video.shaderExtensionId = m_selectedShaderExtension;
     rep.video.hdrFormat = m_hdrFormatTag;
     rep.video.decodedFrames = decodedFrameCount();
     rep.video.renderedFrames = (m_directHdrActive && m_directLauncher)
@@ -1446,10 +1445,6 @@ void MpvPlayerController::reportLowVramWarning(const QString &msg) {
     qWarning().noquote() << "[LumaCinema LowVRAM]" << m_lowVramWarning;
     emit lowVramWarningChanged();
     showOsd(m_lowVramWarning);
-}
-
-QVariantMap MpvPlayerController::inspectPipeline() const {
-    return PipelineDiagnostics::serialize(collectDiagnosticsReport()).toVariantMap();
 }
 
 

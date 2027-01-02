@@ -222,7 +222,6 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString customShadersDir READ customShadersDir CONSTANT)
     Q_PROPERTY(QStringList availableCustomShaders READ availableCustomShaders NOTIFY customShadersChanged)
     Q_PROPERTY(QStringList activeCustomShaders READ activeCustomShaders NOTIFY customShadersChanged)
-    Q_PROPERTY(QString selectedShaderExtension READ selectedShaderExtension NOTIFY customShadersChanged)
     Q_PROPERTY(double abLoopA READ abLoopA NOTIFY abLoopChanged)
     Q_PROPERTY(double abLoopB READ abLoopB NOTIFY abLoopChanged)
     Q_PROPERTY(bool abLoopActive READ abLoopActive NOTIFY abLoopChanged)
@@ -417,8 +416,6 @@ public:
     QString nextQueueTitle() const;
     void setQueueShuffleRng(QueueTraversalPolicy::BoundedRng rng);
     QString customShadersDir() const;
-    QString selectedShaderExtension() const { return m_selectedShaderExtension; }
-    Q_INVOKABLE bool loadShaderExtension(const QString &manifestPath);
     QStringList availableCustomShaders() const { return m_availableCustomShaders; }
     QStringList activeCustomShaders() const { return m_activeCustomShaders; }
     double abLoopA() const { return m_abLoopA; }
@@ -637,7 +634,6 @@ public:
                                                       int64_t startupMs = 0,
                                                       int64_t firstFrameMs = -1,
                                                       int qmlErrorCount = 0) const;
-    Q_INVOKABLE QVariantMap inspectPipeline() const;
 
     // Custom GLSL Shader Manager & A-B Loop
     Q_INVOKABLE void refreshCustomShaders();
@@ -1025,7 +1021,6 @@ private:
     bool m_preQueuedTransitionPending = false;
     QStringList m_availableCustomShaders;
     QStringList m_activeCustomShaders;
-    QString m_selectedShaderExtension;
     double m_abLoopA = -1.0;
     double m_abLoopB = -1.0;
     QVariantList m_lyricsLines;
