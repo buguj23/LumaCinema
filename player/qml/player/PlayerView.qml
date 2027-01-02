@@ -216,6 +216,31 @@ Item {
         }
     }
 
+    function syncPlaybackAmbient() {
+        const cur = Player.currentPath || ""
+        if (cur.length === 0) {
+            Theme.resetAmbientToDefault()
+            return
+        }
+        const catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
+        if (catalog) {
+            for (let i = 0; i < catalog.length; ++i) {
+                const it = catalog[i]
+                if (it && it.path === cur) {
+                    Theme.setAmbientOrDefault(it.accentColor)
+                    return
+                }
+            }
+        }
+        Theme.resetAmbientToDefault()
+    }
+
+    onForegroundChanged: {
+        if (playerRoot.foreground && Player.currentPath.length > 0) {
+            playerRoot.syncPlaybackAmbient()
+        }
+    }
+
     Connections {
         target: Player
         function onHdrSplashTriggered(tag) {
@@ -228,6 +253,7 @@ Item {
             if (Player.currentPath !== playerRoot.watchedPath) {
                 playerRoot.watchedPath = Player.currentPath
                 playerRoot.watchedSeconds = 0.0
+                playerRoot.syncPlaybackAmbient()
                 if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
                 }

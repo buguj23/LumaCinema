@@ -100,7 +100,6 @@ Window {
         } else if (route === "iptv") {
             Hub.refreshIptv("", "")
         } else if (route === "settings") {
-            Hub.refreshMcpInfo()
             Hub.refreshCacheStats()
         }
     }
@@ -655,7 +654,6 @@ Window {
         else if (cmdId === "theme_light") { Theme.applyThemePreference("light", Desktop.systemDark); Hub.setSetting("themePreference", "light"); Hub.setSetting("darkMode", "0") }
         else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
         else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
-        else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
     }
 
     // Window-level Cinema Keyboard Shortcuts

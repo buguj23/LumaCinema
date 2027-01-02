@@ -16,7 +16,7 @@ schema is not a credential store. Malformed writes return real errors.
 `settings.apply` accepts `params: {schemaVersion: 1, values: {key: value, ...}}`.
 All entries validate before storage. `LibraryDb::apply_settings` uses one SQLite
 transaction and prepared statement; a mid-batch database error rolls back every
-change. The MCP read-only atomic updates only after successful persistence.
+change. Settings updates commit atomically before in-memory state is exposed.
 Tests cover malformed batches, a real SQL abort trigger and database reopen.
 
 `settings.apply_profile` accepts `params: {schemaVersion: 1, profile: name}`:

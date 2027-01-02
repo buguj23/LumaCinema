@@ -2,17 +2,13 @@ mod api;
 mod config;
 mod db;
 mod keyring;
-mod mcp;
 mod media_io;
 mod providers;
 mod sandbox;
 mod scanner;
 mod vfs;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 fn runtime_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR")
@@ -61,63 +57,6 @@ fn data_dir() -> PathBuf {
     std::env::var("HOME")
         .map(|h| PathBuf::from(h).join(".local/share/lumacinema"))
         .unwrap_or_else(|_| PathBuf::from(".lumacinema"))
-}
-
-/// Atomically creates `mcp.token` with strict `0600` permissions using OS CSPRNG (`getrandom`).
-/// Also repairs permissions on any pre-existing `mcp.token` file.
-fn load_or_create_mcp_token(dir: &Path) -> Result<String, std::io::Error> {
-    if let Ok(env_tok) = std::env::var("LUMA_MCP_TOKEN")
-        && !env_tok.trim().is_empty()
-    {
-        return Ok(env_tok.trim().to_string());
-    }
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
-    }
-    let token_path = dir.join("mcp.token");
-    if let Ok(existing) = std::fs::read_to_string(&token_path) {
-        let t = existing.trim();
-        if t.len() >= 24 {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ =
-                    std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o600));
-            }
-            return Ok(t.to_string());
-        }
-    }
-
-    let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| {
-        std::io::Error::other(format!("OS CSPRNG failure generating MCP token: {e}"))
-    })?;
-    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-
-    let tmp_path = dir.join(format!(".mcp.token.tmp.{}", std::process::id()));
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let write_res = opts.open(&tmp_path).and_then(|mut file| {
-        file.write_all(format!("{token}\n").as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(&tmp_path, &token_path)
-    });
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        eprintln!(
-            "[luma-hub] Warning: failed to persist MCP token to {}: {e}",
-            token_path.display()
-        );
-    }
-    Ok(token)
 }
 
 async fn wait_for_shutdown_signal() {
@@ -172,20 +111,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     sandbox::raise_nofile_limit();
 
-    let args: Vec<String> = std::env::args().collect();
-    let stdio_mcp = args.iter().any(|a| a == "--mcp-stdio");
-
     let ddir = data_dir();
     let db_path = ddir.join("library.db");
     let thumb_dir = ddir.join("thumbs");
     let db = db::LibraryDb::open(&db_path)?;
-
-    // Auto-enrich any previously direct-opened local files missing HD stills / ffprobe badges on startup
-    if !stdio_mcp {
-        for p in db.list_local_paths_missing_artwork(16) {
-            scanner::spawn_single_media_enrichment(db.clone(), PathBuf::from(p), thumb_dir.clone());
-        }
-    }
 
     let rdir = runtime_dir();
     let _ = std::fs::create_dir_all(&rdir);
@@ -193,10 +122,9 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = hub_sock.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let verify_sock = rdir.join("lumacinema-verify.sock");
 
     #[cfg(target_os = "linux")]
-    if !stdio_mcp {
+    {
         let st = sandbox::landlock_status();
         if st.enforced {
             eprintln!(
@@ -221,78 +149,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let init_ro = db
-        .get_all_settings()
-        .get("mcp_read_only")
-        .is_some_and(|v| v == "true" || v == "1");
-    let mcp_read_only = Arc::new(AtomicBool::new(init_ro));
-
-    if stdio_mcp {
-        mcp::run_mcp_stdio(db, verify_sock, thumb_dir, mcp_read_only).await?;
-        return Ok(());
-    }
-
-    let token = load_or_create_mcp_token(&ddir)?;
-    let token_path = ddir.join("mcp.token");
-    let mcp_port = std::env::var("LUMA_MCP_PORT").unwrap_or_else(|_| "47800".into());
-    let mcp_bind = format!("127.0.0.1:{mcp_port}");
-
-    // Pre-bind MCP TcpListener so ephemeral port (`LUMA_MCP_PORT=0`) reports the actual assigned port
-    let (mcp_endpoint, mcp_listener) = match tokio::net::TcpListener::bind(&mcp_bind).await {
-        Ok(listener) => {
-            let actual = listener
-                .local_addr()
-                .map(|a| format!("http://{a}/mcp"))
-                .unwrap_or_else(|_| format!("http://{mcp_bind}/mcp"));
-            (actual, Some(listener))
-        }
-        Err(e) => {
-            eprintln!("[luma-hub] Warning: MCP HTTP server unavailable on {mcp_bind}: {e}");
-            (String::new(), None)
-        }
-    };
-
-    if let Some(listener) = mcp_listener {
-        let db_mcp = db.clone();
-        let td_mcp = thumb_dir.clone();
-        let tok_mcp = token.clone();
-        let ro_mcp = mcp_read_only.clone();
-        let ep_mcp = mcp_endpoint.clone();
-        tokio::spawn(async move {
-            if let Err(e) = mcp::serve_mcp_http_listener(
-                listener,
-                &ep_mcp,
-                db_mcp,
-                verify_sock,
-                td_mcp,
-                tok_mcp,
-                ro_mcp,
-            )
-            .await
-            {
-                eprintln!("[luma-hub] Warning: MCP HTTP server stopped: {e}");
-            }
-        });
-    }
-
-    let mcp_ctx = api::McpRuntimeInfo {
-        endpoint: mcp_endpoint,
-        token_path: token_path.to_string_lossy().to_string(),
-        token,
-        read_only: mcp_read_only,
-    };
-
     let db_shutdown = db.clone();
-    tokio::select! {
-        res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir, mcp_ctx) => {
-            if let Err(e) = res {
-                eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
-                return Err(e.into());
-            }
-        }
+    let (rpc_ready_tx, rpc_ready_rx) = tokio::sync::oneshot::channel();
+    let post_bind_enrichment = api::spawn_post_bind_enrichment(
+        rpc_ready_rx,
+        api::STARTUP_ENRICHMENT_DELAY,
+        db.clone(),
+        thumb_dir.clone(),
+    );
+    let rpc_res = tokio::select! {
+        res = api::run_unix_rpc_server_with_ready(
+            hub_sock.clone(),
+            db,
+            thumb_dir,
+            Some(rpc_ready_tx),
+        ) => Some(res),
         _ = wait_for_shutdown_signal() => {
             eprintln!("[luma-hub] Received shutdown signal (SIGINT/SIGTERM), checkpointing WAL & cleaning up socket...");
+            None
         }
+    };
+    post_bind_enrichment.abort();
+    if let Some(Err(e)) = rpc_res {
+        eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
+        return Err(e.into());
     }
 
     sandbox::sd_notify_stopping();
@@ -319,29 +199,6 @@ fn resolve_hub_socket_path(runtime_dir: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn mcp_token_created_atomically_with_0600_perms() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("luma_tok_test_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let tok = load_or_create_mcp_token(&dir).unwrap();
-        assert_eq!(tok.len(), 64);
-        let meta = std::fs::metadata(dir.join("mcp.token")).unwrap();
-        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        // Existing token with loose permissions is tightened back to 0600
-        std::fs::set_permissions(
-            dir.join("mcp.token"),
-            std::fs::Permissions::from_mode(0o644),
-        )
-        .unwrap();
-        let tok2 = load_or_create_mcp_token(&dir).unwrap();
-        assert_eq!(tok, tok2);
-        let meta2 = std::fs::metadata(dir.join("mcp.token")).unwrap();
-        assert_eq!(meta2.permissions().mode() & 0o777, 0o600);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 
     #[test]
     fn hub_socket_path_honors_luma_hub_socket_override() {

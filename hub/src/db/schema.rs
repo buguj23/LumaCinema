@@ -38,170 +38,174 @@ impl LibraryDb {
             }
         }
 
-        conn.execute_batch(
-            r#"
-            CREATE TABLE IF NOT EXISTS media_items (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL UNIQUE,
-                title TEXT NOT NULL,
-                year INTEGER,
-                season_episode TEXT,
-                container TEXT NOT NULL,
-                badges_json TEXT NOT NULL,
-                spec_flags INTEGER NOT NULL DEFAULT 0,
-                is_uhd_hdr INTEGER NOT NULL DEFAULT 0,
-                size_bytes INTEGER NOT NULL DEFAULT 0,
-                mtime_sec INTEGER NOT NULL DEFAULT 0,
-                resume_sec REAL NOT NULL DEFAULT 0.0,
-                duration_sec REAL NOT NULL DEFAULT 0.0,
-                is_favorite INTEGER NOT NULL DEFAULT 0,
-                is_watched INTEGER NOT NULL DEFAULT 0,
-                last_played_at TEXT,
-                folder_root TEXT NOT NULL DEFAULT '',
-                poster_path TEXT NOT NULL DEFAULT '',
-                backdrop_path TEXT NOT NULL DEFAULT '',
-                source_id INTEGER NOT NULL DEFAULT 0,
-                is_extra INTEGER NOT NULL DEFAULT 0,
-                file_name TEXT NOT NULL DEFAULT '',
-                overview TEXT NOT NULL DEFAULT '',
-                rating REAL NOT NULL DEFAULT 0.0,
-                clearlogo_path TEXT NOT NULL DEFAULT '',
-                accent_color TEXT NOT NULL DEFAULT '',
-                oklab_hue REAL NOT NULL DEFAULT 1000.0,
-                genres_json TEXT NOT NULL DEFAULT '[]',
-                director TEXT NOT NULL DEFAULT '',
-                studio TEXT NOT NULL DEFAULT '',
-                actors_json TEXT NOT NULL DEFAULT '[]',
-                tmdb_id TEXT NOT NULL DEFAULT '',
-                imdb_id TEXT NOT NULL DEFAULT '',
-                clip_start_sec REAL NOT NULL DEFAULT 0.0,
-                clip_end_sec REAL NOT NULL DEFAULT 0.0,
-                backing_path TEXT NOT NULL DEFAULT '',
-                enrichment_done INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS tickets (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                path TEXT NOT NULL,
-                title TEXT NOT NULL,
-                rating INTEGER NOT NULL DEFAULT 5,
-                note TEXT NOT NULL DEFAULT '',
-                watched_at TEXT NOT NULL,
-                specs TEXT NOT NULL DEFAULT '',
-                barcode_json TEXT NOT NULL,
-                source_id INTEGER NOT NULL DEFAULT 0,
-                still_path TEXT NOT NULL DEFAULT '',
-                material_theme TEXT NOT NULL DEFAULT 'classic',
-                still_timestamp_sec REAL NOT NULL DEFAULT -1.0,
-                accent_color TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS remote_sources (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                protocol TEXT NOT NULL,
-                url TEXT NOT NULL UNIQUE,
-                username TEXT NOT NULL DEFAULT '',
-                secret TEXT NOT NULL DEFAULT '',
-                online INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
-            );
-
-            CREATE TABLE IF NOT EXISTS folder_bookmarks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                path TEXT NOT NULL UNIQUE
-            );
-
-            CREATE TABLE IF NOT EXISTS iptv_channels (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                group_name TEXT NOT NULL DEFAULT '默认分组',
-                url TEXT NOT NULL UNIQUE,
-                is_favorite INTEGER NOT NULL DEFAULT 0,
-                logo_url TEXT NOT NULL DEFAULT '',
-                user_agent TEXT NOT NULL DEFAULT '',
-                referrer TEXT NOT NULL DEFAULT '',
-                tvg_id TEXT NOT NULL DEFAULT '',
-                epg_url TEXT NOT NULL DEFAULT '',
-                catchup TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
-            CREATE INDEX IF NOT EXISTS idx_iptv_fav_id ON iptv_channels(is_favorite DESC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_iptv_group_fav_id ON iptv_channels(group_name, is_favorite DESC, id ASC);
-
-            CREATE TABLE IF NOT EXISTS iptv_epg_programs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                tvg_id TEXT NOT NULL,
-                start_utc INTEGER NOT NULL,
-                end_utc INTEGER NOT NULL,
-                title TEXT NOT NULL,
-                description TEXT NOT NULL DEFAULT '',
-                source_url TEXT NOT NULL DEFAULT '',
-                UNIQUE(tvg_id, start_utc, end_utc)
-            );
-            CREATE INDEX IF NOT EXISTS idx_iptv_epg_lookup
-                ON iptv_epg_programs(tvg_id, start_utc, end_utc);
-            CREATE INDEX IF NOT EXISTS idx_iptv_epg_end
-                ON iptv_epg_programs(end_utc);
-
-            CREATE TABLE IF NOT EXISTS app_settings (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS config_meta (
-                key TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS extension_statuses (
-                extension_id TEXT PRIMARY KEY,
-                manifest_file TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL,
-                reason TEXT NOT NULL DEFAULT '',
-                compile_log TEXT NOT NULL DEFAULT '',
-                shader_file TEXT NOT NULL DEFAULT '',
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS subtitle_cues (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                media_path TEXT NOT NULL,
-                start_sec REAL NOT NULL,
-                end_sec REAL NOT NULL,
-                text TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_sub_cues_path ON subtitle_cues(media_path);
-
-            CREATE TABLE IF NOT EXISTS subtitle_index_state (
-                media_path TEXT PRIMARY KEY,
-                fingerprint TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS scrapbook_frames (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                media_path TEXT NOT NULL,
-                title TEXT NOT NULL,
-                timestamp_sec REAL NOT NULL,
-                subtitle_text TEXT NOT NULL DEFAULT '',
-                image_path TEXT NOT NULL DEFAULT '',
-                palette_json TEXT NOT NULL DEFAULT '[]',
-                note TEXT NOT NULL DEFAULT '',
-                created_at TEXT NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_scrapbook_path ON scrapbook_frames(media_path);
-            "#,
-        )?;
-
-        // Versioned schema migrations for existing v0.1..v0.4 databases (skips redundant ALTERs once up to date!)
+        // Versioned schema creation & migrations: skip all table/index/FTS5 trigger DDL once up to date!
         let cur_ver: i64 = conn
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap_or(0);
         if cur_ver < SCHEMA_VERSION {
             let tx = conn.transaction()?;
+            tx.execute_batch(
+                r#"
+                CREATE TABLE IF NOT EXISTS media_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    season_episode TEXT,
+                    container TEXT NOT NULL,
+                    badges_json TEXT NOT NULL,
+                    spec_flags INTEGER NOT NULL DEFAULT 0,
+                    is_uhd_hdr INTEGER NOT NULL DEFAULT 0,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    mtime_sec INTEGER NOT NULL DEFAULT 0,
+                    resume_sec REAL NOT NULL DEFAULT 0.0,
+                    duration_sec REAL NOT NULL DEFAULT 0.0,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    is_watched INTEGER NOT NULL DEFAULT 0,
+                    last_played_at TEXT,
+                    folder_root TEXT NOT NULL DEFAULT '',
+                    poster_path TEXT NOT NULL DEFAULT '',
+                    backdrop_path TEXT NOT NULL DEFAULT '',
+                    source_id INTEGER NOT NULL DEFAULT 0,
+                    is_extra INTEGER NOT NULL DEFAULT 0,
+                    file_name TEXT NOT NULL DEFAULT '',
+                    overview TEXT NOT NULL DEFAULT '',
+                    rating REAL NOT NULL DEFAULT 0.0,
+                    clearlogo_path TEXT NOT NULL DEFAULT '',
+                    accent_color TEXT NOT NULL DEFAULT '',
+                    oklab_hue REAL NOT NULL DEFAULT 1000.0,
+                    genres_json TEXT NOT NULL DEFAULT '[]',
+                    director TEXT NOT NULL DEFAULT '',
+                    studio TEXT NOT NULL DEFAULT '',
+                    actors_json TEXT NOT NULL DEFAULT '[]',
+                    tmdb_id TEXT NOT NULL DEFAULT '',
+                    imdb_id TEXT NOT NULL DEFAULT '',
+                    clip_start_sec REAL NOT NULL DEFAULT 0.0,
+                    clip_end_sec REAL NOT NULL DEFAULT 0.0,
+                    backing_path TEXT NOT NULL DEFAULT '',
+                    enrichment_done INTEGER NOT NULL DEFAULT 0,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS tickets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    path TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    rating INTEGER NOT NULL DEFAULT 5,
+                    note TEXT NOT NULL DEFAULT '',
+                    watched_at TEXT NOT NULL,
+                    specs TEXT NOT NULL DEFAULT '',
+                    barcode_json TEXT NOT NULL,
+                    source_id INTEGER NOT NULL DEFAULT 0,
+                    still_path TEXT NOT NULL DEFAULT '',
+                    material_theme TEXT NOT NULL DEFAULT 'classic',
+                    still_timestamp_sec REAL NOT NULL DEFAULT -1.0,
+                    accent_color TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS remote_sources (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    url TEXT NOT NULL UNIQUE,
+                    username TEXT NOT NULL DEFAULT '',
+                    secret TEXT NOT NULL DEFAULT '',
+                    online INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE TABLE IF NOT EXISTS folder_bookmarks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    path TEXT NOT NULL UNIQUE
+                );
+
+                CREATE TABLE IF NOT EXISTS iptv_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL,
+                    group_name TEXT NOT NULL DEFAULT '默认分组',
+                    url TEXT NOT NULL UNIQUE,
+                    is_favorite INTEGER NOT NULL DEFAULT 0,
+                    logo_url TEXT NOT NULL DEFAULT '',
+                    user_agent TEXT NOT NULL DEFAULT '',
+                    referrer TEXT NOT NULL DEFAULT '',
+                    tvg_id TEXT NOT NULL DEFAULT '',
+                    epg_url TEXT NOT NULL DEFAULT '',
+                    catchup TEXT NOT NULL DEFAULT ''
+                );
+                CREATE INDEX IF NOT EXISTS idx_iptv_group ON iptv_channels(group_name);
+                CREATE INDEX IF NOT EXISTS idx_iptv_fav_id ON iptv_channels(is_favorite DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_iptv_group_fav_id ON iptv_channels(group_name, is_favorite DESC, id ASC);
+
+                CREATE TABLE IF NOT EXISTS iptv_epg_programs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tvg_id TEXT NOT NULL,
+                    start_utc INTEGER NOT NULL,
+                    end_utc INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    description TEXT NOT NULL DEFAULT '',
+                    source_url TEXT NOT NULL DEFAULT '',
+                    UNIQUE(tvg_id, start_utc, end_utc)
+                );
+                CREATE INDEX IF NOT EXISTS idx_iptv_epg_lookup
+                    ON iptv_epg_programs(tvg_id, start_utc, end_utc);
+                CREATE INDEX IF NOT EXISTS idx_iptv_epg_end
+                    ON iptv_epg_programs(end_utc);
+                CREATE INDEX IF NOT EXISTS idx_iptv_epg_source_url
+                    ON iptv_epg_programs(source_url);
+
+                CREATE TABLE IF NOT EXISTS app_settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS config_meta (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS extension_statuses (
+                    extension_id TEXT PRIMARY KEY,
+                    manifest_file TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL,
+                    reason TEXT NOT NULL DEFAULT '',
+                    compile_log TEXT NOT NULL DEFAULT '',
+                    shader_file TEXT NOT NULL DEFAULT '',
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS subtitle_cues (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    media_path TEXT NOT NULL,
+                    start_sec REAL NOT NULL,
+                    end_sec REAL NOT NULL,
+                    text TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_sub_cues_path_start
+                    ON subtitle_cues(media_path, start_sec ASC);
+
+                CREATE TABLE IF NOT EXISTS subtitle_index_state (
+                    media_path TEXT PRIMARY KEY,
+                    fingerprint TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS scrapbook_frames (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    media_path TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    timestamp_sec REAL NOT NULL,
+                    subtitle_text TEXT NOT NULL DEFAULT '',
+                    image_path TEXT NOT NULL DEFAULT '',
+                    palette_json TEXT NOT NULL DEFAULT '[]',
+                    note TEXT NOT NULL DEFAULT '',
+                    created_at TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_scrapbook_path_ts
+                    ON scrapbook_frames(media_path, timestamp_sec ASC, id DESC);
+                "#,
+            )?;
+
             for ddl in [
                 "ALTER TABLE media_items ADD COLUMN is_favorite INTEGER NOT NULL DEFAULT 0",
                 "ALTER TABLE media_items ADD COLUMN is_watched INTEGER NOT NULL DEFAULT 0",
@@ -338,265 +342,263 @@ impl LibraryDb {
                 )?;
             }
 
+            if cur_ver < 13 {
+                tx.execute_batch(
+                    r#"
+                    DROP INDEX IF EXISTS idx_media_uhd_hdr;
+                    DROP INDEX IF EXISTS idx_media_favorite;
+                    DROP INDEX IF EXISTS idx_sub_cues_path;
+                    DROP INDEX IF EXISTS idx_scrapbook_path;
+                    "#,
+                )?;
+            }
+
+            // Create all media_items indexes AFTER versioned ALTER TABLE migrations so legacy v0.1..v0.4 DBs upgrade cleanly!
+            tx.execute_batch(
+                r#"
+                CREATE INDEX IF NOT EXISTS idx_media_folder_root ON media_items(folder_root);
+                CREATE INDEX IF NOT EXISTS idx_media_last_played ON media_items(last_played_at DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_fav_list ON media_items(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_media_updated ON media_items(updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags);
+                CREATE INDEX IF NOT EXISTS idx_media_uhd_list ON media_items(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_media_oklab_hue ON media_items(is_extra ASC, oklab_hue ASC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_media_title_order ON media_items(is_extra ASC, title COLLATE NOCASE ASC, id ASC);
+                CREATE INDEX IF NOT EXISTS idx_media_year_order ON media_items(is_extra ASC, COALESCE(year, 0) DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_rating_order ON media_items(is_extra ASC, rating DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_size_order ON media_items(is_extra ASC, size_bytes DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_duration_order ON media_items(is_extra ASC, duration_sec DESC, id DESC);
+                CREATE INDEX IF NOT EXISTS idx_media_accent_candidates
+                    ON media_items(is_extra ASC, id DESC, accent_color, path, folder_root)
+                    WHERE folder_root != '__remote__' AND accent_color != '';
+                CREATE INDEX IF NOT EXISTS idx_media_poster_path
+                    ON media_items(poster_path)
+                    WHERE poster_path != '';
+                CREATE INDEX IF NOT EXISTS idx_media_backdrop_path
+                    ON media_items(backdrop_path)
+                    WHERE backdrop_path != '';
+                CREATE INDEX IF NOT EXISTS idx_media_backing_path
+                    ON media_items(backing_path)
+                    WHERE backing_path != '';
+                CREATE INDEX IF NOT EXISTS idx_tickets_still_path
+                    ON tickets(still_path)
+                    WHERE still_path != '';
+                "#,
+            )?;
+
+            // Standardize FTS5 table using (title, file_name, badges_json, season_episode) so parent directory
+            // folder names never cause Extra/Menu.mkv to falsely match searches for FLAC/HEVC or main film title!
+            // Only trigger FTS updates when searchable metadata columns actually change (NOT on 5s resume_sec updates!)
+            let fts_ok = tx
+                .prepare(
+                    "SELECT title, file_name, badges_json, season_episode FROM media_fts LIMIT 0",
+                )
+                .is_ok();
+            if !fts_ok {
+                tx.execute_batch(
+                    r#"
+                    DROP TRIGGER IF EXISTS media_ai;
+                    DROP TRIGGER IF EXISTS media_au;
+                    DROP TRIGGER IF EXISTS media_ad;
+                    DROP TABLE IF EXISTS media_fts;
+                    "#,
+                )?;
+            }
+
+            tx.execute_batch(
+                r#"
+                CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
+                    title, file_name, badges_json, season_episode, content='media_items', content_rowid='id', tokenize='unicode61'
+                );
+
+                DROP TRIGGER IF EXISTS media_ai;
+                DROP TRIGGER IF EXISTS media_au;
+                DROP TRIGGER IF EXISTS media_ad;
+
+                CREATE TRIGGER media_ai AFTER INSERT ON media_items BEGIN
+                    INSERT INTO media_fts(rowid, title, file_name, badges_json, season_episode)
+                    VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
+                END;
+
+                CREATE TRIGGER media_au AFTER UPDATE OF title, file_name, badges_json, season_episode ON media_items BEGIN
+                    INSERT INTO media_fts(media_fts, rowid, title, file_name, badges_json, season_episode)
+                    VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
+                    INSERT INTO media_fts(rowid, title, file_name, badges_json, season_episode)
+                    VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
+                END;
+
+                CREATE TRIGGER media_ad AFTER DELETE ON media_items BEGIN
+                    INSERT INTO media_fts(media_fts, rowid, title, file_name, badges_json, season_episode)
+                    VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
+                END;
+                "#,
+            )?;
+
+            if !fts_ok {
+                let _ = tx.execute("INSERT INTO media_fts(media_fts) VALUES('rebuild')", []);
+            }
+
+            // Secondary trigram FTS5 index for O(log N) CJK & ASCII substring search (e.g. "超时空", "nter", "S03E09")
+            let tri_ok = tx
+                .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
+                .is_ok();
+            if !tri_ok {
+                let _ = tx.execute_batch(
+                    r#"
+                    DROP TRIGGER IF EXISTS media_tri_ai;
+                    DROP TRIGGER IF EXISTS media_tri_au;
+                    DROP TRIGGER IF EXISTS media_tri_ad;
+                    DROP TABLE IF EXISTS media_fts_trigram;
+                    "#,
+                );
+            }
+            let tri_setup_ok = tx
+                .execute_batch(
+                    r#"
+                    CREATE VIRTUAL TABLE IF NOT EXISTS media_fts_trigram USING fts5(
+                        title, file_name, badges_json, season_episode, content='media_items', content_rowid='id', tokenize='trigram'
+                    );
+
+                    DROP TRIGGER IF EXISTS media_tri_ai;
+                    DROP TRIGGER IF EXISTS media_tri_au;
+                    DROP TRIGGER IF EXISTS media_tri_ad;
+
+                    CREATE TRIGGER media_tri_ai AFTER INSERT ON media_items BEGIN
+                        INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
+                        VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
+                    END;
+
+                    CREATE TRIGGER media_tri_au AFTER UPDATE OF title, file_name, badges_json, season_episode ON media_items BEGIN
+                        INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
+                        VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
+                        INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
+                        VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
+                    END;
+
+                    CREATE TRIGGER media_tri_ad AFTER DELETE ON media_items BEGIN
+                        INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
+                        VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
+                    END;
+                    "#,
+                )
+                .is_ok();
+            let tx_has_trigram_fts = tri_setup_ok
+                && tx
+                    .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
+                    .is_ok();
+            if tx_has_trigram_fts && !tri_ok {
+                let _ = tx.execute(
+                    "INSERT INTO media_fts_trigram(media_fts_trigram) VALUES('rebuild')",
+                    [],
+                );
+            }
+
+            // Subtitle Dialogue Jump FTS5 index (trigram when available, unicode61 fallback; includes UPDATE trigger!)
+            let sub_fts_sql = if tx_has_trigram_fts {
+                r#"
+                CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
+                    text, content='subtitle_cues', content_rowid='id', tokenize='trigram'
+                );
+                DROP TRIGGER IF EXISTS sub_cues_ai;
+                DROP TRIGGER IF EXISTS sub_cues_au;
+                DROP TRIGGER IF EXISTS sub_cues_ad;
+                CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+                    INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+                END;
+                "#
+            } else {
+                r#"
+                CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
+                    text, content='subtitle_cues', content_rowid='id', tokenize='unicode61'
+                );
+                DROP TRIGGER IF EXISTS sub_cues_ai;
+                DROP TRIGGER IF EXISTS sub_cues_au;
+                DROP TRIGGER IF EXISTS sub_cues_ad;
+                CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+                    INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
+                END;
+                CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
+                    INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
+                END;
+                "#
+            };
+            let _ = tx.execute_batch(sub_fts_sql);
+
+            // IPTV Channels FTS5 index (eliminates full-table LIKE scans across 5,000+ channels!)
+            let iptv_fts_existed = tx
+                .prepare("SELECT name, group_name, tvg_id FROM iptv_channels_fts LIMIT 0")
+                .is_ok();
+            if !iptv_fts_existed {
+                let _ = tx.execute_batch(
+                    "DROP TRIGGER IF EXISTS iptv_fts_ai; DROP TRIGGER IF EXISTS iptv_fts_au; DROP TRIGGER IF EXISTS iptv_fts_ad; DROP TABLE IF EXISTS iptv_channels_fts;",
+                );
+            }
+            let iptv_fts_tok = if tx_has_trigram_fts {
+                "trigram"
+            } else {
+                "unicode61"
+            };
+            let iptv_fts_sql = format!(
+                r#"
+                CREATE VIRTUAL TABLE IF NOT EXISTS iptv_channels_fts USING fts5(
+                    name, group_name, tvg_id, content='iptv_channels', content_rowid='id', tokenize='{iptv_fts_tok}'
+                );
+                DROP TRIGGER IF EXISTS iptv_fts_ai;
+                DROP TRIGGER IF EXISTS iptv_fts_au;
+                DROP TRIGGER IF EXISTS iptv_fts_ad;
+                CREATE TRIGGER iptv_fts_ai AFTER INSERT ON iptv_channels BEGIN
+                    INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
+                    VALUES (new.id, new.name, new.group_name, new.tvg_id);
+                END;
+                CREATE TRIGGER iptv_fts_au AFTER UPDATE OF name, group_name, tvg_id ON iptv_channels BEGIN
+                    INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
+                    VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
+                    INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
+                    VALUES (new.id, new.name, new.group_name, new.tvg_id);
+                END;
+                CREATE TRIGGER iptv_fts_ad AFTER DELETE ON iptv_channels BEGIN
+                    INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
+                    VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
+                END;
+                "#
+            );
+            let _ = tx.execute_batch(&iptv_fts_sql);
+            if !iptv_fts_existed {
+                let _ = tx.execute(
+                    "INSERT INTO iptv_channels_fts(iptv_channels_fts) VALUES('rebuild')",
+                    [],
+                );
+            }
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
             tx.commit()?;
         }
 
         migrate_config_schema_on_conn(&mut conn)?;
 
-        // Create all media_items indexes AFTER versioned ALTER TABLE migrations so legacy v0.1..v0.4 DBs upgrade cleanly!
-        conn.execute_batch(
-            r#"
-            CREATE INDEX IF NOT EXISTS idx_media_folder_root ON media_items(folder_root);
-            CREATE INDEX IF NOT EXISTS idx_media_last_played ON media_items(last_played_at DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_favorite ON media_items(is_favorite);
-            CREATE INDEX IF NOT EXISTS idx_media_updated ON media_items(updated_at DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_spec_flags ON media_items(spec_flags);
-            CREATE INDEX IF NOT EXISTS idx_media_uhd_hdr ON media_items(is_uhd_hdr);
-            CREATE INDEX IF NOT EXISTS idx_media_oklab_hue ON media_items(is_extra ASC, oklab_hue ASC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_media_list_order ON media_items(is_extra ASC, updated_at DESC, size_bytes DESC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_media_title_order ON media_items(is_extra ASC, title COLLATE NOCASE ASC, id ASC);
-            CREATE INDEX IF NOT EXISTS idx_media_year_order ON media_items(is_extra ASC, COALESCE(year, 0) DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_rating_order ON media_items(is_extra ASC, rating DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_size_order ON media_items(is_extra ASC, size_bytes DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_duration_order ON media_items(is_extra ASC, duration_sec DESC, id DESC);
-            CREATE INDEX IF NOT EXISTS idx_media_accent_candidates
-                ON media_items(is_extra ASC, id DESC, accent_color, path, folder_root)
-                WHERE folder_root != '__remote__' AND accent_color != '';
-            "#,
-        )?;
-
-        // Standardize FTS5 table using (title, file_name, badges_json, season_episode) so parent directory
-        // folder names never cause Extra/Menu.mkv to falsely match searches for FLAC/HEVC or main film title!
-        // Only trigger FTS updates when searchable metadata columns actually change (NOT on 5s resume_sec updates!)
-        let fts_ok = conn
-            .prepare("SELECT title, file_name, badges_json, season_episode FROM media_fts LIMIT 0")
-            .is_ok();
-        if !fts_ok {
-            conn.execute_batch(
-                r#"
-                DROP TRIGGER IF EXISTS media_ai;
-                DROP TRIGGER IF EXISTS media_au;
-                DROP TRIGGER IF EXISTS media_ad;
-                DROP TABLE IF EXISTS media_fts;
-                "#,
-            )?;
-        }
-
-        conn.execute_batch(
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
-                title, file_name, badges_json, season_episode, content='media_items', content_rowid='id', tokenize='unicode61'
-            );
-
-            DROP TRIGGER IF EXISTS media_ai;
-            DROP TRIGGER IF EXISTS media_au;
-            DROP TRIGGER IF EXISTS media_ad;
-
-            CREATE TRIGGER media_ai AFTER INSERT ON media_items BEGIN
-                INSERT INTO media_fts(rowid, title, file_name, badges_json, season_episode)
-                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
-            END;
-
-            CREATE TRIGGER media_au AFTER UPDATE OF title, file_name, badges_json, season_episode ON media_items BEGIN
-                INSERT INTO media_fts(media_fts, rowid, title, file_name, badges_json, season_episode)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
-                INSERT INTO media_fts(rowid, title, file_name, badges_json, season_episode)
-                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
-            END;
-
-            CREATE TRIGGER media_ad AFTER DELETE ON media_items BEGIN
-                INSERT INTO media_fts(media_fts, rowid, title, file_name, badges_json, season_episode)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
-            END;
-            "#,
-        )?;
-
-        if !fts_ok {
-            let _ = conn.execute("INSERT INTO media_fts(media_fts) VALUES('rebuild')", []);
-        }
-
-        // Secondary trigram FTS5 index for O(log N) CJK & ASCII substring search (e.g. "超时空", "nter", "S03E09")
-        let tri_ok = conn
+        // Fast read-only probe for trigram FTS5 availability on steady-state startup (zero WAL writes).
+        let has_trigram_fts = conn
             .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
             .is_ok();
-        if !tri_ok {
-            let _ = conn.execute_batch(
-                r#"
-                DROP TRIGGER IF EXISTS media_tri_ai;
-                DROP TRIGGER IF EXISTS media_tri_au;
-                DROP TRIGGER IF EXISTS media_tri_ad;
-                DROP TABLE IF EXISTS media_fts_trigram;
-                "#,
-            );
-        }
-        let tri_setup_ok = conn.execute_batch(
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS media_fts_trigram USING fts5(
-                title, file_name, badges_json, season_episode, content='media_items', content_rowid='id', tokenize='trigram'
-            );
-
-            DROP TRIGGER IF EXISTS media_tri_ai;
-            DROP TRIGGER IF EXISTS media_tri_au;
-            DROP TRIGGER IF EXISTS media_tri_ad;
-
-            CREATE TRIGGER media_tri_ai AFTER INSERT ON media_items BEGIN
-                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
-                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
-            END;
-
-            CREATE TRIGGER media_tri_au AFTER UPDATE OF title, file_name, badges_json, season_episode ON media_items BEGIN
-                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
-                INSERT INTO media_fts_trigram(rowid, title, file_name, badges_json, season_episode)
-                VALUES (new.id, new.title, new.file_name, new.badges_json, COALESCE(new.season_episode, ''));
-            END;
-
-            CREATE TRIGGER media_tri_ad AFTER DELETE ON media_items BEGIN
-                INSERT INTO media_fts_trigram(media_fts_trigram, rowid, title, file_name, badges_json, season_episode)
-                VALUES('delete', old.id, old.title, old.file_name, old.badges_json, COALESCE(old.season_episode, ''));
-            END;
-            "#,
-        ).is_ok();
-        let has_trigram_fts = tri_setup_ok
-            && conn
-                .prepare("SELECT season_episode FROM media_fts_trigram LIMIT 0")
-                .is_ok();
-        if has_trigram_fts && !tri_ok {
-            let _ = conn.execute(
-                "INSERT INTO media_fts_trigram(media_fts_trigram) VALUES('rebuild')",
-                [],
-            );
-        }
-
-        // Subtitle Dialogue Jump FTS5 index (trigram when available, unicode61 fallback; includes UPDATE trigger!)
-        let sub_fts_sql = if has_trigram_fts {
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
-                text, content='subtitle_cues', content_rowid='id', tokenize='trigram'
-            );
-            DROP TRIGGER IF EXISTS sub_cues_ai;
-            DROP TRIGGER IF EXISTS sub_cues_au;
-            DROP TRIGGER IF EXISTS sub_cues_ad;
-            CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-            CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
-                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-            CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
-            END;
-            "#
-        } else {
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS subtitle_cues_fts USING fts5(
-                text, content='subtitle_cues', content_rowid='id', tokenize='unicode61'
-            );
-            DROP TRIGGER IF EXISTS sub_cues_ai;
-            DROP TRIGGER IF EXISTS sub_cues_au;
-            DROP TRIGGER IF EXISTS sub_cues_ad;
-            CREATE TRIGGER sub_cues_ai AFTER INSERT ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-            CREATE TRIGGER sub_cues_au AFTER UPDATE OF text ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
-                INSERT INTO subtitle_cues_fts(rowid, text) VALUES (new.id, new.text);
-            END;
-            CREATE TRIGGER sub_cues_ad AFTER DELETE ON subtitle_cues BEGIN
-                INSERT INTO subtitle_cues_fts(subtitle_cues_fts, rowid, text) VALUES('delete', old.id, old.text);
-            END;
-            "#
-        };
-        let _ = conn.execute_batch(sub_fts_sql);
-
-        // IPTV Channels FTS5 index (eliminates full-table LIKE scans across 5,000+ channels!)
-        let iptv_fts_existed = conn
-            .prepare("SELECT name, group_name, tvg_id FROM iptv_channels_fts LIMIT 0")
-            .is_ok();
-        if !iptv_fts_existed {
-            let _ = conn.execute_batch(
-                "DROP TRIGGER IF EXISTS iptv_fts_ai; DROP TRIGGER IF EXISTS iptv_fts_au; DROP TRIGGER IF EXISTS iptv_fts_ad; DROP TABLE IF EXISTS iptv_channels_fts;",
-            );
-        }
-        let iptv_fts_tok = if has_trigram_fts {
-            "trigram"
-        } else {
-            "unicode61"
-        };
-        let iptv_fts_sql = format!(
-            r#"
-            CREATE VIRTUAL TABLE IF NOT EXISTS iptv_channels_fts USING fts5(
-                name, group_name, tvg_id, content='iptv_channels', content_rowid='id', tokenize='{iptv_fts_tok}'
-            );
-            DROP TRIGGER IF EXISTS iptv_fts_ai;
-            DROP TRIGGER IF EXISTS iptv_fts_au;
-            DROP TRIGGER IF EXISTS iptv_fts_ad;
-            CREATE TRIGGER iptv_fts_ai AFTER INSERT ON iptv_channels BEGIN
-                INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
-                VALUES (new.id, new.name, new.group_name, new.tvg_id);
-            END;
-            CREATE TRIGGER iptv_fts_au AFTER UPDATE OF name, group_name, tvg_id ON iptv_channels BEGIN
-                INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
-                VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
-                INSERT INTO iptv_channels_fts(rowid, name, group_name, tvg_id)
-                VALUES (new.id, new.name, new.group_name, new.tvg_id);
-            END;
-            CREATE TRIGGER iptv_fts_ad AFTER DELETE ON iptv_channels BEGIN
-                INSERT INTO iptv_channels_fts(iptv_channels_fts, rowid, name, group_name, tvg_id)
-                VALUES('delete', old.id, old.name, old.group_name, old.tvg_id);
-            END;
-            "#
-        );
-        let _ = conn.execute_batch(&iptv_fts_sql);
-        if !iptv_fts_existed {
-            let _ = conn.execute(
-                "INSERT INTO iptv_channels_fts(iptv_channels_fts) VALUES('rebuild')",
-                [],
-            );
-        }
-
-        // Open dedicated WAL read-only connection pool so concurrent UI/MCP reads never block
-        // behind background scan writes or progress updates, plus one isolated slow_reader for
-        // bounded LIKE fallback queries so they can never starve fast list/history reads.
-        let mut readers = Vec::with_capacity(READ_POOL_SIZE);
-        let mut slow_reader = None;
-        if db_path != Path::new(":memory:") {
-            let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-            let configure_reader = |rconn: &Connection| {
-                let _ = rconn.pragma_update(None, "query_only", "ON");
-                let _ = rconn.pragma_update(None, "busy_timeout", 5000);
-                let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
-                let _ = rconn.pragma_update(None, "cache_size", READ_CACHE_SIZE_KIB);
-                let _ = rconn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES);
-            };
-            for _ in 0..READ_POOL_SIZE {
-                if let Ok(rconn) = Connection::open_with_flags(db_path, ro_flags) {
-                    configure_reader(&rconn);
-                    readers.push(Mutex::new(rconn));
-                }
-            }
-            if let Ok(sconn) = Connection::open_with_flags(db_path, ro_flags) {
-                configure_reader(&sconn);
-                slow_reader = Some(Mutex::new(sconn));
-            }
-        }
-
-        let initial_item_count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
 
         Ok(Self {
+            db_path: Arc::new(db_path.to_path_buf()),
             conn: Arc::new(Mutex::new(conn)),
-            read_pool: Arc::new(readers),
-            slow_reader: Arc::new(slow_reader),
+            read_pool: Arc::new(OnceLock::new()),
+            slow_reader: Arc::new(OnceLock::new()),
             read_rr: Arc::new(AtomicUsize::new(0)),
-            cached_item_count: Arc::new(AtomicI64::new(initial_item_count)),
+            cached_item_count: Arc::new(AtomicI64::new(UNINITIALIZED_ITEM_COUNT)),
             has_trigram_fts,
             secret_store: default_store(),
             memory_secrets: Arc::new(Mutex::new(HashMap::new())),

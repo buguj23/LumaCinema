@@ -272,7 +272,10 @@ int WaylandSubsurfaceMpvHost::Impl::onHostEvent(const void *, void *target, uint
         ::close(fdsToClose[k]);
 #endif
     }
-    impl->flushServerClients();
+    impl->markServerClientsDirty();
+    if (!impl->hostQueue) {
+        impl->flushServerClientsIfDirty();
+    }
 
     if (isSelfDestroyingEvent(obj->interface, msg->name)) {
         wl_resource *res = obj->clientRes;

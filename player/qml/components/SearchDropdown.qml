@@ -92,7 +92,6 @@ Item {
             { id: "theme_light", icon: "sun",      label: "切换为浅色主题", keys: "浅色 亮色 日间 light theme" },
             { id: "route_settings_shortcuts", icon: "keyboard", label: "查看快捷键速查表", keys: "快捷键 shortcut 热键 键盘" },
             { id: "route_settings_hw",        icon: "cpu",      label: "查看 GPU 显存与解码遥测", keys: "显卡 显存 vulkan gpu vram 解码" },
-            { id: "route_settings_ai",        icon: "bot",      label: "打开 AI MCP 安全控制台", keys: "ai mcp token 接口 助手" }
         ]
         var q = query.trim().toLowerCase()
         if (q.length === 0) return all.slice(0, 3)

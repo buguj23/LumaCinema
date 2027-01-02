@@ -374,6 +374,7 @@ impl LibraryDb {
         )
     }
 
+    #[cfg(test)]
     pub fn get_all_settings(&self) -> HashMap<String, String> {
         self.try_get_all_settings().unwrap_or_default()
     }

@@ -424,7 +424,8 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
     cleanup_db(&path);
     let db = LibraryDb::open(&path).unwrap();
     assert_eq!(READ_POOL_SIZE, 2);
-    assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
+    // Reader pool initializes lazily on first read access rather than synchronously in open()
+    assert_eq!(db.read_pool_len(), 0);
 
     // Verify bounded per-connection cache_size and mmap_size pragmas
     {
@@ -440,6 +441,7 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
     }
     {
         let rconn = db.lock_reader();
+        assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
         let r_cache: i64 = rconn
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .unwrap();
@@ -468,7 +470,12 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
 #[test]
 fn shrink_memory_sweeps_idle_connections_and_skips_contended_locks() {
     let (db, path) = temp_db("shrink_memory_nonblocking");
-    // File-backed DB has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+    // Before any read access, only the writer connection is open (shrink_memory must not open readers)
+    assert_eq!(db.shrink_memory(), 1);
+    assert_eq!(db.read_pool_len(), 0);
+
+    // Warm readers: file-backed DB now has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+    db.warm_readers();
     assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE + 1);
 
     // Hold the writer lock: shrink_memory must NOT block and should still shrink all 3 readers
@@ -1860,10 +1867,11 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
     );
 
     // Also simulate a panic while holding a read transaction on a reader connection
-    if !db.read_pool.is_empty() {
+    let pool = db.ensure_read_pool();
+    if !pool.is_empty() {
         let db_reader = db.clone();
         let reader_panic = std::thread::spawn(move || {
-            let conn = db_reader.read_pool[0].lock().unwrap();
+            let conn = db_reader.ensure_read_pool()[0].lock().unwrap();
             conn.execute_batch("BEGIN DEFERRED;").unwrap();
             let _: i64 = conn
                 .query_row("SELECT COUNT(*) FROM app_settings", [], |r| r.get(0))
@@ -1874,7 +1882,7 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
         .join();
         assert!(reader_panic.is_err());
 
-        for _ in 0..db.read_pool.len().max(1) {
+        for _ in 0..pool.len().max(1) {
             let settings = db.try_get_all_settings().unwrap();
             assert_eq!(
                 settings.get("localCacheMB").map(String::as_str),
@@ -1882,7 +1890,7 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
             );
         }
         assert!(
-            db.read_pool[0]
+            pool[0]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_autocommit()
@@ -2285,7 +2293,7 @@ fn iptv_include_meta_false_executes_single_select_and_accurate_has_more() {
             rusqlite::hooks::Authorization::Allow
         }));
     };
-    for r in db.read_pool.iter() {
+    for r in db.ensure_read_pool().iter() {
         let conn = r.lock().unwrap();
         install_counter(&conn, Arc::clone(&select_count));
     }
@@ -2384,7 +2392,7 @@ fn iptv_include_meta_false_executes_single_select_and_accurate_has_more() {
     assert_eq!(count_only.total, Some(10));
     assert!(count_only.has_more);
 
-    for r in db.read_pool.iter() {
+    for r in db.ensure_read_pool().iter() {
         let conn = r.lock().unwrap();
         conn.authorizer(
             None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
@@ -3360,6 +3368,1261 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
         assert!(
             sql.contains(expected_fragment),
             "index {name} has unexpected DDL: {sql}"
+        );
+    }
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn partial_path_indexes_explain_query_plan_has_zero_table_scans() {
+    let (db, path) = temp_db("partial_path_eqp");
+
+    // Seed representative media_items and tickets rows so SQLite's planner evaluates real tables.
+    let items: Vec<MediaItem> = (0..200)
+        .map(|i| MediaItem {
+            path: format!("/media/eqp/film_{i:04}.mkv"),
+            title: format!("EQP Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/eqp".into(),
+            poster_path: if i % 2 == 0 {
+                format!("/thumbs/poster_{i:04}.jpg")
+            } else {
+                String::new()
+            },
+            backdrop_path: if i % 3 == 0 {
+                format!("/thumbs/backdrop_{i:04}.jpg")
+            } else {
+                String::new()
+            },
+            backing_path: if i % 5 == 0 {
+                format!("/media/eqp/album_{i:04}.flac")
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/eqp", &items).unwrap();
+    for i in 0..50 {
+        db.create_ticket(NewTicket {
+            path: &format!("/media/eqp/film_{i:04}.mkv"),
+            title: &format!("Ticket {i}"),
+            rating: 5,
+            note: "",
+            specs: "",
+            barcode: vec![],
+            source_id: 0,
+            still_path: if i % 2 == 0 {
+                "/thumbs/still_shared.jpg"
+            } else {
+                ""
+            },
+            material_theme: "classic",
+            still_timestamp_sec: -1.0,
+            accent_color: "",
+        })
+        .unwrap();
+    }
+
+    let conn = db.lock_reader();
+
+    // 1. Verify all four sparse partial indexes exist with `!= ''` predicates.
+    for (name, expected_fragment) in [
+        ("idx_media_poster_path", "ON media_items(poster_path)"),
+        ("idx_media_backdrop_path", "ON media_items(backdrop_path)"),
+        ("idx_media_backing_path", "ON media_items(backing_path)"),
+        ("idx_tickets_still_path", "ON tickets(still_path)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing partial index {name}: {e}"));
+        assert!(
+            sql.contains(expected_fragment) && sql.contains("!= ''"),
+            "partial index {name} has unexpected DDL: {sql}"
+        );
+    }
+
+    let explain = |sql: &str| -> String {
+        let q = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut stmt = conn.prepare(&q).unwrap();
+        let rows: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+
+    // 2. clear_deleted_thumb_refs chunked UPDATEs
+    let poster_plan = explain(
+        "UPDATE media_items SET poster_path = '', enrichment_done = 0 \
+         WHERE poster_path != '' AND poster_path IN ('/thumbs/poster_0000.jpg', '/thumbs/poster_0002.jpg')",
+    );
+    assert!(
+        poster_plan.contains("SEARCH media_items USING INDEX idx_media_poster_path"),
+        "Expected idx_media_poster_path search, got: {poster_plan}"
+    );
+    assert!(
+        !poster_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {poster_plan}"
+    );
+
+    let backdrop_plan = explain(
+        "UPDATE media_items SET backdrop_path = '' \
+         WHERE backdrop_path != '' AND backdrop_path IN ('/thumbs/backdrop_0000.jpg', '/thumbs/backdrop_0003.jpg')",
+    );
+    assert!(
+        backdrop_plan.contains("SEARCH media_items USING INDEX idx_media_backdrop_path"),
+        "Expected idx_media_backdrop_path search, got: {backdrop_plan}"
+    );
+    assert!(
+        !backdrop_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {backdrop_plan}"
+    );
+
+    // 3. delete_media split DELETEs
+    let del_path_plan = explain("DELETE FROM media_items WHERE path = '/media/eqp/film_0000.mkv'");
+    assert!(
+        del_path_plan.contains("SEARCH media_items USING") && del_path_plan.contains("INDEX"),
+        "Expected indexed search on media_items(path), got: {del_path_plan}"
+    );
+    assert!(
+        !del_path_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {del_path_plan}"
+    );
+
+    let del_backing_plan = explain(
+        "DELETE FROM media_items WHERE backing_path = '/media/eqp/album_0000.flac' AND backing_path != ''",
+    );
+    assert!(
+        del_backing_plan.contains("SEARCH media_items USING")
+            && del_backing_plan.contains("idx_media_backing_path"),
+        "Expected idx_media_backing_path search, got: {del_backing_plan}"
+    );
+    assert!(
+        !del_backing_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {del_backing_plan}"
+    );
+
+    // 4. delete_ticket_returning_orphan_still EXISTS checks
+    let ticket_still_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM tickets WHERE still_path = '/thumbs/still_shared.jpg' AND still_path != '')",
+    );
+    assert!(
+        ticket_still_plan.contains("idx_tickets_still_path")
+            && ticket_still_plan.contains("SEARCH tickets USING"),
+        "Expected idx_tickets_still_path search, got: {ticket_still_plan}"
+    );
+    assert!(
+        !ticket_still_plan.contains("SCAN tickets"),
+        "Unexpected full scan on tickets: {ticket_still_plan}"
+    );
+
+    let media_poster_exists_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = '/thumbs/poster_0000.jpg' AND poster_path != '')",
+    );
+    assert!(
+        media_poster_exists_plan.contains("idx_media_poster_path")
+            && media_poster_exists_plan.contains("SEARCH media_items USING"),
+        "Expected idx_media_poster_path EXISTS search, got: {media_poster_exists_plan}"
+    );
+    assert!(
+        !media_poster_exists_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {media_poster_exists_plan}"
+    );
+
+    let media_backdrop_exists_plan = explain(
+        "SELECT EXISTS(SELECT 1 FROM media_items WHERE backdrop_path = '/thumbs/backdrop_0000.jpg' AND backdrop_path != '')",
+    );
+    assert!(
+        media_backdrop_exists_plan.contains("idx_media_backdrop_path")
+            && media_backdrop_exists_plan.contains("SEARCH media_items USING"),
+        "Expected idx_media_backdrop_path EXISTS search, got: {media_backdrop_exists_plan}"
+    );
+    assert!(
+        !media_backdrop_exists_plan.contains("SCAN media_items"),
+        "Unexpected full scan on media_items: {media_backdrop_exists_plan}"
+    );
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn steady_state_reopen_leaves_data_version_and_wal_unchanged() {
+    let (db1, path) = temp_db("steady_state_no_ddl_writes");
+    db1.upsert_media_chunk(
+        "/vault",
+        &[MediaItem {
+            path: "/vault/Interstellar (2014).mkv".into(),
+            title: "Interstellar".into(),
+            year: Some(2014),
+            container: "mkv".into(),
+            badges: vec!["4K".into(), "HDR".into()],
+            folder_root: "/vault".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let expected_has_trigram = db1.has_trigram_fts;
+    db1.checkpoint_wal().unwrap();
+    drop(db1);
+
+    let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let wal_len_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    // Hold an independent observer connection to detect any write transaction from LibraryDb::open
+    let observer = Connection::open(&path).unwrap();
+    let dv_before: i64 = observer
+        .pragma_query_value(None, "data_version", |r| r.get(0))
+        .unwrap();
+
+    let db2 = LibraryDb::open(&path).unwrap();
+    assert_eq!(
+        db2.has_trigram_fts, expected_has_trigram,
+        "steady-state open must detect trigram FTS availability via read-only probe"
+    );
+    assert_eq!(
+        db2.read_pool_len(),
+        0,
+        "steady-state open must defer reader-pool connections until first read"
+    );
+
+    let dv_after: i64 = observer
+        .pragma_query_value(None, "data_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        dv_after, dv_before,
+        "reopening an up-to-date LibraryDb must not execute DDL writes or trigger drops/recreates"
+    );
+
+    let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_len_after, wal_len_before,
+        "reopening an up-to-date LibraryDb must leave WAL unchanged"
+    );
+
+    // Lazy item_count() and FTS5 search still work accurately on first read
+    assert_eq!(db2.item_count(), 1);
+    assert_eq!(db2.read_pool_len(), READ_POOL_SIZE);
+    let hits = db2
+        .list_media(Some("Interstellar"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Interstellar");
+
+    drop(observer);
+    drop(db2);
+    cleanup_db(&path);
+}
+
+#[test]
+fn clear_deleted_thumb_refs_handles_chunk_boundaries_and_preserves_enrichment() {
+    let (db, path) = temp_db("clear_thumbs_chunks");
+
+    // Insert 1,300 items with distinct poster_path and backdrop_path values and enrichment_done = 1.
+    let total = 1_300usize;
+    let items: Vec<MediaItem> = (0..total)
+        .map(|i| MediaItem {
+            path: format!("/media/chunks/film_{i:04}.mkv"),
+            title: format!("Chunk Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/chunks".into(),
+            poster_path: format!("/thumbs/poster_{i:04}.jpg"),
+            backdrop_path: format!("/thumbs/backdrop_{i:04}.jpg"),
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/chunks", &items).unwrap();
+    {
+        let conn = db.lock_conn();
+        conn.execute("UPDATE media_items SET enrichment_done = 1", [])
+            .unwrap();
+    }
+
+    let get_state = |idx: usize| -> (String, String, i64) {
+        let conn = db.lock_reader();
+        conn.query_row(
+            "SELECT poster_path, backdrop_path, enrichment_done FROM media_items WHERE path = ?1",
+            params![format!("/media/chunks/film_{idx:04}.mkv")],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap()
+    };
+
+    // Case 1: 0 paths and empty-string-only set are no-ops.
+    db.clear_deleted_thumb_refs(&HashSet::new()).unwrap();
+    db.clear_deleted_thumb_refs(&HashSet::from([String::new()]))
+        .unwrap();
+    assert_eq!(
+        get_state(0),
+        (
+            "/thumbs/poster_0000.jpg".into(),
+            "/thumbs/backdrop_0000.jpg".into(),
+            1
+        )
+    );
+
+    // Case 2: 1 path (poster only on row 0) resets enrichment_done to 0, leaves backdrop intact.
+    db.clear_deleted_thumb_refs(&HashSet::from(["/thumbs/poster_0000.jpg".into()]))
+        .unwrap();
+    assert_eq!(
+        get_state(0),
+        (String::new(), "/thumbs/backdrop_0000.jpg".into(), 0)
+    );
+
+    // Case 3: 1 path (backdrop only on row 1) clears backdrop_path WITHOUT altering enrichment_done.
+    db.clear_deleted_thumb_refs(&HashSet::from(["/thumbs/backdrop_0001.jpg".into()]))
+        .unwrap();
+    assert_eq!(
+        get_state(1),
+        ("/thumbs/poster_0001.jpg".into(), String::new(), 1)
+    );
+
+    // Case 4: Exact 500-item single chunk boundary (rows 2..502 posters).
+    let chunk_500: HashSet<String> = (2..502)
+        .map(|i| format!("/thumbs/poster_{i:04}.jpg"))
+        .collect();
+    assert_eq!(chunk_500.len(), 500);
+    db.clear_deleted_thumb_refs(&chunk_500).unwrap();
+    assert_eq!(
+        get_state(2),
+        (String::new(), "/thumbs/backdrop_0002.jpg".into(), 0)
+    );
+    assert_eq!(
+        get_state(501),
+        (String::new(), "/thumbs/backdrop_0501.jpg".into(), 0)
+    );
+    assert_eq!(
+        get_state(502),
+        (
+            "/thumbs/poster_0502.jpg".into(),
+            "/thumbs/backdrop_0502.jpg".into(),
+            1
+        )
+    );
+
+    // Case 5: 1,250+ paths across 3 chunks (500 + 500 + 250):
+    // - rows 502..1102 posters (600 paths) -> poster cleared, enrichment_done = 0
+    // - rows 600..1250 backdrops (650 paths) -> backdrop cleared; rows 1102..1250 keep enrichment_done = 1
+    // - plus empty string mixed in to verify filtering.
+    let mut multi_chunk: HashSet<String> = HashSet::with_capacity(1251);
+    multi_chunk.insert(String::new());
+    for i in 502..1102 {
+        multi_chunk.insert(format!("/thumbs/poster_{i:04}.jpg"));
+    }
+    for i in 600..1250 {
+        multi_chunk.insert(format!("/thumbs/backdrop_{i:04}.jpg"));
+    }
+    assert_eq!(multi_chunk.len(), 1251);
+    db.clear_deleted_thumb_refs(&multi_chunk).unwrap();
+
+    // Row 502: poster cleared, backdrop intact, enrichment_done = 0.
+    assert_eq!(
+        get_state(502),
+        (String::new(), "/thumbs/backdrop_0502.jpg".into(), 0)
+    );
+    // Row 750: both poster & backdrop cleared, enrichment_done = 0.
+    assert_eq!(get_state(750), (String::new(), String::new(), 0));
+    // Row 1200: backdrop-only cleared, poster intact, enrichment_done MUST remain 1.
+    assert_eq!(
+        get_state(1200),
+        ("/thumbs/poster_1200.jpg".into(), String::new(), 1)
+    );
+    // Row 1249 (last cleared backdrop): backdrop cleared, enrichment_done = 1.
+    assert_eq!(
+        get_state(1249),
+        ("/thumbs/poster_1249.jpg".into(), String::new(), 1)
+    );
+    // Row 1250..1300: completely untouched.
+    assert_eq!(
+        get_state(1250),
+        (
+            "/thumbs/poster_1250.jpg".into(),
+            "/thumbs/backdrop_1250.jpg".into(),
+            1
+        )
+    );
+    assert_eq!(
+        get_state(1299),
+        (
+            "/thumbs/poster_1299.jpg".into(),
+            "/thumbs/backdrop_1299.jpg".into(),
+            1
+        )
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn upgrade_from_v11_preserves_fts5_search_and_updates_schema_version() {
+    let (db_init, path) = temp_db("upgrade_v11_fts5");
+    db_init
+        .upsert_media_chunk(
+            "/vault",
+            &[MediaItem {
+                path: "/vault/Blade Runner 2049.mkv".into(),
+                title: "Blade Runner 2049".into(),
+                year: Some(2017),
+                container: "mkv".into(),
+                badges: vec!["4K".into(), "DV".into()],
+                folder_root: "/vault".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    db_init
+        .replace_subtitle_cues(
+            "/vault/Blade Runner 2049.mkv",
+            &[SubtitleCue {
+                start_sec: 12.0,
+                end_sec: 15.0,
+                text: "Cells interlinked within cells interlinked".into(),
+            }],
+        )
+        .unwrap();
+    let m3u =
+        "#EXTM3U\n#EXTINF:-1 group-title=\"Cinema\",Luma Cinema 4K\nhttp://tv.example/luma.m3u8\n";
+    assert_eq!(db_init.import_m3u_content(m3u).unwrap(), 1);
+
+    // Simulate a v11 database with missing triggers/indexes that must be repaired on upgrade
+    {
+        let conn = db_init.lock_conn();
+        conn.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS media_ai;
+            DROP TRIGGER IF EXISTS media_tri_ai;
+            DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS iptv_fts_ai;
+            DROP INDEX IF EXISTS idx_media_accent_candidates;
+            PRAGMA user_version = 11;
+            "#,
+        )
+        .unwrap();
+    }
+    drop(db_init);
+
+    let db = LibraryDb::open(&path).unwrap();
+    let ver: i64 = db
+        .lock_reader()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, SCHEMA_VERSION);
+
+    // Existing rows remain searchable via FTS5
+    let media_hits = db
+        .list_media(Some("Runner"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(media_hits.len(), 1);
+
+    // Newly inserted rows after upgrade are indexed by recreated triggers
+    db.upsert_media_chunk(
+        "/vault",
+        &[MediaItem {
+            path: "/vault/Dune Part Two.mkv".into(),
+            title: "Dune Part Two".into(),
+            year: Some(2024),
+            container: "mkv".into(),
+            badges: vec!["4K".into()],
+            folder_root: "/vault".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let new_hits = db
+        .list_media(Some("Dune"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(new_hits.len(), 1);
+
+    let sub_hits = db.search_dialogue("interlinked", 10).unwrap();
+    assert_eq!(sub_hits.len(), 1);
+
+    let (iptv_hits, _, _) = db.list_iptv(None, Some("Luma"), 10, 0).unwrap();
+    assert_eq!(iptv_hits.len(), 1);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn delete_media_removes_direct_and_backing_path_rows_atomically() {
+    let (db, path) = temp_db("delete_media_atomic");
+
+    let items = vec![
+        MediaItem {
+            path: "/media/album/Concert.flac".into(),
+            title: "Concert Master".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: String::new(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Concert.cue#track=1".into(),
+            title: "Track 1".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: "/media/album/Concert.flac".into(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Concert.cue#track=2".into(),
+            title: "Track 2".into(),
+            container: "flac".into(),
+            folder_root: "/media/album".into(),
+            backing_path: "/media/album/Concert.flac".into(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/album/Unrelated.mkv".into(),
+            title: "Unrelated".into(),
+            container: "mkv".into(),
+            folder_root: "/media/album".into(),
+            backing_path: String::new(),
+            ..Default::default()
+        },
+    ];
+    db.batch_sync_folder("/media/album", &items).unwrap();
+    assert_eq!(db.item_count(), 4);
+
+    // Deleting a single virtual clip leaves backing file and sibling track intact.
+    db.delete_media("/media/album/Concert.cue#track=1").unwrap();
+    assert_eq!(db.item_count(), 3);
+    assert!(
+        db.get_media_by_path("/media/album/Concert.flac")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Concert.cue#track=2")
+            .unwrap()
+            .is_some()
+    );
+
+    // Deleting the backing file removes both the direct row and remaining virtual clip atomically.
+    db.delete_media("/media/album/Concert.flac").unwrap();
+    assert_eq!(db.item_count(), 1);
+    assert!(
+        db.get_media_by_path("/media/album/Concert.flac")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Concert.cue#track=2")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.get_media_by_path("/media/album/Unrelated.mkv")
+            .unwrap()
+            .is_some()
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn delete_ticket_returning_orphan_still_detects_all_reference_sources() {
+    let (db, path) = temp_db("delete_ticket_orphan_refs");
+
+    // Seed media items referencing poster_still and backdrop_still.
+    let items = vec![
+        MediaItem {
+            path: "/media/t/poster_ref.mkv".into(),
+            title: "Poster Ref".into(),
+            container: "mkv".into(),
+            folder_root: "/media/t".into(),
+            poster_path: "/thumbs/still_poster_ref.jpg".into(),
+            backdrop_path: String::new(),
+            ..Default::default()
+        },
+        MediaItem {
+            path: "/media/t/backdrop_ref.mkv".into(),
+            title: "Backdrop Ref".into(),
+            container: "mkv".into(),
+            folder_root: "/media/t".into(),
+            poster_path: String::new(),
+            backdrop_path: "/thumbs/still_backdrop_ref.jpg".into(),
+            ..Default::default()
+        },
+    ];
+    db.batch_sync_folder("/media/t", &items).unwrap();
+
+    let mk_ticket = |still: &str| {
+        db.create_ticket(NewTicket {
+            path: "/media/t/any.mkv",
+            title: "Ticket",
+            rating: 5,
+            note: "",
+            specs: "",
+            barcode: vec![],
+            source_id: 0,
+            still_path: still,
+            material_theme: "classic",
+            still_timestamp_sec: -1.0,
+            accent_color: "",
+        })
+        .unwrap()
+    };
+
+    // 1. Orphan still (no other ticket or media item references it) -> returns Some(still).
+    let t_orphan = mk_ticket("/thumbs/still_unique.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_orphan.id)
+            .unwrap(),
+        (true, Some("/thumbs/still_unique.jpg".to_string()))
+    );
+
+    // 2. Shared by another ticket's still_path -> first delete returns None, second returns Some.
+    let t_shared_1 = mk_ticket("/thumbs/still_two_tickets.jpg");
+    let t_shared_2 = mk_ticket("/thumbs/still_two_tickets.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_shared_1.id)
+            .unwrap(),
+        (true, None)
+    );
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_shared_2.id)
+            .unwrap(),
+        (true, Some("/thumbs/still_two_tickets.jpg".to_string()))
+    );
+
+    // 3. Referenced by media_items.poster_path -> returns None.
+    let t_poster = mk_ticket("/thumbs/still_poster_ref.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_poster.id)
+            .unwrap(),
+        (true, None)
+    );
+
+    // 4. Referenced by media_items.backdrop_path -> returns None.
+    let t_backdrop = mk_ticket("/thumbs/still_backdrop_ref.jpg");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_backdrop.id)
+            .unwrap(),
+        (true, None)
+    );
+
+    // 5. Empty still_path -> returns (true, None); non-existent id -> returns (false, None).
+    let t_empty = mk_ticket("");
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(t_empty.id).unwrap(),
+        (true, None)
+    );
+    assert_eq!(
+        db.delete_ticket_returning_orphan_still(999_999).unwrap(),
+        (false, None)
+    );
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn clear_deleted_thumb_refs_10k_media_2k_deleted_benchmark() {
+    let (db, path) = temp_db("clear_thumbs_10k_bench");
+
+    let items: Vec<MediaItem> = (0..10_000usize)
+        .map(|i| MediaItem {
+            path: format!("/media/bench10k/film_{i:05}.mkv"),
+            title: format!("Bench Film {i}"),
+            container: "mkv".into(),
+            folder_root: "/media/bench10k".into(),
+            poster_path: if i < 6_000 {
+                format!("/thumbs/b_poster_{i:05}.jpg")
+            } else {
+                String::new()
+            },
+            backdrop_path: if i < 6_000 {
+                format!("/thumbs/b_backdrop_{i:05}.jpg")
+            } else {
+                String::new()
+            },
+            ..Default::default()
+        })
+        .collect();
+    db.batch_sync_folder("/media/bench10k", &items).unwrap();
+    {
+        let conn = db.lock_conn();
+        conn.execute("UPDATE media_items SET enrichment_done = 1", [])
+            .unwrap();
+    }
+
+    let mut deleted: HashSet<String> = HashSet::with_capacity(2_000);
+    for i in 0..1_000 {
+        deleted.insert(format!("/thumbs/b_poster_{i:05}.jpg"));
+    }
+    for i in 1_000..2_000 {
+        deleted.insert(format!("/thumbs/b_backdrop_{i:05}.jpg"));
+    }
+
+    let t0 = Instant::now();
+    db.clear_deleted_thumb_refs(&deleted).unwrap();
+    let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "[bench] clear_deleted_thumb_refs (10,000 media_items, 2,000 deleted thumbs): {elapsed_ms:.2} ms"
+    );
+
+    let conn = db.lock_reader();
+    let posters_reset: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM media_items WHERE poster_path = '' AND enrichment_done = 0",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let backdrops_cleared_only: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM media_items WHERE poster_path != '' AND backdrop_path = '' AND enrichment_done = 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(posters_reset, 1_000);
+    assert_eq!(backdrops_cleared_only, 1_000);
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn in_memory_db_keeps_single_connection_fallback() {
+    let db = LibraryDb::open(Path::new(":memory:")).unwrap();
+    assert_eq!(db.read_pool_len(), 0);
+    assert_eq!(db.item_count(), 0);
+    assert_eq!(db.read_pool_len(), 0);
+    assert_eq!(db.shrink_memory(), 1);
+}
+
+#[test]
+fn migration_v12_to_v13_replaces_single_column_indexes_with_composite_sort_indexes() {
+    let path = std::env::temp_dir().join(format!("luma-mig-v12-v13-{}.db", std::process::id()));
+    cleanup_db(&path);
+
+    // Build a v12 database with the four legacy single-column indexes and without the v13 indexes.
+    {
+        let db_init = LibraryDb::open(&path).unwrap();
+        let conn = db_init.lock_conn();
+        conn.execute_batch(
+            r#"
+            INSERT INTO subtitle_cues (media_path, start_sec, end_sec, text)
+            VALUES ('/vault/dune.mkv', 12.5, 15.0, 'Fear is the mind-killer');
+            DROP INDEX IF EXISTS idx_media_uhd_list;
+            DROP INDEX IF EXISTS idx_media_fav_list;
+            DROP INDEX IF EXISTS idx_sub_cues_path_start;
+            DROP INDEX IF EXISTS idx_scrapbook_path_ts;
+            DROP INDEX IF EXISTS idx_iptv_epg_source_url;
+            CREATE INDEX idx_media_uhd_hdr ON media_items(is_uhd_hdr);
+            CREATE INDEX idx_media_favorite ON media_items(is_favorite);
+            CREATE INDEX idx_sub_cues_path ON subtitle_cues(media_path);
+            CREATE INDEX idx_scrapbook_path ON scrapbook_frames(media_path);
+            PRAGMA user_version = 12;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let db = LibraryDb::open(&path).unwrap();
+    let conn = db.lock_reader();
+    let ver: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 13);
+    assert_eq!(ver, SCHEMA_VERSION);
+
+    // Existing data must be preserved across the migration.
+    let cue_text: String = conn
+        .query_row(
+            "SELECT text FROM subtitle_cues WHERE media_path = '/vault/dune.mkv'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cue_text, "Fear is the mind-killer");
+
+    // Legacy single-column indexes must be dropped.
+    for legacy in [
+        "idx_media_uhd_hdr",
+        "idx_media_favorite",
+        "idx_sub_cues_path",
+        "idx_scrapbook_path",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "legacy single-column index {legacy} should have been dropped in v13 migration"
+        );
+    }
+
+    // All five new indexes must exist with exact expected sort suffixes.
+    for (name, expected_fragment) in [
+        (
+            "idx_media_uhd_list",
+            "(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        (
+            "idx_media_fav_list",
+            "(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        ("idx_sub_cues_path_start", "(media_path, start_sec ASC)"),
+        (
+            "idx_scrapbook_path_ts",
+            "(media_path, timestamp_sec ASC, id DESC)",
+        ),
+        ("idx_iptv_epg_source_url", "(source_url)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing index {name}: {e}"));
+        assert!(
+            sql.contains(expected_fragment),
+            "index {name} has unexpected DDL: {sql}"
+        );
+    }
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn composite_sort_indexes_avoid_temp_btree_and_epg_full_scan() {
+    let (db, path) = temp_db("composite_sort_indexes_plan");
+
+    // Seed media_items with 4K, favorites, extras, and tie-breaking timestamps/sizes.
+    let mut items = Vec::new();
+    for i in 0..30 {
+        let is_4k = i % 2 == 0;
+        let is_fav = i % 3 == 0;
+        let is_extra = i >= 24;
+        let badges = if is_4k {
+            vec!["4K".to_string(), "HDR10".to_string()]
+        } else {
+            vec!["1080P".to_string()]
+        };
+        items.push(MediaItem {
+            path: format!("/vault/film_{i:02}.mkv"),
+            title: format!("Film {i:02}"),
+            year: Some(2020 + (i % 5)),
+            container: "MKV".into(),
+            badges,
+            size_bytes: 1_000_000 * ((i % 4) as i64 + 1),
+            mtime_sec: 1_700_000_000 + i as i64,
+            is_favorite: is_fav,
+            is_extra,
+            folder_root: "/vault".into(),
+            ..Default::default()
+        });
+    }
+    db.upsert_media_chunk("/vault", &items).unwrap();
+    // Spread updated_at deterministically and mark favorites across rows so recency ordering is non-trivial.
+    {
+        let conn = db.lock_conn();
+        for i in 0..30 {
+            let ts = format!("2026-01-{:02} 12:00:00", (i % 10) + 1);
+            let is_fav = i64::from(i % 3 == 0);
+            conn.execute(
+                "UPDATE media_items SET updated_at = ?1, is_favorite = ?2 WHERE path = ?3",
+                params![ts, is_fav, format!("/vault/film_{i:02}.mkv")],
+            )
+            .unwrap();
+        }
+    }
+
+    // Seed subtitle cues out of chronological order.
+    let cues = vec![
+        SubtitleCue {
+            start_sec: 45.0,
+            end_sec: 48.0,
+            text: "Third cue".into(),
+        },
+        SubtitleCue {
+            start_sec: 10.5,
+            end_sec: 13.0,
+            text: "First cue".into(),
+        },
+        SubtitleCue {
+            start_sec: 22.0,
+            end_sec: 25.0,
+            text: "Second cue".into(),
+        },
+    ];
+    db.replace_subtitle_cues("/vault/film_00.mkv", &cues)
+        .unwrap();
+
+    // Seed scrapbook frames including duplicate timestamps to verify timestamp_sec ASC, id DESC.
+    let f1 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 120.0,
+            subtitle_text: "Late frame",
+            image_path: "/tmp/f1.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+    let f2 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 30.0,
+            subtitle_text: "Early frame A",
+            image_path: "/tmp/f2.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+    let f3 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 30.0,
+            subtitle_text: "Early frame B",
+            image_path: "/tmp/f3.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+
+    // Seed IPTV EPG programs from two sources.
+    let now_utc = 1_700_000_000i64;
+    let epg_a = vec![crate::providers::iptv::EpgProgram {
+        tvg_id: "ch1".into(),
+        start_utc: now_utc + 60,
+        end_utc: now_utc + 3600,
+        title: "Show A".into(),
+        description: "Desc A".into(),
+    }];
+    let epg_b = vec![crate::providers::iptv::EpgProgram {
+        tvg_id: "ch2".into(),
+        start_utc: now_utc + 60,
+        end_utc: now_utc + 3600,
+        title: "Show B".into(),
+        description: "Desc B".into(),
+    }];
+    db.replace_iptv_epg_programs("https://epg.example/a.xml", &epg_a, now_utc)
+        .unwrap();
+    db.replace_iptv_epg_programs("https://epg.example/b.xml", &epg_b, now_utc)
+        .unwrap();
+
+    // Helper to collect EXPLAIN QUERY PLAN detail lines.
+    let explain_sql = |sql: &str, binds: &[rusqlite::types::Value]| -> String {
+        let conn = db.lock_reader();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+
+    // 1. 4K filter: both build_media_query and build_media_cursor_query must use idx_media_uhd_list with no temp B-tree.
+    let (uhd_legacy_sql, _, uhd_legacy_binds, _) = db.build_media_query(
+        MediaQueryOpts {
+            query: None,
+            filter: Some("4k"),
+            folder: None,
+            after_id: None,
+            force_like_fallback: false,
+        },
+        10,
+        0,
+    );
+    let uhd_legacy_vals: Vec<rusqlite::types::Value> = uhd_legacy_binds
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    let uhd_legacy_plan = explain_sql(&uhd_legacy_sql, &uhd_legacy_vals);
+    assert!(
+        uhd_legacy_plan.contains("idx_media_uhd_list"),
+        "expected idx_media_uhd_list for 4k build_media_query, got: {uhd_legacy_plan}"
+    );
+    assert!(
+        !uhd_legacy_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for 4k build_media_query: {uhd_legacy_plan}"
+    );
+
+    let (uhd_cursor_sql, _, uhd_cursor_binds, _, _) = db.build_media_cursor_query(
+        None,
+        Some("4k"),
+        None,
+        MediaSort::Recent,
+        false,
+        None,
+        None,
+        false,
+        11,
+        0,
+        MEDIA_SELECT_COLUMNS,
+    );
+    let uhd_cursor_plan = explain_sql(&uhd_cursor_sql, &uhd_cursor_binds);
+    assert!(
+        uhd_cursor_plan.contains("idx_media_uhd_list"),
+        "expected idx_media_uhd_list for 4k build_media_cursor_query, got: {uhd_cursor_plan}"
+    );
+    assert!(
+        !uhd_cursor_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for 4k build_media_cursor_query: {uhd_cursor_plan}"
+    );
+
+    // 2. Favorites filter: both build_media_query and build_media_cursor_query must use idx_media_fav_list with no temp B-tree.
+    let (fav_legacy_sql, _, fav_legacy_binds, _) = db.build_media_query(
+        MediaQueryOpts {
+            query: None,
+            filter: Some("favorites"),
+            folder: None,
+            after_id: None,
+            force_like_fallback: false,
+        },
+        10,
+        0,
+    );
+    let fav_legacy_vals: Vec<rusqlite::types::Value> = fav_legacy_binds
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    let fav_legacy_plan = explain_sql(&fav_legacy_sql, &fav_legacy_vals);
+    assert!(
+        fav_legacy_plan.contains("idx_media_fav_list"),
+        "expected idx_media_fav_list for favorites build_media_query, got: {fav_legacy_plan}"
+    );
+    assert!(
+        !fav_legacy_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for favorites build_media_query: {fav_legacy_plan}"
+    );
+
+    let (fav_cursor_sql, _, fav_cursor_binds, _, _) = db.build_media_cursor_query(
+        None,
+        Some("favorites"),
+        None,
+        MediaSort::Recent,
+        false,
+        None,
+        None,
+        false,
+        11,
+        0,
+        MEDIA_SELECT_COLUMNS,
+    );
+    let fav_cursor_plan = explain_sql(&fav_cursor_sql, &fav_cursor_binds);
+    assert!(
+        fav_cursor_plan.contains("idx_media_fav_list"),
+        "expected idx_media_fav_list for favorites build_media_cursor_query, got: {fav_cursor_plan}"
+    );
+    assert!(
+        !fav_cursor_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for favorites build_media_cursor_query: {fav_cursor_plan}"
+    );
+
+    // 3. list_subtitle_cues: must use idx_sub_cues_path_start with no temp B-tree.
+    let sub_plan = explain_sql(
+        "SELECT start_sec, end_sec, text FROM subtitle_cues WHERE media_path = ?1 ORDER BY start_sec ASC LIMIT ?2",
+        &[
+            rusqlite::types::Value::Text("/vault/film_00.mkv".into()),
+            rusqlite::types::Value::Integer(100),
+        ],
+    );
+    assert!(
+        sub_plan.contains("idx_sub_cues_path_start"),
+        "expected idx_sub_cues_path_start for list_subtitle_cues, got: {sub_plan}"
+    );
+    assert!(
+        !sub_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for list_subtitle_cues: {sub_plan}"
+    );
+
+    // 4. list_scrapbook_frames_paged: must use idx_scrapbook_path_ts with no temp B-tree.
+    let scrapbook_plan = explain_sql(
+        "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
+         FROM scrapbook_frames WHERE media_path = ?1 ORDER BY timestamp_sec ASC, id DESC LIMIT ?2 OFFSET ?3",
+        &[
+            rusqlite::types::Value::Text("/vault/film_00.mkv".into()),
+            rusqlite::types::Value::Integer(50),
+            rusqlite::types::Value::Integer(0),
+        ],
+    );
+    assert!(
+        scrapbook_plan.contains("idx_scrapbook_path_ts"),
+        "expected idx_scrapbook_path_ts for list_scrapbook_frames_paged, got: {scrapbook_plan}"
+    );
+    assert!(
+        !scrapbook_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for list_scrapbook_frames_paged: {scrapbook_plan}"
+    );
+
+    // 5. replace_iptv_epg_programs delete: must search via idx_iptv_epg_source_url, never SCAN iptv_epg_programs.
+    let epg_del_plan = {
+        let conn = db.lock_conn();
+        let mut stmt = conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM iptv_epg_programs WHERE source_url = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map(params!["https://epg.example/a.xml"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+    assert!(
+        epg_del_plan.contains("idx_iptv_epg_source_url"),
+        "expected idx_iptv_epg_source_url for EPG delete, got: {epg_del_plan}"
+    );
+    assert!(
+        !epg_del_plan.contains("SCAN iptv_epg_programs"),
+        "unexpected full-table SCAN on iptv_epg_programs: {epg_del_plan}"
+    );
+
+    // Verify exact ordering, cursor pagination, and row counts are preserved across all five queries.
+    for filter in ["4k", "favorites"] {
+        let expected_total = if filter == "4k" { 15 } else { 10 };
+        let (legacy_all, legacy_total, legacy_has_more) = db
+            .list_media_page(None, Some(filter), None, 50, 0, None)
+            .unwrap();
+        assert_eq!(legacy_total, expected_total);
+        assert!(!legacy_has_more);
+        let legacy_ids: Vec<i64> = legacy_all.iter().map(|m| m.id).collect();
+
+        let mut cursor_ids = Vec::new();
+        let mut cursor: Option<MediaCursor> = None;
+        loop {
+            let (page, total, has_more, next_cursor) = db
+                .list_media_page_cursor(MediaPageRequest {
+                    query: None,
+                    filter: Some(filter),
+                    folder: None,
+                    limit: 4,
+                    offset: 0,
+                    sort: MediaSort::Recent,
+                    ascending: false,
+                    cursor: cursor.as_ref(),
+                    include_total: true,
+                })
+                .unwrap();
+            assert_eq!(total, expected_total);
+            cursor_ids.extend(page.into_iter().map(|m| m.id));
+            if !has_more {
+                break;
+            }
+            cursor = next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(
+            cursor_ids, legacy_ids,
+            "cursor pagination order must match legacy order for filter={filter}"
+        );
+    }
+
+    let ordered_cues = db.list_subtitle_cues("/vault/film_00.mkv", 10).unwrap();
+    let cue_starts: Vec<f64> = ordered_cues.iter().map(|c| c.start_sec).collect();
+    assert_eq!(cue_starts, vec![10.5, 22.0, 45.0]);
+
+    let ordered_frames = db
+        .list_scrapbook_frames_paged(Some("/vault/film_00.mkv"), 10, 0)
+        .unwrap();
+    let frame_ids: Vec<i64> = ordered_frames.iter().map(|f| f.id).collect();
+    assert_eq!(
+        frame_ids,
+        vec![f3.id, f2.id, f1.id],
+        "scrapbook frames must order by timestamp_sec ASC, id DESC"
+    );
+
+    // Replacing source A must leave source B intact.
+    let replaced = db
+        .replace_iptv_epg_programs("https://epg.example/a.xml", &[], now_utc)
+        .unwrap();
+    assert_eq!(replaced, 0);
+    let remaining_b: i64 = db
+        .lock_reader()
+        .query_row(
+            "SELECT COUNT(*) FROM iptv_epg_programs WHERE source_url = 'https://epg.example/b.xml'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_b, 1);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn composite_sort_indexes_regression_guard_requires_all_five_definitions() {
+    let (db, path) = temp_db("composite_sort_indexes_regression");
+    let conn = db.lock_reader();
+
+    for (name, expected_suffix) in [
+        (
+            "idx_media_uhd_list",
+            "(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        (
+            "idx_media_fav_list",
+            "(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        ("idx_sub_cues_path_start", "(media_path, start_sec ASC)"),
+        (
+            "idx_scrapbook_path_ts",
+            "(media_path, timestamp_sec ASC, id DESC)",
+        ),
+        ("idx_iptv_epg_source_url", "(source_url)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("regression: required index {name} is missing: {e}"));
+        assert!(
+            sql.contains(expected_suffix),
+            "regression: index {name} lost expected column/sort suffix {expected_suffix}: {sql}"
+        );
+    }
+
+    for legacy in [
+        "idx_media_uhd_hdr",
+        "idx_media_favorite",
+        "idx_sub_cues_path",
+        "idx_scrapbook_path",
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exists, 0,
+            "regression: superseded single-column index {legacy} must not be created on fresh DBs"
         );
     }
 
