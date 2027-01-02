@@ -45,30 +45,33 @@ The `main` branch targets `x86_64` Linux with Vulkan-first rendering, pure stand
 - **Cinema Atelier & Public Site**: Ticket stubs, 3D ticket deck, dialogue jump, frame scrapbook, undoable history removal, background Hi-Res audio mini-bar, precompiled `svgtoqml` `VectorIcon.qml` (68 icons), and `qmllint`-clean Qt 6.12 QML. The companion showcase in [`site/`](site/README.md) uses centralized WCAG 2.2 AA darkroom tokens, 44px copy controls, keyboard-scrollable regions, and 320px reflow.
 
 ### 5. Honest Performance & Verification Notes
-- Sub-100ms cold start is **not** claimed. Full reproducible comparisons between `LumaCinema v0.7.0` and stock `/usr/bin/mpv v0.42.0` (`--no-config --no-audio`) can be run on any `x86_64` Linux machine via `scripts/benchmark-vs-mpv.py`.
+- Sub-100ms cold start is **not** claimed. Full reproducible comparisons between `LumaCinema v0.7.0` and stock `/usr/bin/mpv v0.42.0` (`--no-config --no-audio`) can be run on any `x86_64` Linux machine via `tests/benchmark_mpv_compare.py` (or the compatibility wrapper `scripts/benchmark-vs-mpv.py`).
 - Verification spans three `x86_64` CI workflows (`CI Build (x86_64)`, `CI Wayland Headless (x86_64)`, `CI Release (x86_64)`), `scripts/luma-hil-check.sh` (explicitly separating software fallback, VA-API DMA-BUF, SDR output, and physical HDR scanout), and stress/soak/RAPL harnesses.
 
 ## Reproducible Benchmarks: `LumaCinema 0.7.0` vs Stock `mpv v0.42.0`
 
-Run the stdlib-only benchmark harness against deterministic synthetic fixtures (`tests/fixtures.py`) or your own local media directory (`--media-dir`):
+Run the stdlib-only comparison runner against deterministic synthetic `ffmpeg` fixtures (`tests/fixtures.py`) or your own local media directory (`--media-dir`; host paths are redacted from JSON and Markdown outputs). Published reference workstation numbers below are backed by the schema-validated baseline JSON at [`tests/baselines/mpv_comparison_rtx4060_wayland.json`](tests/baselines/mpv_comparison_rtx4060_wayland.json):
 
 ```bash
 # Deterministic synthetic fixtures (H.264 720p SDR, HEVC 10-bit HDR10, AV1 10-bit)
-python3 scripts/benchmark-vs-mpv.py --luma-bin ./build/player/luma-cinema --markdown
+python3 tests/benchmark_mpv_compare.py --luma-bin ./build/player/luma-cinema --markdown
 
-# Custom local media directory + JSON export
-python3 scripts/benchmark-vs-mpv.py \
+# Custom local media directory + schema-validated baseline JSON export (sanitized clip labels only)
+python3 tests/benchmark_mpv_compare.py \
   --luma-bin ./build/player/luma-cinema \
   --mpv-bin /usr/bin/mpv \
   --media-dir /path/to/your/samples \
   --duration-sec 5 \
-  --output-json /tmp/luma-vs-mpv.json \
+  --write-baseline /tmp/luma-vs-mpv.json \
   --markdown
+
+# Re-render English Markdown summary tables from the committed baseline JSON
+python3 tests/benchmark_mpv_compare.py --render-markdown tests/baselines/mpv_comparison_rtx4060_wayland.json
 ```
 
 ### Reference Workstation Measurements (`x86_64`, RTX 4060 Laptop GPU, KDE Plasma Wayland)
 
-Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver 620.85.02`) · CachyOS Linux (`x86_64`) · KDE Plasma Wayland, comparing `LumaCinema 0.7.0` against stock `/usr/bin/mpv v0.42.0 --no-config --no-audio` (`libplacebo v7.387.0`, `FFmpeg n9.1`) over a 5 s steady-state window. Idle desktop baseline via `intel-rapl:0/energy_uj` + `nvidia-smi`: CPU Package `4.14 W`, GPU `7.98 W` (`1275 MiB` VRAM).
+Backed by [`tests/baselines/mpv_comparison_rtx4060_wayland.json`](tests/baselines/mpv_comparison_rtx4060_wayland.json). Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver 620.85.02`) · CachyOS Linux (`x86_64`) · KDE Plasma Wayland, comparing `LumaCinema 0.7.0` against stock `/usr/bin/mpv v0.42.0 --no-config --no-audio` (`libplacebo v7.387.0`, `FFmpeg n9.1`) over a 5 s steady-state window. Idle desktop baseline via `intel-rapl:0/energy_uj` + `nvidia-smi`: CPU Package `4.14 W`, GPU `7.98 W` (`1275 MiB` VRAM).
 
 | Workload | Player / Mode | Cold Start → IPC (ms) | First Frame (ms) | Peak RSS / PSS (MiB) | CPU Pkg (W) | GPU (W) / Util | Measured FPS | Dropped | Frame p50 / p99 (ms) | Active Decode |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
@@ -111,7 +114,7 @@ Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver
 | `packaging/` | `x86_64` packaging (Flatpak `io.github.buguj23.LumaCinema`, Arch AUR `PKGBUILD`, NixOS `flake.nix`), AppStream metainfo, and compliance/notice generators |
 | `site/` | Public showcase site (`site/public/`) with WCAG 2.2 AA & CDN/offline audit policy ([`site/README.md`](site/README.md)) |
 | `docs/` | Architecture ADRs, native-engine boundaries, compliance inventory, HIL notes, and archived handoff logs |
-| `tests/` | Python verification suites (`test_color_math.py`, `test_site_docs_parity.py`, `test_rust_notices.py`, `verify_e2e.py`, native/CamillaDSP integration drivers) |
+| `tests/` | Python verification suites (`test_color_math.py`, `test_site_docs_parity.py`, `test_performance_harness.py`, `benchmark_mpv_compare.py`, `test_rust_notices.py`, `verify_e2e.py`, native/CamillaDSP integration drivers) and schema-validated baselines (`tests/baselines/`) |
 | `scripts/` | Local build/run/install helpers, `scripts/benchmark-vs-mpv.py`, and `scripts/luma-hil-check.sh` hardware diagnostics |
 
 ## Licensing
