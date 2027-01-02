@@ -13,6 +13,7 @@
 #include "display/X11VideoChildWindow.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
+#include "core/HomeLibraryFilterModel.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
@@ -6184,6 +6185,231 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
     }
 }
 
+void testHomeLibraryFilterModelParity() {
+    MediaLibraryModel source;
+    source.setGroupSeries(true);
+
+    auto makeItem = [](const QString &path,
+                       const QString &title,
+                       const QString &container,
+                       bool isExtra,
+                       bool isWatched,
+                       bool isFavorite,
+                       double resumeSec,
+                       const QVariantList &badges,
+                       const QString &seasonEpisode = QString()) {
+        return QVariantMap{
+            {QStringLiteral("path"), path},
+            {QStringLiteral("title"), title},
+            {QStringLiteral("seasonEpisode"), seasonEpisode},
+            {QStringLiteral("container"), container},
+            {QStringLiteral("isExtra"), isExtra},
+            {QStringLiteral("isWatched"), isWatched},
+            {QStringLiteral("isFavorite"), isFavorite},
+            {QStringLiteral("resumeSec"), resumeSec},
+            {QStringLiteral("durationSec"), 7200.0},
+            {QStringLiteral("progress"), resumeSec / 7200.0},
+            {QStringLiteral("badges"), badges},
+            {QStringLiteral("year"), 2024},
+            {QStringLiteral("addedAt"), QStringLiteral("2026-01-01 00:00:00")},
+        };
+    };
+
+    QVariantList raw;
+    // 1. Regular 1080p film (unwatched)
+    raw << makeItem(QStringLiteral("/movies/drama/film_a.mkv"), QStringLiteral("Anatomy of a Fall"),
+                    QStringLiteral("mkv"), false, false, false, 0.0, {QStringLiteral("1080p")});
+    // 2. 4K favorite watched film
+    raw << makeItem(QStringLiteral("/movies/sci-fi/dune.mkv"), QStringLiteral("Dune Part Two"),
+                    QStringLiteral("mkv"), false, true, true, 0.0, {QStringLiteral("4K"), QStringLiteral("HEVC")});
+    // 3. HDR film currently in progress (resumeSec >= 2 -> not unwatched)
+    raw << makeItem(QStringLiteral("/movies/sci-fi/blade.mkv"), QStringLiteral("Blade Runner 2049"),
+                    QStringLiteral("mp4"), false, false, false, 120.0, {QStringLiteral("HDR10")});
+    // 4. DV film with tiny resumeSec < 2 -> still unwatched
+    raw << makeItem(QStringLiteral("/movies/action/madmax.mkv"), QStringLiteral("Mad Max Fury Road"),
+                    QStringLiteral("mkv"), false, false, true, 1.5, {QStringLiteral("dv")});
+    // 5. 2160p film (unwatched)
+    raw << makeItem(QStringLiteral("/movies/action/akira.mkv"), QStringLiteral("Akira"),
+                    QStringLiteral("mkv"), false, false, false, 0.0, {QStringLiteral("2160p")});
+    // 6. TV series (3 episodes -> grouped into 1 display item with episodeCount == 3)
+    raw << makeItem(QStringLiteral("/tv/severance/Severance.S01E01.mkv"), QStringLiteral("Severance"),
+                    QStringLiteral("mkv"), false, false, false, 0.0, {QStringLiteral("1080p")}, QStringLiteral("S01E01"));
+    raw << makeItem(QStringLiteral("/tv/severance/Severance.S01E02.mkv"), QStringLiteral("Severance"),
+                    QStringLiteral("mkv"), false, false, false, 0.0, {QStringLiteral("1080p")}, QStringLiteral("S01E02"));
+    raw << makeItem(QStringLiteral("/tv/severance/Severance.S01E03.mkv"), QStringLiteral("Severance"),
+                    QStringLiteral("mkv"), false, false, false, 0.0, {QStringLiteral("1080p")}, QStringLiteral("S01E03"));
+    // 7. Extra item -> always excluded
+    raw << makeItem(QStringLiteral("/movies/drama/extra.mkv"), QStringLiteral("Dune Behind The Scenes"),
+                    QStringLiteral("mkv"), true, false, true, 0.0, {QStringLiteral("4K")});
+    // 8. All 6 audio containers (including mixed case) -> always excluded
+    const QStringList audioContainers = {
+        QStringLiteral("flac"), QStringLiteral("WAV"), QStringLiteral("mp3"),
+        QStringLiteral("AAC"), QStringLiteral("m4a"), QStringLiteral("ogg"),
+    };
+    for (int i = 0; i < audioContainers.size(); ++i) {
+        raw << makeItem(QStringLiteral("/music/track_%1.%2").arg(i).arg(audioContainers[i].toLower()),
+                        QStringLiteral("Soundtrack %1").arg(i),
+                        audioContainers[i], false, false, true, 0.0, {QStringLiteral("4K")});
+    }
+
+    source.setRawItems(raw);
+
+    HomeLibraryFilterModel proxy;
+    int countSignals = 0;
+    QObject::connect(&proxy, &HomeLibraryFilterModel::countChanged, [&]() { ++countSignals; });
+    proxy.setSourceModel(&source);
+
+    expect(proxy.rowCount() == 6, "HomeLibraryFilterModel 'all' excludes extras and all 6 audio containers");
+    expect(countSignals == 1, "HomeLibraryFilterModel emits countChanged when source model is attached");
+    expect(!proxy.itemAt(0).isEmpty(), "HomeLibraryFilterModel::itemAt(0) returns valid item map");
+    expect(proxy.itemAt(-1).isEmpty() && proxy.itemAt(99).isEmpty(),
+           "HomeLibraryFilterModel::itemAt returns empty map for out-of-bounds indices");
+
+    // 4K filter pill (4K, HDR, DV, 2160)
+    proxy.setActiveFilter(QStringLiteral("4k"));
+    expect(proxy.rowCount() == 4, "HomeLibraryFilterModel '4k' matches 4K, HDR10, dv, and 2160p badges");
+
+    // Series filter pill (episodeCount > 1)
+    proxy.setActiveFilter(QStringLiteral("series"));
+    expect(proxy.rowCount() == 1, "HomeLibraryFilterModel 'series' matches grouped multi-episode series");
+    expect(proxy.itemAt(0).value(QStringLiteral("episodeCount")).toInt() == 3,
+           "HomeLibraryFilterModel 'series' preserves MediaLibraryModel series grouping");
+
+    // Unwatched filter pill (!isWatched && resumeSec < 2)
+    proxy.setActiveFilter(QStringLiteral("unwatched"));
+    expect(proxy.rowCount() == 4,
+           "HomeLibraryFilterModel 'unwatched' excludes watched and resumeSec>=2 while keeping resumeSec=1.5");
+
+    // Favorites filter pill
+    proxy.setActiveFilter(QStringLiteral("favorites"));
+    expect(proxy.rowCount() == 2,
+           "HomeLibraryFilterModel 'favorites' matches only non-extra non-audio favorited items");
+
+    // Folder prefix filter (case-sensitive prefix match)
+    proxy.setActiveFilter(QStringLiteral("all"));
+    proxy.setFolderFilter(QStringLiteral("/movies/sci-fi/"));
+    expect(proxy.rowCount() == 2, "HomeLibraryFilterModel folderFilter matches exact path prefix");
+    proxy.setFolderFilter(QStringLiteral("sci-fi/"));
+    expect(proxy.rowCount() == 0, "HomeLibraryFilterModel folderFilter requires prefix match (not substring)");
+    proxy.setFolderFilter(QString());
+    expect(proxy.rowCount() == 6, "HomeLibraryFilterModel clearing folderFilter restores all items");
+
+    // Case-insensitive trimmed searchQuery on title
+    proxy.setSearchQuery(QStringLiteral("  dUnE  "));
+    expect(proxy.rowCount() == 1 && proxy.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/movies/sci-fi/dune.mkv"),
+           "HomeLibraryFilterModel searchQuery trims whitespace and matches title case-insensitively");
+
+    // Whitespace-only difference in searchQuery should not re-emit countChanged
+    const int beforeWs = countSignals;
+    proxy.setSearchQuery(QStringLiteral("dUnE"));
+    expect(countSignals == beforeWs, "HomeLibraryFilterModel avoids spurious countChanged on whitespace-only query change");
+
+    // Combined folder + search + activeFilter
+    proxy.setSearchQuery(QStringLiteral("mad"));
+    proxy.setFolderFilter(QStringLiteral("/movies/action/"));
+    proxy.setActiveFilter(QStringLiteral("favorites"));
+    expect(proxy.rowCount() == 1 && proxy.itemAt(0).value(QStringLiteral("path")).toString() == QStringLiteral("/movies/action/madmax.mkv"),
+           "HomeLibraryFilterModel combines folderFilter, searchQuery, and activeFilter accurately");
+}
+
+void testHomeLibraryFilterModelTargetedUpdatesAndNoReset() {
+    MediaLibraryModel source;
+    source.setGroupSeries(false);
+
+    QVariantList raw;
+    raw.reserve(1000);
+    for (int i = 0; i < 1000; ++i) {
+        raw << QVariantMap{
+            {QStringLiteral("path"), QStringLiteral("/movies/film_%1.mkv").arg(i, 4, 10, QLatin1Char('0'))},
+            {QStringLiteral("title"), QStringLiteral("Film %1").arg(i)},
+            {QStringLiteral("container"), QStringLiteral("mkv")},
+            {QStringLiteral("isExtra"), false},
+            {QStringLiteral("isWatched"), false},
+            {QStringLiteral("isFavorite"), (i % 10) == 0},
+            {QStringLiteral("resumeSec"), 0.0},
+            {QStringLiteral("durationSec"), 7200.0},
+            {QStringLiteral("progress"), 0.0},
+            {QStringLiteral("badges"), QVariantList{QStringLiteral("1080p")}},
+            {QStringLiteral("addedAt"), QStringLiteral("2026-01-01 00:00:00")},
+        };
+    }
+    source.setRawItems(raw);
+
+    HomeLibraryFilterModel proxy;
+    proxy.setSourceModel(&source);
+    expect(proxy.rowCount() == 1000, "HomeLibraryFilterModel exposes all 1000 items in 'all' filter");
+
+    int dataChangedCount = 0;
+    int modelResetCount = 0;
+    int rowsRemovedCount = 0;
+    int rowsInsertedCount = 0;
+    int lastChangedFirst = -1;
+    int lastChangedLast = -1;
+    QList<int> lastRoles;
+
+    QObject::connect(&proxy, &QAbstractItemModel::dataChanged,
+                     [&](const QModelIndex &tl, const QModelIndex &br, const QList<int> &roles) {
+                         ++dataChangedCount;
+                         lastChangedFirst = tl.row();
+                         lastChangedLast = br.row();
+                         lastRoles = roles;
+                     });
+    QObject::connect(&proxy, &QAbstractItemModel::modelReset, [&]() { ++modelResetCount; });
+    QObject::connect(&proxy, &QAbstractItemModel::rowsRemoved, [&]() { ++rowsRemovedCount; });
+    QObject::connect(&proxy, &QAbstractItemModel::rowsInserted, [&]() { ++rowsInsertedCount; });
+
+    const QString targetPath = QStringLiteral("/movies/film_0501.mkv");
+
+    // 1. patchFavorite emits targeted single-row dataChanged without reset
+    source.patchFavorite({targetPath}, true, false);
+    expect(modelResetCount == 0 && rowsRemovedCount == 0 && rowsInsertedCount == 0,
+           "HomeLibraryFilterModel does not reset or remove rows on patchFavorite in 'all' filter");
+    expect(dataChangedCount == 1 && lastChangedFirst == lastChangedLast && lastChangedFirst >= 0,
+           "HomeLibraryFilterModel forwards targeted single-row dataChanged on patchFavorite");
+    expect(lastRoles.contains(MediaLibraryModel::ItemDataRole) && lastRoles.contains(MediaLibraryModel::IsFavoriteRole),
+           "HomeLibraryFilterModel preserves ItemDataRole and IsFavoriteRole on patchFavorite");
+    expect(proxy.itemAt(lastChangedFirst).value(QStringLiteral("isFavorite")).toBool(),
+           "HomeLibraryFilterModel reflects patched favorite state in place");
+
+    // 2. patchWatched emits targeted single-row dataChanged without reset
+    dataChangedCount = 0;
+    source.patchWatched({targetPath}, true, false);
+    expect(modelResetCount == 0 && rowsRemovedCount == 0 && rowsInsertedCount == 0,
+           "HomeLibraryFilterModel does not reset on patchWatched in 'all' filter");
+    expect(dataChangedCount == 1 && lastChangedFirst == lastChangedLast,
+           "HomeLibraryFilterModel forwards targeted single-row dataChanged on patchWatched");
+    expect(proxy.itemAt(lastChangedFirst).value(QStringLiteral("isWatched")).toBool(),
+           "HomeLibraryFilterModel reflects patched watched state in place");
+
+    // 3. patchProgress emits targeted single-row dataChanged without reset
+    dataChangedCount = 0;
+    source.patchProgress(targetPath, 1800.0, 7200.0, false, false);
+    expect(modelResetCount == 0 && rowsRemovedCount == 0 && rowsInsertedCount == 0,
+           "HomeLibraryFilterModel does not reset on patchProgress in 'all' filter");
+    expect(dataChangedCount == 1 && lastChangedFirst == lastChangedLast,
+           "HomeLibraryFilterModel forwards targeted single-row dataChanged on patchProgress");
+    expect(std::abs(proxy.itemAt(lastChangedFirst).value(QStringLiteral("progress")).toDouble() - 0.25) < 0.001,
+           "HomeLibraryFilterModel reflects patched progress in place");
+
+    // 4. In 'favorites' filter, unfavoriting removes only that single row (no reset!)
+    proxy.setActiveFilter(QStringLiteral("favorites"));
+    const int favCountBefore = proxy.rowCount();
+    modelResetCount = 0;
+    rowsRemovedCount = 0;
+    source.patchFavorite({targetPath}, false, false);
+    expect(modelResetCount == 0 && rowsRemovedCount == 1 && proxy.rowCount() == favCountBefore - 1,
+           "HomeLibraryFilterModel removes single row without reset when unfavoriting under 'favorites' filter");
+
+    // 5. In 'unwatched' filter, marking watched removes only that single row (no reset!)
+    proxy.setActiveFilter(QStringLiteral("unwatched"));
+    const int unwatchedBefore = proxy.rowCount();
+    modelResetCount = 0;
+    rowsRemovedCount = 0;
+    source.patchWatched({QStringLiteral("/movies/film_0502.mkv")}, true, false);
+    expect(modelResetCount == 0 && rowsRemovedCount == 1 && proxy.rowCount() == unwatchedBefore - 1,
+           "HomeLibraryFilterModel removes single row without reset when marking watched under 'unwatched' filter");
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -6198,6 +6424,8 @@ int main(int argc, char *argv[]) {
     testMediaHelpersShadersAndSubtitles();
     testMediaLibraryModel();
     testMediaLibraryModelIndicesAndPrecomputedSortKeys();
+    testHomeLibraryFilterModelParity();
+    testHomeLibraryFilterModelTargetedUpdatesAndNoReset();
     testHubClientPathIndices();
     testLibraryPerformanceBenchmarks();
     testSingleInstanceGuard();

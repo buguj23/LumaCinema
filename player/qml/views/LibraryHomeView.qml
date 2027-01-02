@@ -25,7 +25,6 @@ Item {
     property bool scanBarOpen: false
     property real sortPopupX: 0
     property real sortPopupY: 0
-    property int displayLimit: 36
     property int entranceEpoch: 0
     property int columnGroupIdx: 0
     property bool bodyRevealed: false
@@ -80,7 +79,7 @@ Item {
     }
     function switchToLegacy() {
         closePopovers(); closeDetail()
-        homeFlick.contentY = 0
+        homeFlick.contentY = homeFlick.originY
         scrollPositionUpdated(0)
         Theme.homeShell = "legacy"
         Hub.setSetting("homeShell", "legacy")
@@ -92,10 +91,6 @@ Item {
         Hub.setSetting("darkMode", Theme.darkMode ? "1" : "0")
     }
 
-    function isAudioContainer(c) {
-        var low = String(c || "").toLowerCase()
-        return low === "flac" || low === "wav" || low === "mp3" || low === "aac" || low === "m4a" || low === "ogg"
-    }
     function playItem(item) {
         if (!item || !item.path) return
         if (item.episodes && item.episodes.length > 1) playQueue(item.episodes, 0)
@@ -135,19 +130,9 @@ Item {
         return parts.join(" · ")
     }
 
-    property bool _libraryDirty: false
     property bool _historyDirty: false
-    property int _libraryRevision: 0
+    property int _heroRevision: 0
     property var _historySnapshot: []
-
-    function markLibraryDirtyOrRefresh() {
-        if (libView.routeActive) {
-            libView._libraryDirty = false
-            libView._libraryRevision++
-        } else {
-            libView._libraryDirty = true
-        }
-    }
 
     function markHistoryDirtyOrRefresh() {
         if (libView.routeActive) {
@@ -160,58 +145,37 @@ Item {
 
     Connections {
         target: Hub
-        function onLibraryChanged() { libView.markLibraryDirtyOrRefresh() }
         function onHistoryChanged() { libView.markHistoryDirtyOrRefresh() }
         function onProgressPatched(path, resumeSec, durationSec, completed) {
-            libView.markLibraryDirtyOrRefresh()
             libView.markHistoryDirtyOrRefresh()
         }
     }
 
-    Connections {
-        target: Hub.libraryModel
-        function onCountChanged() { libView.markLibraryDirtyOrRefresh() }
-        function onSortChanged() { libView.markLibraryDirtyOrRefresh() }
-        function onGroupSeriesChanged() { libView.markLibraryDirtyOrRefresh() }
+    HomeLibraryFilterModel {
+        id: homeFilterModel
+        sourceModel: Hub.libraryModel
+        folderFilter: libView.folderFilter
+        searchQuery: libView.searchQuery
+        activeFilter: libView.activeFilter
+        onModelReset: libView._heroRevision++
+        onLayoutChanged: libView._heroRevision++
+        onRowsInserted: libView._heroRevision++
+        onRowsRemoved: libView._heroRevision++
+        onRowsMoved: libView._heroRevision++
+        onDataChanged: function(topLeft, bottomRight) {
+            if (topLeft.row <= libView.safeSelectedIdx && libView.safeSelectedIdx <= bottomRight.row) {
+                libView._heroRevision++
+            }
+        }
     }
 
-    readonly property var rawItems: {
-        var _rev = libView._libraryRevision
-        return Hub.libraryModel.displayItems(0, 800)
+    readonly property int archiveCount: homeFilterModel.count
+    readonly property int safeSelectedIdx: Math.max(0, Math.min(selectedIndex, Math.max(0, archiveCount - 1)))
+    readonly property var selectedItem: {
+        var _rev = libView._heroRevision
+        if (homeFilterModel.count <= 0) return null
+        return homeFilterModel.itemAt(libView.safeSelectedIdx)
     }
-    function matchesFilter(it, f) {
-        if (!it) return false
-        if (f === "all") return true
-        if (f === "4k") {
-            var b = it.badges || []
-            for (let i = 0; i < b.length; ++i) {
-                let u = String(b[i]).toUpperCase()
-                if (u.indexOf("4K") >= 0 || u.indexOf("HDR") >= 0 || u.indexOf("DV") >= 0 || u.indexOf("2160") >= 0) return true
-            }
-            return false
-        }
-        if (f === "series") return (it.episodeCount || 0) > 1
-        if (f === "unwatched") return !it.isWatched && Number(it.resumeSec || 0) < 2
-        if (f === "favorites") return !!it.isFavorite
-        return true
-    }
-    readonly property var filteredItems: {
-        var src = rawItems, out = []
-        var q = searchQuery.trim().toLowerCase()
-        for (let i = 0; i < src.length; ++i) {
-            let it = src[i]
-            if (!it || it.isExtra || isAudioContainer(it.container)) continue
-            if (folderFilter.length > 0 && String(it.path || "").indexOf(folderFilter) !== 0) continue
-            if (q.length > 0 && String(it.title || "").toLowerCase().indexOf(q) < 0) continue
-            if (!matchesFilter(it, activeFilter)) continue
-            out.push(it)
-        }
-        return out
-    }
-    readonly property var archiveItems: filteredItems
-    readonly property var shownItems: filteredItems.slice(0, displayLimit)
-    readonly property var safeSelectedIdx: Math.max(0, Math.min(selectedIndex, Math.max(0, archiveItems.length - 1)))
-    readonly property var selectedItem: archiveItems.length > 0 ? archiveItems[safeSelectedIdx] : null
     readonly property string selectedArtUrl: {
         if (!selectedItem) return ""
         var b = selectedItem.backdropPath ? String(selectedItem.backdropPath) : ""
@@ -241,12 +205,12 @@ Item {
     ]
 
     function stepArchive(d) {
-        var n = archiveItems.length
+        var n = homeFilterModel.count
         if (n <= 1) return
         selectedIndex = ((safeSelectedIdx + d) % n + n) % n
     }
     function selectMatrixIndex(idx) {
-        if (idx < 0 || idx >= archiveItems.length) return
+        if (idx < 0 || idx >= homeFilterModel.count) return
         selectedIndex = idx
     }
     function openActiveArchive() { if (selectedItem) openDetail(selectedItem) }
@@ -257,10 +221,6 @@ Item {
         if (!libView.routeActive) {
             libView.closePopovers()
         } else {
-            if (libView._libraryDirty) {
-                libView._libraryDirty = false
-                libView._libraryRevision++
-            }
             if (libView._historyDirty) {
                 libView._historyDirty = false
                 libView._historySnapshot = Hub.historyItems || []
@@ -277,9 +237,10 @@ Item {
     readonly property real heroHeight: Math.max(660, Math.round(height))
     readonly property real bodySnapY: heroHeight
     readonly property real libraryRevealY: bodySnapY
-    readonly property bool heroDominant: homeFlick.contentY < bodySnapY * 0.45
-    function clampScrollY(v) { return scrollCtrl.clampScrollY(v) }
-    function smoothScrollTo(v) { scrollCtrl.snapTo(v, scrollCtrl.snapDurationMs) }
+    readonly property real currentScrollY: Math.max(0, homeFlick.contentY - homeFlick.originY)
+    readonly property bool heroDominant: currentScrollY < bodySnapY * 0.45
+    function clampScrollY(v) { return scrollCtrl.clampScrollY(homeFlick.originY + v) - homeFlick.originY }
+    function smoothScrollTo(v) { scrollCtrl.snapTo(homeFlick.originY + v, scrollCtrl.snapDurationMs) }
     function scrollToLibrary() { scrollCtrl.scrollToLibrary() }
     function scrollToHeroTop() { scrollCtrl.scrollToHeroTop() }
 
@@ -295,16 +256,41 @@ Item {
 
     Rectangle { anchors.fill: parent; color: Theme.surface }
 
-    Flickable {
+    GridView {
         id: homeFlick
         anchors.fill: parent
-        contentWidth: width
-        contentHeight: scrollCol.height
         clip: true
         boundsBehavior: Flickable.StopAtBounds
+        highlightFollowsCurrentItem: false
+        highlightMoveDuration: 0
+        cacheBuffer: 960
+
+        readonly property int cols: libView.width < 1060 ? 4 : (libView.width < 1360 ? 5 : 6)
+        readonly property real cardWidth: Math.max(1, Math.floor((homeFlick.width - 68 - (homeFlick.cols - 1) * 20) / homeFlick.cols))
+        readonly property real cardHeight: Math.round(homeFlick.cardWidth * 1.44) + 44
+        cellWidth: Math.max(1, (homeFlick.width - 0.5) / homeFlick.cols)
+        cellHeight: homeFlick.cardHeight + 22
+        model: homeFilterModel
+
+        property real _lastOriginY: 0
+        property bool _scrollReady: false
+
+        onOriginYChanged: {
+            if (!_scrollReady) {
+                _lastOriginY = originY
+                return
+            }
+            var delta = originY - _lastOriginY
+            _lastOriginY = originY
+            if (Math.abs(delta) > 0.5 && !moving && !dragging && !scrollCtrl.animating) {
+                contentY = scrollCtrl.clampScrollY(contentY + delta)
+            }
+        }
+
         onContentYChanged: {
-            libView.scrollPositionUpdated(contentY)
-            if (!libView.bodyRevealed && contentY > libView.heroHeight * 0.22) {
+            var logicalY = libView.currentScrollY
+            libView.scrollPositionUpdated(logicalY)
+            if (!libView.bodyRevealed && logicalY > libView.heroHeight * 0.22) {
                 libView.bodyRevealed = true
                 libView.entranceEpoch++
             }
@@ -323,10 +309,10 @@ Item {
             }
         }
 
-        Item {
-            id: scrollCol
+        header: Item {
+            id: headerRoot
             width: homeFlick.width
-            height: heroSec.height + bodySec.height + bottomBreath.height
+            height: heroSec.height + bodyHeaderSec.height
 
             // ================= HERO: 单张全幅电影海报 / 票根静帧 =================
             Item {
@@ -473,12 +459,12 @@ Item {
                 }
             }
 
-            // ================= BODY: Fladder 横卡 + 极简海报墙 =================
+            // ================= BODY HEADER: Fladder 横卡 + 筛选工具栏 =================
             Item {
-                id: bodySec
+                id: bodyHeaderSec
                 y: heroSec.height
                 width: parent.width
-                height: bodyCol.implicitHeight + 44
+                height: bodyCol.implicitHeight + 26
 
                 Rectangle { anchors.fill: parent; color: Theme.surface }
 
@@ -638,139 +624,123 @@ Item {
                             MouseArea { anchors.fill: parent; onClicked: libView.scanRequested(libView.scanDirText) }
                         }
                     }
+                }
+            }
+        }
 
-                    // Poster wall — Folia PICTURE uncover on entry
-                    Grid {
-                        id: posterGrid
-                        property int cols: libView.width < 1060 ? 4 : (libView.width < 1360 ? 5 : 6)
-                        property real cellW: Math.floor((posterGrid.width - (posterGrid.cols - 1) * posterGrid.columnSpacing) / posterGrid.cols)
-                        width: parent.width
-                        columns: posterGrid.cols
-                        columnSpacing: 20; rowSpacing: 22
+        // Poster wall — virtualized GridView delegate with Folia PICTURE uncover on entry
+        delegate: Item {
+            id: cw
+            required property var itemData
+            required property int index
+            width: homeFlick.cellWidth
+            height: homeFlick.cellHeight
+            readonly property int colIdx: cw.index % homeFlick.cols
 
-                        Repeater {
-                            model: libView.shownItems
-                            delegate: Item {
-                                id: cw
-                                required property var modelData
-                                required property int index
-                                width: posterGrid.cellW
-                                height: pc.height
+            ArchiveUncover {
+                id: unc
+                x: Math.round(34 + cw.colIdx * (homeFlick.cardWidth + 20) - cw.colIdx * homeFlick.cellWidth)
+                width: homeFlick.cardWidth
+                height: pc.height
+                playOnStart: false
 
-                                ArchiveUncover {
-                                    id: unc
-                                    width: posterGrid.cellW
-                                    height: pc.height
-                                    playOnStart: false
+                PosterCard {
+                    id: pc
+                    width: homeFlick.cardWidth
+                    landscapeMode: false
+                    itemData: cw.itemData
+                    onClicked: function(it) { libView.openDetail(it) }
+                    onPlayClicked: function(it) { libView.playItem(it) }
+                    onFavoriteToggled: function(it) { libView.toggleFav(it) }
+                    onContextMenuRequested: function(gx, gy, it) { libView.posterContextMenuRequested(gx, gy, it) }
+                }
+            }
+            SequentialAnimation {
+                id: enterSeq
+                PauseAnimation { duration: Math.min(cw.index, 16) * 34 }
+                ScriptAction { script: unc.play() }
+            }
+            Connections {
+                target: libView
+                function onEntranceEpochChanged() {
+                    if (libView.bodyRevealed) enterSeq.restart()
+                }
+            }
+        }
 
-                                    PosterCard {
-                                        id: pc
-                                        width: posterGrid.cellW
-                                        landscapeMode: false
-                                        itemData: cw.modelData
-                                        onClicked: function(it) { libView.openDetail(it) }
-                                        onPlayClicked: function(it) { libView.playItem(it) }
-                                        onFavoriteToggled: function(it) { libView.toggleFav(it) }
-                                        onContextMenuRequested: function(gx, gy, it) { libView.posterContextMenuRequested(gx, gy, it) }
-                                    }
-                                }
-                                SequentialAnimation {
-                                    id: enterSeq
-                                    PauseAnimation { duration: Math.min(cw.index, 16) * 34 }
-                                    ScriptAction { script: unc.play() }
-                                }
-                                Connections {
-                                    target: libView
-                                    function onEntranceEpochChanged() {
-                                        if (libView.bodyRevealed) enterSeq.restart()
-                                    }
-                                }
-                            }
-                        }
+        // Footer: cinema ticket stills + bottom breathing space ensuring heroHeight scroll target is always reachable
+        footer: Item {
+            id: footerRoot
+            width: homeFlick.width
+            readonly property real bodyHeaderH: homeFlick.headerItem ? Math.max(0, homeFlick.headerItem.height - libView.heroHeight) : 0
+            readonly property int gridRows: homeFilterModel.count > 0 ? Math.ceil(homeFilterModel.count / homeFlick.cols) : 0
+            readonly property real gridBodyH: gridRows * homeFlick.cellHeight
+            readonly property real ticketBlockH: libView.allTickets.length > 0 ? (ticketSec.implicitHeight + 48) : 22
+            readonly property real totalBodyH: bodyHeaderH + gridBodyH + ticketBlockH
+            height: ticketBlockH + Math.max(40, homeFlick.height - totalBodyH)
+
+            // Cinema ticket stills — explicit section header + 16:9 12px-rounded strip
+            Column {
+                id: ticketSec
+                x: 34
+                y: 4
+                width: parent.width - 68
+                spacing: 12
+                visible: libView.allTickets.length > 0
+
+                Row {
+                    spacing: 10
+                    Text {
+                        text: "观影票根"
+                        color: libView.rInk
+                        font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.DemiBold
                     }
+                    Text {
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: libView.allTickets.length + " 张收藏静帧 · 点击装裱"
+                        color: libView.rMuted
+                        font.family: Theme.fontSans; font.pixelSize: 12
+                    }
+                }
 
-                    // Cinema ticket stills — explicit section header + 16:9 12px-rounded strip
-                    Column {
-                        width: parent.width
-                        spacing: 12
-                        visible: libView.allTickets.length > 0
+                Row {
+                    width: parent.width
+                    spacing: 18
 
-                        Row {
-                            spacing: 10
-                            Text {
-                                text: "观影票根"
-                                color: libView.rInk
-                                font.family: Theme.fontSans; font.pixelSize: 16; font.weight: Font.DemiBold
-                            }
-                            Text {
-                                anchors.verticalCenter: parent.verticalCenter
-                                text: libView.allTickets.length + " 张收藏静帧 · 点击装裱"
-                                color: libView.rMuted
-                                font.family: Theme.fontSans; font.pixelSize: 12
-                            }
-                        }
+                    Repeater {
+                        model: libView.allTickets.slice(0, 5)
+                        delegate: BentoTile {
+                            id: tkCard
+                            required property var modelData
+                            width: (parent.width - 4 * 18) / 5
+                            height: Math.round(width * 9 / 16)
+                            radius: Theme.radiusBentoTile
+                            surfaceColor: Theme.surfaceContainer
+                            borderColor: tkMa.containsMouse ? Qt.rgba(libView.rAccent.r, libView.rAccent.g, libView.rAccent.b, 0.6) : Theme.cardRim
 
-                        Row {
-                            width: parent.width
-                            spacing: 18
-
-                            Repeater {
-                                model: libView.allTickets.slice(0, 5)
-                                delegate: BentoTile {
-                                    id: tkCard
-                                    required property var modelData
-                                    width: (parent.width - 4 * 18) / 5
-                                    height: Math.round(width * 9 / 16)
+                            Item {
+                                anchors.fill: parent
+                                scale: (tkMa.containsMouse && !Theme.reducedMotion) ? 1.04 : 1.0
+                                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
+                                RoundedImage {
+                                    anchors.fill: parent
+                                    source: tkCard.modelData.stillPath ? libView.localArt(tkCard.modelData.stillPath) : ""
                                     radius: Theme.radiusBentoTile
-                                    surfaceColor: Theme.surfaceContainer
-                                    borderColor: tkMa.containsMouse ? Qt.rgba(libView.rAccent.r, libView.rAccent.g, libView.rAccent.b, 0.6) : Theme.cardRim
-
-                                    Item {
-                                        anchors.fill: parent
-                                        scale: (tkMa.containsMouse && !Theme.reducedMotion) ? 1.04 : 1.0
-                                        Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
-                                        RoundedImage {
-                                            anchors.fill: parent
-                                            source: tkCard.modelData.stillPath ? libView.localArt(tkCard.modelData.stillPath) : ""
-                                            radius: Theme.radiusBentoTile
-                                            maxDecodeWidth: 480
-                                        }
-                                    }
-                                    MouseArea {
-                                        id: tkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                                        onClicked: {
-                                            homeTicketShowcaseLoader.pendingTicket = tkCard.modelData
-                                            homeTicketShowcaseLoader.pendingSerial = 1
-                                            if (libView.showcaseOverlayItem) libView.showcaseOverlayItem.present(tkCard.modelData, 1)
-                                            else homeTicketShowcaseLoader.active = true
-                                        }
-                                    }
+                                    maxDecodeWidth: 480
                                 }
                             }
-                        }
-                    }
-
-                    // Quiet footer (only shown when more posters remain)
-                    Item {
-                        width: parent.width
-                        visible: libView.shownItems.length < libView.filteredItems.length
-                        height: visible ? 24 : 0
-                        Text {
-                            anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                            text: "加载更多影片 (" + libView.shownItems.length + " / " + libView.filteredItems.length + ") +"
-                            color: libView.rMuted; font.pixelSize: 12
-                            MouseArea { anchors.fill: parent; anchors.margins: -8; cursorShape: Qt.PointingHandCursor; onClicked: libView.displayLimit += 36 }
+                            MouseArea {
+                                id: tkMa; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
+                                onClicked: {
+                                    homeTicketShowcaseLoader.pendingTicket = tkCard.modelData
+                                    homeTicketShowcaseLoader.pendingSerial = 1
+                                    if (libView.showcaseOverlayItem) libView.showcaseOverlayItem.present(tkCard.modelData, 1)
+                                    else homeTicketShowcaseLoader.active = true
+                                }
+                            }
                         }
                     }
                 }
-            }
-
-            // Bottom breathing space ensures heroHeight scroll target is always reachable
-            Item {
-                id: bottomBreath
-                y: bodySec.y + bodySec.height
-                width: parent.width
-                height: Math.max(40, homeFlick.height - bodySec.height)
             }
         }
     }
@@ -864,7 +834,9 @@ Item {
         Hub.refreshTickets()
         Hub.refreshScrapbook()
         selectedIndex = initialHeroIndex
-        homeFlick.contentY = clampScrollY(initialScrollY)
-        if (homeFlick.contentY > heroHeight * 0.22) libView.bodyRevealed = true
+        homeFlick._lastOriginY = homeFlick.originY
+        homeFlick._scrollReady = true
+        homeFlick.contentY = scrollCtrl.clampScrollY(homeFlick.originY + initialScrollY)
+        if (libView.currentScrollY > heroHeight * 0.22) libView.bodyRevealed = true
     }
 }

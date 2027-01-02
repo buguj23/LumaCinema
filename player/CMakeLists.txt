@@ -322,6 +322,8 @@ add_library(luma-core STATIC
     src/sync/AvSyncArbiter.cpp
     src/sync/CacheBudgetPolicy.hpp
     src/sync/CacheBudgetPolicy.cpp
+    src/core/HomeLibraryFilterModel.hpp
+    src/core/HomeLibraryFilterModel.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
     src/core/MediaHelpers.hpp
@@ -478,6 +480,7 @@ qt_add_qml_module(luma-cinema
         src/core/AppFonts.hpp
         src/core/DisplayColorProbe.hpp
         src/core/DesktopBridge.hpp
+        src/core/HomeLibraryFilterModelQml.hpp
         src/core/WaylandNativeBridge.hpp
         src/gpu/VulkanTelemetry.hpp
         src/audio/PipeWireController.hpp
