@@ -15,20 +15,10 @@ namespace luma {
 
 namespace {
 
-constexpr double kPi = 3.14159265358979323846;
 constexpr qint64 kMaxWavInspectBytes = 16 * 1024 * 1024; // 16 MiB cap
 
 double dbToLinear(double db) noexcept {
     return std::pow(10.0, db / 20.0);
-}
-
-// Lightweight xorshift64* for RT-safe TPDF dither (zero allocs, branchless).
-double nextUnitRandom(uint64_t &state) noexcept {
-    state ^= state >> 12;
-    state ^= state << 25;
-    state ^= state >> 27;
-    const uint64_t r = state * 2685821657736338717ULL;
-    return static_cast<double>(r >> 11) * (1.0 / 9007199254740992.0);
 }
 
 uint16_t readU16Le(const uchar *p) noexcept {
@@ -127,9 +117,7 @@ LavfiCapabilities LavfiCapabilities::probeRuntime() {
 }
 
 AudioDspPipeline::AudioDspPipeline()
-    : m_config(std::make_shared<DspConfigSnapshot>()) {
-    rebuildRtSlotLocked(*m_config, 48000);
-}
+    : m_config(std::make_shared<DspConfigSnapshot>()) {}
 
 void AudioDspPipeline::publishConfig(std::shared_ptr<const DspConfigSnapshot> cfg) {
     if (!cfg) {
@@ -137,7 +125,6 @@ void AudioDspPipeline::publishConfig(std::shared_ptr<const DspConfigSnapshot> cf
     }
     std::lock_guard<std::mutex> lock(m_cfgMutex);
     m_config = std::move(cfg);
-    rebuildRtSlotLocked(*m_config, 48000);
 }
 
 std::shared_ptr<const DspConfigSnapshot> AudioDspPipeline::currentConfig() const {
@@ -536,153 +523,6 @@ uint64_t AudioDspPipeline::reportedLatencySamples(uint32_t sampleRateHz) const {
 
 bool AudioDspPipeline::isLatencyInGraphCompensated() const {
     return externalBridgeLatencyMs() <= 0.01;
-}
-
-AudioDspPipeline::RtBiquadCoef AudioDspPipeline::designBiquad(const PeqBand &band, double sampleRateHz) noexcept {
-    RtBiquadCoef c;
-    const double fs = std::clamp(sampleRateHz, 8000.0, 384000.0);
-    const double f0 = std::clamp(band.freqHz, 10.0, fs * 0.47);
-    const double q = std::clamp(band.q, 0.1, 24.0);
-    const double w0 = 2.0 * kPi * f0 / fs;
-    const double cosW0 = std::cos(w0);
-    const double sinW0 = std::sin(w0);
-    const double alpha = sinW0 / (2.0 * q);
-    const double A = std::pow(10.0, band.gainDb / 40.0);
-
-    double b0 = 1.0, b1 = 0.0, b2 = 0.0, a0 = 1.0, a1 = 0.0, a2 = 0.0;
-    switch (band.type) {
-    case PeqFilterType::Peak:
-        b0 = 1.0 + alpha * A;
-        b1 = -2.0 * cosW0;
-        b2 = 1.0 - alpha * A;
-        a0 = 1.0 + alpha / A;
-        a1 = -2.0 * cosW0;
-        a2 = 1.0 - alpha / A;
-        break;
-    case PeqFilterType::LowShelf: {
-        const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
-        b0 = A * ((A + 1.0) - (A - 1.0) * cosW0 + twoSqrtAAlpha);
-        b1 = 2.0 * A * ((A - 1.0) - (A + 1.0) * cosW0);
-        b2 = A * ((A + 1.0) - (A - 1.0) * cosW0 - twoSqrtAAlpha);
-        a0 = (A + 1.0) + (A - 1.0) * cosW0 + twoSqrtAAlpha;
-        a1 = -2.0 * ((A - 1.0) + (A + 1.0) * cosW0);
-        a2 = (A + 1.0) + (A - 1.0) * cosW0 - twoSqrtAAlpha;
-        break;
-    }
-    case PeqFilterType::HighShelf: {
-        const double twoSqrtAAlpha = 2.0 * std::sqrt(A) * alpha;
-        b0 = A * ((A + 1.0) + (A - 1.0) * cosW0 + twoSqrtAAlpha);
-        b1 = -2.0 * A * ((A - 1.0) + (A + 1.0) * cosW0);
-        b2 = A * ((A + 1.0) + (A - 1.0) * cosW0 - twoSqrtAAlpha);
-        a0 = (A + 1.0) - (A - 1.0) * cosW0 + twoSqrtAAlpha;
-        a1 = 2.0 * ((A - 1.0) - (A + 1.0) * cosW0);
-        a2 = (A + 1.0) - (A - 1.0) * cosW0 - twoSqrtAAlpha;
-        break;
-    }
-    case PeqFilterType::LowPass:
-        b0 = (1.0 - cosW0) * 0.5;
-        b1 = 1.0 - cosW0;
-        b2 = (1.0 - cosW0) * 0.5;
-        a0 = 1.0 + alpha;
-        a1 = -2.0 * cosW0;
-        a2 = 1.0 - alpha;
-        break;
-    case PeqFilterType::HighPass:
-        b0 = (1.0 + cosW0) * 0.5;
-        b1 = -(1.0 + cosW0);
-        b2 = (1.0 + cosW0) * 0.5;
-        a0 = 1.0 + alpha;
-        a1 = -2.0 * cosW0;
-        a2 = 1.0 - alpha;
-        break;
-    }
-
-    if (std::abs(a0) > 1e-12) {
-        c.b0 = b0 / a0;
-        c.b1 = b1 / a0;
-        c.b2 = b2 / a0;
-        c.a1 = a1 / a0;
-        c.a2 = a2 / a0;
-    }
-    return c;
-}
-
-void AudioDspPipeline::rebuildRtSlotLocked(const DspConfigSnapshot &cfg, uint32_t sampleRateHz) {
-    const uint32_t nextIdx = 1u - m_rtActiveIdx.load(std::memory_order_relaxed);
-    RtPlanSlot &slot = m_rtSlots[nextIdx];
-    slot = RtPlanSlot{};
-    slot.bypass = cfg.bypass;
-    slot.designedSampleRate = sampleRateHz;
-    slot.preampLinear = dbToLinear(std::clamp(cfg.preampDb, -24.0, 12.0));
-    slot.limiterEnabled = cfg.truePeakLimiter;
-    slot.limiterCeilingLinear = std::clamp(dbToLinear(std::clamp(cfg.truePeakCeilingDbfs, -6.0, -0.1)), 0.5, 0.999);
-
-    int count = 0;
-    if (!cfg.bypass && cfg.peqEnabled) {
-        for (const auto &band : cfg.peqBands) {
-            if (!band.enabled || count >= kMaxRtBiquads) continue;
-            slot.coefs[static_cast<size_t>(count)] = designBiquad(band, static_cast<double>(sampleRateHz));
-            ++count;
-        }
-    }
-    slot.numBiquads = count;
-
-    m_rtActiveIdx.store(nextIdx, std::memory_order_release);
-    m_rtGeneration.fetch_add(1u, std::memory_order_release);
-}
-
-void AudioDspPipeline::processInterleavedF64(double *samples,
-                                             uint32_t frames,
-                                             uint32_t channels,
-                                             uint32_t sampleRateHz) noexcept {
-    if (!samples || frames == 0 || channels == 0) {
-        return;
-    }
-    const uint32_t idx = m_rtActiveIdx.load(std::memory_order_acquire);
-    const RtPlanSlot &slot = m_rtSlots[idx];
-    if (slot.bypass) {
-        return;
-    }
-
-    const uint32_t gen = m_rtGeneration.load(std::memory_order_acquire);
-    if (gen != m_audioSeenGeneration || sampleRateHz != m_audioSampleRate) {
-        m_audioSeenGeneration = gen;
-        m_audioSampleRate = sampleRateHz;
-        for (auto &b : m_rtStates) {
-            for (auto &ch : b) {
-                ch.z1 = 0.0;
-                ch.z2 = 0.0;
-            }
-        }
-    }
-
-    const uint32_t chCount = std::min<uint32_t>(channels, static_cast<uint32_t>(kMaxRtChannels));
-    constexpr double kTpdf24BitScale = 1.0 / 8388608.0; // 1 LSB at 24-bit
-
-    for (uint32_t i = 0; i < frames; ++i) {
-        for (uint32_t c = 0; c < chCount; ++c) {
-            double x = samples[i * channels + c] * slot.preampLinear;
-            for (int b = 0; b < slot.numBiquads; ++b) {
-                const RtBiquadCoef &co = slot.coefs[static_cast<size_t>(b)];
-                RtBiquadState &st = m_rtStates[static_cast<size_t>(b)][c];
-                const double y = co.b0 * x + st.z1;
-                st.z1 = co.b1 * x - co.a1 * y + st.z2;
-                st.z2 = co.b2 * x - co.a2 * y;
-                x = y;
-            }
-            if (slot.limiterEnabled) {
-                const double ceil = slot.limiterCeilingLinear;
-                if (x > ceil) {
-                    x = ceil * std::tanh(x / ceil);
-                } else if (x < -ceil) {
-                    x = -ceil * std::tanh(-x / ceil);
-                }
-            }
-            // Subtle 24-bit TPDF dither to prevent quantization distortion when converting f64 -> PCM
-            const double dither = (nextUnitRandom(m_prngState) - nextUnitRandom(m_prngState)) * kTpdf24BitScale;
-            samples[i * channels + c] = std::clamp(x + dither, -1.0, 1.0);
-        }
-    }
 }
 
 } // namespace luma

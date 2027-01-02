@@ -47,7 +47,7 @@
           </button>
         </div>
       </div>
-      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1">
+      <div id="mobile-nav-panel" hidden class="md:hidden bento-panel px-3 py-3 space-y-1 max-h-[calc(100vh-5.5rem)] overflow-y-auto">
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="index.html">Overview</a>
         <a aria-current="page" class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-primary bg-surface-container-high font-medium transition-colors" href="downloads.html">Downloads</a>
         <a class="flex items-center min-h-[44px] min-w-[44px] w-full px-3 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors" href="architecture.html">Architecture</a>
@@ -95,9 +95,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Built for Arch Linux and CachyOS with zstd compression, full ALSA Exclusive / D-Bus <code class="font-mono text-[11px]">ReserveDevice1</code> support, and bundled managed CamillaDSP 4.1.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+          <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="Arch and CachyOS install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst" data-copy-label="Arch and CachyOS install command" aria-label="Copy Arch and CachyOS install command" title="Copy Arch and CachyOS install command" type="button">
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="sudo pacman -U ./lumacinema-*-x86_64.pkg.tar.zst" data-copy-label="Arch and CachyOS install command" aria-label="Copy Arch and CachyOS install command" title="Copy Arch and CachyOS install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -114,9 +114,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary">Reproducible NixOS package building <code class="font-mono text-[11px]">luma-hub</code> and <code class="font-mono text-[11px]">luma-cinema</code> with Qt 6, Vulkan, Wayland, PipeWire, and systemd user unit wiring.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+          <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="NixOS flake run command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>nix run github:buguj23/LumaCinema#packages.x86_64-linux.default</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="nix run github:buguj23/LumaCinema#packages.x86_64-linux.default" data-copy-label="NixOS flake run command" aria-label="Copy NixOS flake run command" title="Copy NixOS flake run command" type="button">
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="nix run github:buguj23/LumaCinema#packages.x86_64-linux.default" data-copy-label="NixOS flake run command" aria-label="Copy NixOS flake run command" title="Copy NixOS flake run command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -133,9 +133,9 @@
             </div>
             <p class="text-[13px] text-ink-secondary leading-relaxed">Universal <code class="font-mono text-[11px]">io.github.buguj23.LumaCinema</code> deliverable sandboxed via Landlock (<code class="font-mono text-[11px]">/app</code> + document portal) and <code class="font-mono text-[11px] [overflow-wrap:anywhere]">org.freedesktop.portal.Secret</code> with PipeWire audio.</p>
           </div>
-          <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+          <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
             <pre tabindex="0" role="region" aria-label="Flatpak install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto tabular-nums px-1.5 py-2 rounded"><code>flatpak install --user ./LumaCinema-x86_64.flatpak</code></pre>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="flatpak install --user ./LumaCinema-x86_64.flatpak" data-copy-label="Flatpak install command" aria-label="Copy Flatpak install command" title="Copy Flatpak install command" type="button">
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="flatpak install --user ./LumaCinema-x86_64.flatpak" data-copy-label="Flatpak install command" aria-label="Copy Flatpak install command" title="Copy Flatpak install command" type="button">
               <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
             </button>
           </div>
@@ -158,9 +158,9 @@
               <span class="font-mono text-[11px] text-primary">01 // RUST LUMA-HUB</span>
               <span class="font-mono text-[11px] text-ink-muted">Cargo</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
               <pre tabindex="0" role="region" aria-label="Rust luma-hub Cargo build command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cargo build --manifest-path hub/Cargo.toml --release</code></pre>
-              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cargo build --manifest-path hub/Cargo.toml --release" data-copy-label="Rust luma-hub Cargo build command" aria-label="Copy Rust luma-hub Cargo build command" title="Copy Rust luma-hub Cargo build command" type="button">
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cargo build --manifest-path hub/Cargo.toml --release" data-copy-label="Rust luma-hub Cargo build command" aria-label="Copy Rust luma-hub Cargo build command" title="Copy Rust luma-hub Cargo build command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
@@ -170,9 +170,9 @@
               <span class="font-mono text-[11px] text-primary">02 // C++23 CMAKE</span>
               <span class="font-mono text-[11px] text-ink-muted">CMake</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
               <pre tabindex="0" role="region" aria-label="C++23 CMake configuration command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo</code></pre>
-              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy C++23 CMake configuration command" type="button">
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy C++23 CMake configuration command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
@@ -182,15 +182,15 @@
               <span class="font-mono text-[11px] text-primary">03 // LOCAL INSTALL</span>
               <span class="font-mono text-[11px] text-ink-muted">Script</span>
             </div>
-            <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
+            <div class="bg-sunken-chrome bento-control pl-3 pr-1.5 py-1.5 border border-outline-variant flex items-center justify-between gap-2 min-w-0">
               <pre tabindex="0" role="region" aria-label="Local install script command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>./scripts/install-local.sh</code></pre>
-              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="./scripts/install-local.sh" data-copy-label="local install script command" aria-label="Copy local install script command" title="Copy local install script command" type="button">
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="./scripts/install-local.sh" data-copy-label="local install script command" aria-label="Copy local install script command" title="Copy local install script command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
           </div>
         </div>
-        <div class="bg-sunken-chrome rounded-lg p-4 border border-outline-variant/40 flex items-start gap-3 min-w-0">
+        <div class="bg-sunken-chrome bento-control p-4 border border-outline-variant/40 flex items-start gap-3 min-w-0">
           <span class="material-symbols-outlined text-[18px] text-primary shrink-0 mt-0.5" aria-hidden="true">info</span>
           <p class="min-w-0 text-[13px] text-ink-secondary leading-relaxed [overflow-wrap:anywhere]">
             <span class="text-ink-primary font-medium">Toolchain Note:</span> Building from source requires Qt &ge; 6.7 (Qt 6.12 recommended), CMake &ge; 3.25, Ninja, and Rust &ge; 1.88. On NixOS, run <code class="font-mono text-[11px] text-primary">nix develop</code> for a complete toolchain shell.
@@ -200,7 +200,7 @@
     </section>
   </main>
 
-  <footer class="bg-canvas-background border-t border-white/10 mt-auto">
+  <footer class="bg-canvas-background border-t hairline-divider mt-auto">
     <div class="flex flex-col md:flex-row justify-between items-start md:items-center w-full max-w-7xl mx-auto px-4 sm:px-6 py-8 gap-6">
       <div class="space-y-2 max-w-2xl min-w-0">
         <div class="flex flex-wrap items-center gap-3">

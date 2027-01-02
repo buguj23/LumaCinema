@@ -8,8 +8,8 @@ use crate::db::RemoteSource;
 use crate::media_io::{BoxFuture, url_has_credential_query};
 use crate::providers::{
     MAX_HTTP_RESPONSE_BYTES, MediaProvider, PLAYBACK_REPORT_TIMEOUT, PlaybackEventKind,
-    PlaybackReport, RemoteEntry, client_for_url, format_http_status_err, format_reqwest_error,
-    read_body_bounded,
+    PlaybackReport, RemoteEntry, authenticated_client_for_url, format_http_status_err,
+    format_reqwest_error, read_body_bounded,
 };
 use url::Url;
 
@@ -147,7 +147,7 @@ impl MediaProvider for PlexProvider {
                 return Err("请填写 Plex X-Plex-Token".into());
             }
             let base = src.url.trim_end_matches('/');
-            let client = client_for_url(base);
+            let client = authenticated_client_for_url(base);
             let resp = apply_plex_headers(client.get(format!("{base}/")), &src.secret)
                 .send()
                 .await
@@ -188,7 +188,7 @@ impl MediaProvider for PlexProvider {
                 return Err("请在添加服务器时填写 Plex X-Plex-Token".into());
             }
             let base = src.url.trim_end_matches('/');
-            let client = client_for_url(base);
+            let client = authenticated_client_for_url(base);
             let headers = plex_auth_headers(&src.secret);
             let is_root = subpath.trim().is_empty();
             let endpoint = if is_root {
@@ -355,7 +355,7 @@ impl MediaProvider for PlexProvider {
             let rating_key = extract_rating_key_from_path(&report.item_path)
                 .ok_or_else(|| "无法从 Plex 播放路径提取 ratingKey".to_string())?;
             let base = src.url.trim_end_matches('/');
-            let client = client_for_url(base);
+            let client = authenticated_client_for_url(base);
 
             let time_ms: u64 = if report.position_sec.is_finite() && report.position_sec > 0.0 {
                 (report.position_sec * 1000.0).round() as u64
@@ -585,5 +585,148 @@ mod tests {
         );
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn plex_provider_blocks_cross_origin_redirect_and_allows_same_origin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let token = "PLEX_CROSS_ORIGIN_SECRET_999";
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = canary.accept().await else {
+                    break;
+                };
+                canary_hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        let origin_port = origin_addr.port();
+        let expected_token = token.to_string();
+        let origin_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = origin.accept().await else {
+                    break;
+                };
+                let exp_tok = expected_token.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let resp = if path == "/"
+                        || path == "/library/sections"
+                        || path.starts_with("/:/timeline?")
+                    {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{canary_port}/steal?leak=SecretQuery\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/same-origin/redirect" {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port}/same-origin/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/same-origin/final" {
+                        assert!(
+                            req.lines().any(
+                                |l| l.eq_ignore_ascii_case(&format!("x-plex-token: {exp_tok}"))
+                            ),
+                            "Same-origin redirect must preserve X-Plex-Token"
+                        );
+                        let body = r#"{"MediaContainer":{"Directory":[{"key":"1","title":"Movies","type":"movie"}]}}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = sample_plex_source(format!("http://{origin_addr}"), token);
+
+        // 1. test() rejects cross-origin redirect without leaking token or query string.
+        let test_err = test_source(&src)
+            .await
+            .expect_err("PlexProvider::test must reject cross-origin 302 redirect");
+        assert!(
+            test_err.contains("Blocked redirect"),
+            "Expected Blocked redirect in test error, got: {test_err}"
+        );
+        assert!(
+            !test_err.contains(token) && !test_err.contains("SecretQuery"),
+            "Sanitized test error leaked sensitive data: {test_err}"
+        );
+
+        // 2. browse() rejects cross-origin redirect.
+        let browse_err = browse_source(&src, "")
+            .await
+            .expect_err("PlexProvider::browse must reject cross-origin 302 redirect");
+        assert!(
+            browse_err.contains("Blocked redirect"),
+            "Expected Blocked redirect in browse error, got: {browse_err}"
+        );
+        assert!(
+            !browse_err.contains(token) && !browse_err.contains("SecretQuery"),
+            "Sanitized browse error leaked sensitive data: {browse_err}"
+        );
+
+        // 3. report_playback() rejects cross-origin redirect.
+        let report = PlaybackReport {
+            item_path: "9001".into(),
+            position_sec: 10.0,
+            duration_sec: 100.0,
+            completed: false,
+            event: PlaybackEventKind::Progress,
+            is_paused: false,
+        };
+        let report_err = report_playback(&src, &report)
+            .await
+            .expect_err("PlexProvider::report_playback must reject cross-origin 302 redirect");
+        assert!(
+            report_err.contains("Blocked redirect"),
+            "Expected Blocked redirect in report_playback error, got: {report_err}"
+        );
+        assert!(
+            !report_err.contains(token) && !report_err.contains("SecretQuery"),
+            "Sanitized report_playback error leaked sensitive data: {report_err}"
+        );
+
+        // Canary host must have received zero requests across all 3 operations.
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Cross-origin host must receive 0 requests from PlexProvider"
+        );
+
+        // 4. Same-origin redirect succeeds with X-Plex-Token intact.
+        let entries = browse_source(&src, "/same-origin/redirect")
+            .await
+            .expect("Same-origin redirect on PlexProvider should succeed");
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "Movies");
+
+        origin_srv.abort();
+        canary_srv.abort();
     }
 }

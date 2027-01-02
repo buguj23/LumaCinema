@@ -3,16 +3,16 @@
 :root {
   /* Matugen-aligned solid darkroom tonal surfaces */
   --theater-backdrop: #050608;
-  --surface-container-lowest: #090a0c;
+  --surface-container-lowest: #040507;
   --canvas-background: #090a0c;
   --sunken-chrome: #0c0d10;
   --input-background: #0d0f12;
   --raised-card: #121418;
-  --surface-container-low: #1b1c1e;
-  --surface-container: #1f2022;
-  --surface-container-high: #292a2c;
-  --surface-container-highest: #343537;
-  --surface-bright: #38393b;
+  --surface-container-low: #0d0e11;
+  --surface-container: #111315;
+  --surface-container-high: #17181b;
+  --surface-container-highest: #1e1f22;
+  --surface-bright: #252729;
 
   /* Primary & outline tokens */
   --primary: #e7c088;
@@ -25,25 +25,29 @@
   /* WCAG 2.2 AA foreground ink tokens (>= 4.5:1 across all matte darkroom surfaces) */
   --ink-primary: #f3f2ef;
   --ink-secondary: #bcbec6;
-  --ink-tertiary: #9298a6;
-  --ink-muted: #868c9a;
+  --ink-tertiary: #9aa0ae;
+  --ink-muted: #8c92a1;
 
   /* WCAG 2.2 AA semantic accent tokens */
   --status-emerald: #34d399;
   --audio-emerald: #10b981;
   --spec-blue: #60a5fa;
-  --hdr-gold: #d99a26;
+  --hdr-gold: #e8ad38;
   --dolby-violet: #c084fc;
-  --error-red: #f28b82;
+  --error-red: #f87171;
 
   /* Material 3 Expressive Bento geometry tokens */
   --bento-radius-tile: 22px;
   --bento-radius-control: 14px;
   --bento-radius-pill: 999px;
+
+  /* Shared sticky header clearance (74px sticky header + 22px visual buffer) */
+  --sticky-header-offset: 6rem;
 }
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--sticky-header-offset);
   background-color: var(--canvas-background);
   color: var(--ink-primary);
 }
@@ -51,7 +55,7 @@ html {
 /* Offset anchor targets beneath sticky Quickshell header */
 section[id],
 main[id] {
-  scroll-margin-top: 6rem;
+  scroll-margin-top: var(--sticky-header-offset);
 }
 
 /* Matte Quickshell Bento topbar capsule (solid matte fill, zero frosted glass) */

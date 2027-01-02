@@ -759,7 +759,7 @@ if(BUILD_TESTING)
         src/core/AppFonts.hpp
     )
     target_include_directories(luma_startup_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(luma_startup_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Network)
+    target_link_libraries(luma_startup_tests PRIVATE luma-core Qt6::Core Qt6::Gui Qt6::Qml Qt6::Network)
     target_compile_options(luma_startup_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
     if(LUMA_SANITIZER_FLAGS)
         target_link_options(luma_startup_tests PRIVATE ${LUMA_SANITIZER_FLAGS})

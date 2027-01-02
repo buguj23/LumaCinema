@@ -35,6 +35,9 @@ METAINFO_XML_CANDIDATES = (
     REPO_ROOT / "packaging/io.github.buguj23.LumaCinema.metainfo.xml",
 )
 SITE_README = REPO_ROOT / "site/README.md"
+BENTO_THEME_CSS = SITE_DIR / "assets/bento-theme.css"
+TAILWIND_CONFIG_JS = SITE_DIR / "assets/tailwind-config.js"
+THEME_QML = REPO_ROOT / "player/qml/theme/Theme.qml"
 README_MD = REPO_ROOT / "README.md"
 ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
 ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
@@ -319,6 +322,38 @@ def extract_package_glob_from_command(cmd: str, suffixes: tuple[str, ...]) -> st
         if any(cleaned.endswith(suffix) for suffix in suffixes):
             return cleaned
     raise AssertionError(f"Could not find package filename with suffixes {suffixes} in command: {cmd!r}")
+
+
+def parse_css_hex_tokens(css_text: str) -> dict[str, str]:
+    return {
+        name: value.lower()
+        for name, value in re.findall(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{6})\s*;", css_text)
+    }
+
+
+def parse_tailwind_hex_tokens(js_text: str) -> dict[str, str]:
+    return {
+        name: value.lower()
+        for name, value in re.findall(r'"([a-z0-9-]+)"\s*:\s*"(#[0-9a-fA-F]{6})"', js_text)
+    }
+
+
+def relative_luminance(hex_color: str) -> float:
+    cleaned = hex_color.lstrip("#")
+    r, g, b = (int(cleaned[idx : idx + 2], 16) / 255.0 for idx in (0, 2, 4))
+
+    def linearize(channel: float) -> float:
+        return channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
+
+
+def wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
+    lum_a = relative_luminance(hex_a)
+    lum_b = relative_luminance(hex_b)
+    lighter = max(lum_a, lum_b)
+    darker = min(lum_a, lum_b)
+    return (lighter + 0.05) / (darker + 0.05)
 
 
 class TestSiteDocsParity(unittest.TestCase):
@@ -807,6 +842,138 @@ class TestSiteDocsParity(unittest.TestCase):
             downloads_text,
             f"site/public/downloads.html missing declared Rust MSRV 'RUST &ge; {rust_msrv}'",
         )
+
+    def test_site_theme_tokens_match_theme_qml_and_wcag_aa_contrast(self) -> None:
+        css_tokens = parse_css_hex_tokens(BENTO_THEME_CSS.read_text(encoding="utf-8"))
+        tw_tokens = parse_tailwind_hex_tokens(TAILWIND_CONFIG_JS.read_text(encoding="utf-8"))
+        theme_qml_text = THEME_QML.read_text(encoding="utf-8")
+
+        expected_surfaces = {
+            "theater-backdrop": "#050608",
+            "surface-container-lowest": "#040507",
+            "canvas-background": "#090a0c",
+            "sunken-chrome": "#0c0d10",
+            "input-background": "#0d0f12",
+            "raised-card": "#121418",
+            "surface-container-low": "#0d0e11",
+            "surface-container": "#111315",
+            "surface-container-high": "#17181b",
+            "surface-container-highest": "#1e1f22",
+            "surface-bright": "#252729",
+        }
+        expected_foregrounds = {
+            "ink-primary": "#f3f2ef",
+            "ink-secondary": "#bcbec6",
+            "ink-tertiary": "#9aa0ae",
+            "ink-muted": "#8c92a1",
+            "primary": "#e7c088",
+            "primary-container": "#c5a16b",
+            "gold-accent": "#c5a16b",
+            "status-emerald": "#34d399",
+            "audio-emerald": "#10b981",
+            "spec-blue": "#60a5fa",
+            "hdr-gold": "#e8ad38",
+            "dolby-violet": "#c084fc",
+            "error-red": "#f87171",
+        }
+
+        for token_name, expected_hex in {**expected_surfaces, **expected_foregrounds}.items():
+            self.assertEqual(
+                css_tokens.get(token_name),
+                expected_hex,
+                f"site/public/assets/bento-theme.css --{token_name} drifted from Theme.qml ({expected_hex})",
+            )
+            self.assertEqual(
+                tw_tokens.get(token_name),
+                expected_hex,
+                f"site/public/assets/tailwind-config.js {token_name!r} drifted from Theme.qml ({expected_hex})",
+            )
+
+        # Confirm Theme.qml still defines the authoritative dark-mode ink and semantic badge hexes
+        for qml_prop, expected_hex in (
+            ("ink1", "#f3f2ef"),
+            ("ink2", "#bcbec6"),
+            ("ink3", "#9aa0ae"),
+            ("ink4", "#8c92a1"),
+            ("badge4k", "#60a5fa"),
+            ("badgeHdr", "#e8ad38"),
+            ("badgeDv", "#c084fc"),
+            ("badgeAtmos", "#34d399"),
+            ("badgeWarn", "#f87171"),
+        ):
+            self.assertRegex(
+                theme_qml_text,
+                rf"property color {qml_prop}:\s*darkMode\s*\?\s*\"{re.escape(expected_hex)}\"",
+                f"Theme.qml darkMode {qml_prop} no longer matches {expected_hex}",
+            )
+
+        # Assert WCAG 2.2 AA (>= 4.5:1) contrast for every foreground/accent token across all matte surfaces
+        for fg_name, fg_hex in expected_foregrounds.items():
+            for bg_name, bg_hex in expected_surfaces.items():
+                ratio = wcag_contrast_ratio(fg_hex, bg_hex)
+                self.assertGreaterEqual(
+                    ratio,
+                    4.5,
+                    f"Token contrast {fg_name} ({fg_hex}) on {bg_name} ({bg_hex}) is {ratio:.2f}:1 (< 4.5:1)",
+                )
+
+    def test_site_bento_radii_borders_dividers_mobile_nav_and_arch_docs(self) -> None:
+        legacy_class_pattern = re.compile(
+            r'(?:class="[^"]*\b)(border-white/10|rounded-md|rounded-lg|rounded-xl)(?=\s|")'
+        )
+        for page_name, (text, _) in self.site_pages.items():
+            legacy_hits = legacy_class_pattern.findall(text)
+            self.assertEqual(
+                legacy_hits,
+                [],
+                f"site/public/{page_name} contains legacy border/radius class(es): {legacy_hits}",
+            )
+            mobile_panel_match = re.search(
+                r'<div\s+id="mobile-nav-panel"[^>]*class="([^"]+)"',
+                text,
+            )
+            self.assertIsNotNone(
+                mobile_panel_match,
+                f"site/public/{page_name} missing #mobile-nav-panel",
+            )
+            panel_classes = mobile_panel_match.group(1).split()
+            self.assertIn(
+                "max-h-[calc(100vh-5.5rem)]",
+                panel_classes,
+                f"site/public/{page_name} #mobile-nav-panel missing max-h-[calc(100vh-5.5rem)]",
+            )
+            self.assertIn(
+                "overflow-y-auto",
+                panel_classes,
+                f"site/public/{page_name} #mobile-nav-panel missing overflow-y-auto",
+            )
+
+        compliance_text, _ = self.site_pages["compliance.html"]
+        self.assertIn(
+            'class="divide-y divide-outline-variant" id="inventory-body"',
+            compliance_text,
+            "site/public/compliance.html #inventory-body must use divide-y divide-outline-variant",
+        )
+        self.assertNotIn(
+            "divide-y hairline-divider",
+            compliance_text,
+            "site/public/compliance.html must not use divide-y hairline-divider (falls back to #e5e7eb)",
+        )
+
+        arch_md_text = ARCH_MD.read_text(encoding="utf-8")
+        self.assertNotIn("GlassIsland", arch_md_text, "docs/ARCHITECTURE.md must not reference legacy GlassIsland")
+        self.assertNotIn(
+            "Theme.theaterGlassTint",
+            arch_md_text,
+            "docs/ARCHITECTURE.md must not reference legacy Theme.theaterGlassTint",
+        )
+        self.assertNotIn(
+            "translucent darkroom",
+            arch_md_text.lower(),
+            "docs/ARCHITECTURE.md must not describe translucent darkroom surfaces",
+        )
+        self.assertIn("site/public/assets/library.png", arch_md_text)
+        self.assertIn("site/public/assets/player_hdr.png", arch_md_text)
 
 
 if __name__ == "__main__":

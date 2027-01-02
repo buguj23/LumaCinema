@@ -877,21 +877,48 @@ pub async fn list_and_search_subtitles(
 
     let mut out = Vec::new();
 
-    // 1. Fetch item metadata to list existing server-hosted subtitle streams
+    // 1 & 2. Fetch item metadata and remote subtitle search concurrently via tokio::join!
     let item_url = format!("{base}/Items?Ids={enc_item}&Fields=MediaSources");
-    let resp = client
-        .get(&item_url)
-        .header("Authorization", &auth)
-        .timeout(crate::providers::subtitles::SUBTITLE_HTTP_TIMEOUT)
-        .send()
-        .await
-        .map_err(format_reqwest_error)?;
-    if !resp.status().is_success() {
-        return Err(format_http_status_err(provider_label, resp.status()));
-    }
-    let bytes = read_body_bounded(resp, crate::providers::subtitles::MAX_SUBTITLE_BYTES).await?;
-    let json: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("{provider_label} 响应解析失败: {e}"))?;
+    let remote_lang = jellyfin_language_code(language).unwrap_or("eng");
+    let remote_url = format!("{base}/Items/{enc_item}/RemoteSearch/Subtitles/{remote_lang}");
+
+    let item_fut = async {
+        let resp = client
+            .get(&item_url)
+            .header("Authorization", &auth)
+            .timeout(crate::providers::subtitles::SUBTITLE_HTTP_TIMEOUT)
+            .send()
+            .await
+            .map_err(format_reqwest_error)?;
+        if !resp.status().is_success() {
+            return Err(format_http_status_err(provider_label, resp.status()));
+        }
+        let bytes =
+            read_body_bounded(resp, crate::providers::subtitles::MAX_SUBTITLE_BYTES).await?;
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map_err(|e| format!("{provider_label} 响应解析失败: {e}"))
+    };
+
+    let remote_fut = async {
+        let remote_resp = client
+            .get(&remote_url)
+            .header("Authorization", &auth)
+            .timeout(crate::providers::subtitles::SUBTITLE_HTTP_TIMEOUT)
+            .send()
+            .await
+            .ok()?;
+        if !remote_resp.status().is_success() {
+            return None;
+        }
+        let rbytes =
+            read_body_bounded(remote_resp, crate::providers::subtitles::MAX_SUBTITLE_BYTES)
+                .await
+                .ok()?;
+        serde_json::from_slice::<Vec<serde_json::Value>>(&rbytes).ok()
+    };
+
+    let (item_res, remote_arr) = tokio::join!(item_fut, remote_fut);
+    let json = item_res?;
 
     if let Some(items) = json.get("Items").and_then(|v| v.as_array())
         && let Some(item) = items.first()
@@ -971,20 +998,8 @@ pub async fn list_and_search_subtitles(
         }
     }
 
-    // 2. Also query Jellyfin/Emby RemoteSearch/Subtitles endpoint if a language is given (or default "eng"/"chi")
-    let remote_lang = jellyfin_language_code(language).unwrap_or("eng");
-    let remote_url = format!("{base}/Items/{enc_item}/RemoteSearch/Subtitles/{remote_lang}");
-    if let Ok(remote_resp) = client
-        .get(&remote_url)
-        .header("Authorization", &auth)
-        .timeout(crate::providers::subtitles::SUBTITLE_HTTP_TIMEOUT)
-        .send()
-        .await
-        && remote_resp.status().is_success()
-        && let Ok(rbytes) =
-            read_body_bounded(remote_resp, crate::providers::subtitles::MAX_SUBTITLE_BYTES).await
-        && let Ok(arr) = serde_json::from_slice::<Vec<serde_json::Value>>(&rbytes)
-    {
+    // RemoteSearch/Subtitles failure degrades silently to server-hosted streams only.
+    if let Some(arr) = remote_arr {
         for entry in arr {
             let Some(remote_id) = entry
                 .get("Id")
@@ -2058,6 +2073,166 @@ mod tests {
             elapsed < sequential_lower_bound * 4 / 5,
             "Expected cached concurrent browse ({elapsed:?}) to beat sequential baseline (>= {sequential_lower_bound:?})"
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn list_and_search_subtitles_runs_item_and_remote_requests_concurrently() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+
+                    let body = if path.starts_with("/Items?") {
+                        serde_json::json!({
+                            "Items": [{
+                                "Id": "item-sub-1",
+                                "Name": "Dune",
+                                "MediaSources": [{
+                                    "Id": "ms-1",
+                                    "MediaStreams": [{
+                                        "Type": "Subtitle",
+                                        "Index": 2,
+                                        "Codec": "subrip",
+                                        "Language": "eng",
+                                        "DisplayTitle": "English External",
+                                        "IsExternal": true,
+                                        "IsForced": false
+                                    }]
+                                }]
+                            }]
+                        })
+                        .to_string()
+                    } else if path.starts_with("/Items/item-sub-1/RemoteSearch/Subtitles/") {
+                        serde_json::json!([{
+                            "Id": "rem-42",
+                            "Name": "Dune Remote English",
+                            "Format": "srt",
+                            "ThreeLetterISOLanguageName": "eng",
+                            "DownloadCount": 500,
+                            "CommunityRating": 8.5,
+                            "IsHashMatch": true
+                        }])
+                        .to_string()
+                    } else {
+                        "[]".to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = sample_jellyfin_source("jellyfin", format!("http://{addr}"), "SubSecretTok");
+        let started = Instant::now();
+        let candidates = list_and_search_subtitles(&src, "item-sub-1", "en", 20)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(320),
+            "Expected parallel list_and_search_subtitles to finish in < 320ms, took {elapsed:?}"
+        );
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].id, "stream:ms-1:2");
+        assert_eq!(candidates[1].id, "remote:rem-42");
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn list_and_search_subtitles_preserves_error_semantics() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = raw.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+
+                    let resp = if path.contains("fail-item") && path.starts_with("/Items?") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                    } else if path.starts_with("/Items?") {
+                        let body = serde_json::json!({
+                            "Items": [{
+                                "Id": "fail-remote",
+                                "Name": "Arrival",
+                                "MediaSources": [{
+                                    "Id": "ms-arr",
+                                    "MediaStreams": [{
+                                        "Type": "Subtitle",
+                                        "Index": 3,
+                                        "Codec": "subrip",
+                                        "Language": "eng",
+                                        "DisplayTitle": "Server English",
+                                        "IsExternal": false,
+                                        "IsForced": false
+                                    }]
+                                }]
+                            }]
+                        })
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        // Remote search fails -> must degrade silently
+                        "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let src = sample_jellyfin_source("jellyfin", format!("http://{addr}"), "SubSecretTok");
+
+        // 1. Item metadata failure returns Err
+        let err = list_and_search_subtitles(&src, "fail-item", "en", 20)
+            .await
+            .expect_err("Item metadata HTTP failure must return Err");
+        assert!(!err.is_empty());
+
+        // 2. Remote search failure degrades silently and still returns server-hosted streams
+        let ok_res = list_and_search_subtitles(&src, "fail-remote", "en", 20)
+            .await
+            .expect("Remote search failure must degrade silently");
+        assert_eq!(ok_res.len(), 1);
+        assert_eq!(ok_res[0].id, "stream:ms-arr:3");
 
         srv.abort();
     }
