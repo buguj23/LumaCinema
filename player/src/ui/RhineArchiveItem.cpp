@@ -799,10 +799,6 @@ void RhineArchiveItem::cancelExtraction() {
     startLoopIfNeeded();
 }
 
-void RhineArchiveItem::wakeAnimation() {
-    if (m_animEnabled && !m_reducedMotion) startLoopIfNeeded();
-}
-
 double RhineArchiveItem::sampleThemeWave(int absRow, int laneRel, double now) {
     const double target = m_darkTarget ? 1.0 : 0.0;
     if (now - m_themeStart >= 1.18) return target;

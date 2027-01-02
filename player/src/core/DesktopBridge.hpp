@@ -107,16 +107,6 @@ public:
         return home;
     }
 
-    Q_INVOKABLE QString picturesDir() const {
-        const QString pics = QStandardPaths::writableLocation(QStandardPaths::PicturesLocation);
-        if (!pics.isEmpty() && QDir(pics).exists()) return pics;
-        const QString home = QDir::homePath();
-        for (const QString &cand : {QStringLiteral("/图片"), QStringLiteral("/Pictures")}) {
-            if (QDir(home + cand).exists()) return home + cand;
-        }
-        return home;
-    }
-
     static QString sanitizeFileBaseName(const QString &baseName) {
         return UrlSanitizer::sanitizeFileBaseName(baseName);
     }

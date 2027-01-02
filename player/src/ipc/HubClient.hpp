@@ -293,11 +293,6 @@ public:
                                            double timestampSec,
                                            const QString &subtitleText = QString(),
                                            const QString &note = QString());
-    Q_INVOKABLE void saveScrapbookFrame(const QString &mediaPath,
-                                        const QString &title,
-                                        double timestampSec,
-                                        const QString &imagePath = QString(),
-                                        const QString &subtitleText = QString());
     Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
     Q_INVOKABLE void deleteScrapbookFrame(int id);
     Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
@@ -316,11 +311,6 @@ public:
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
     Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0, bool directHdr = false);
-    Q_INVOKABLE void resolveStream(const QString &path,
-                                   int sourceId = 0,
-                                   bool preferProxy = true,
-                                   bool liveStream = false,
-                                   bool isAudio = false);
     void resolveStreamAsync(const QString &path,
                             int sourceId,
                             bool preferProxy,
@@ -398,7 +388,6 @@ signals:
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId, bool directHdr);
-    void streamProxyResolved(const QVariantMap &streamInfo);
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
@@ -588,7 +577,6 @@ private:
     LatestRequest m_mcpInfoRequest;
     LatestRequest m_cacheStatsRequest;
     LatestRequest m_resolveRequest;
-    LatestRequest m_resolveStreamRequest;
     LatestRequest m_remoteBrowseRequest;
     LatestRequest m_iptvRequest;
     LatestRequest m_localBrowseRequest;
