@@ -148,7 +148,7 @@ Item {
             eyebrow: ""
             title: "直播频道"
             subtitle: Hub.iptvTotal > 0
-                      ? ("当前显示 " + Hub.iptvChannels.length + " / 共 " + Hub.iptvTotal + " 个频道 · " + Math.max(1, Hub.iptvGroups.length - 1) + " 个分组")
+                      ? ("当前显示 " + Hub.iptvModel.count + " / 共 " + Hub.iptvTotal + " 个频道 · " + Math.max(1, Hub.iptvGroups.length - 1) + " 个分组")
                       : "支持 HTTP/HTTPS M3U 订阅链接与本地播放列表"
             accentTint: "#1f4f5c"
             sidePadding: iptvView.pagePad
@@ -336,7 +336,7 @@ Item {
 
             // Editorial Empty State (vertically centered in remaining viewport, narrow card, warm icon + actions + dropzone)
             Item {
-                visible: Hub.iptvChannels.length === 0
+                visible: Hub.iptvModel.count === 0 && !Hub.iptvLoading
                 Layout.fillWidth: true; Layout.fillHeight: true
                 Rectangle {
                     anchors.centerIn: parent
@@ -412,7 +412,7 @@ Item {
             // Responsive Broadcast Channel Grid (exact integer fit so 3 channels NEVER leave a right dead void!)
             GridView {
                 id: chGrid
-                visible: Hub.iptvChannels.length > 0
+                visible: Hub.iptvModel.count > 0
                 Layout.fillWidth: true
                 Layout.fillHeight: true
                 readonly property int cols: Math.max(1, Math.floor((Math.max(300, width) + 16) / 316))
@@ -423,16 +423,47 @@ Item {
                 highlightFollowsCurrentItem: false
                 highlightMoveDuration: 0
                 boundsBehavior: Flickable.StopAtBounds
-                model: Hub.iptvChannels
+                model: Hub.iptvModel
+
+                onContentYChanged: {
+                    if (Hub.iptvHasMore && !Hub.iptvLoading
+                            && contentHeight > 0
+                            && (contentY + height) >= (contentHeight - Math.max(480, Math.round(height * 0.85)))) {
+                        Hub.loadMoreIptv()
+                    }
+                }
+
+                footer: Item {
+                    width: chGrid.width
+                    height: (Hub.iptvHasMore || Hub.iptvLoading) ? 56 : 0
+                    visible: height > 0
+                    Row {
+                        anchors.centerIn: parent
+                        spacing: 10
+                        Text {
+                            anchors.verticalCenter: parent.verticalCenter
+                            text: Hub.iptvLoading
+                                  ? "正在载入更多频道…"
+                                  : ("已加载 " + Hub.iptvModel.count + " / 共 " + Hub.iptvTotal + " 个频道")
+                            color: Theme.ink3
+                            font.family: Theme.fontMono; font.pixelSize: 11
+                        }
+                        IconButton {
+                            visible: Hub.iptvHasMore && !Hub.iptvLoading
+                            iconName: "chevron-down"; label: "继续加载"; compact: true; outlined: true
+                            onClicked: Hub.loadMoreIptv()
+                        }
+                    }
+                }
 
                 delegate: Item {
                     id: chCell
-                    required property var modelData
-                    readonly property string nowTitle: String(modelData.nowTitle || "")
-                    readonly property string nowStartText: iptvView.formatEpgTime(modelData.nowStart)
-                    readonly property string nowEndText: iptvView.formatEpgTime(modelData.nowEnd)
-                    readonly property string nextTitle: String(modelData.nextTitle || "")
-                    readonly property string nextStartText: iptvView.formatEpgTime(modelData.nextStart)
+                    required property var itemData
+                    readonly property string nowTitle: String(itemData.nowTitle || "")
+                    readonly property string nowStartText: iptvView.formatEpgTime(itemData.nowStart)
+                    readonly property string nowEndText: iptvView.formatEpgTime(itemData.nowEnd)
+                    readonly property string nextTitle: String(itemData.nextTitle || "")
+                    readonly property string nextStartText: iptvView.formatEpgTime(itemData.nextStart)
                     readonly property bool hasNow: nowTitle.length > 0
                     readonly property bool hasNext: nextTitle.length > 0
                     readonly property bool hasEpg: hasNow || hasNext
@@ -458,7 +489,7 @@ Item {
                         MouseArea {
                             id: chMa
                             z: 0; anchors.fill: parent; hoverEnabled: true; cursorShape: Qt.PointingHandCursor
-                            onClicked: iptvView.playChannel(chCell.modelData.url, chCell.modelData.name, chCell.modelData.userAgent || "", chCell.modelData.referrer || "")
+                            onClicked: iptvView.playChannel(chCell.itemData.url, chCell.itemData.name, chCell.itemData.userAgent || "", chCell.itemData.referrer || "")
                         }
 
                         Row {
@@ -475,7 +506,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
 
                                 readonly property string safeLogo: {
-                                    var u = String(chCell.modelData.logoUrl || "")
+                                    var u = String(chCell.itemData.logoUrl || "")
                                     return (u.indexOf("http://") === 0 || u.indexOf("https://") === 0) ? u : ""
                                 }
                                 Image {
@@ -507,7 +538,7 @@ Item {
                                         width: chCell.hasEpg
                                                ? Math.max(40, chTextCol.width - chGrpInline.width - 6)
                                                : chTextCol.width
-                                        text: chCell.modelData.name
+                                        text: chCell.itemData.name
                                         color: Theme.ink1; font.family: Theme.fontSans; font.pixelSize: 13; font.weight: Font.DemiBold
                                         elide: Text.ElideRight; maximumLineCount: 1
                                         anchors.verticalCenter: parent.verticalCenter
@@ -516,7 +547,7 @@ Item {
                                         id: chGrpInline
                                         visible: chCell.hasEpg
                                         width: visible ? Math.min(68, implicitWidth) : 0
-                                        text: chCell.modelData.groupName || "直播"
+                                        text: chCell.itemData.groupName || "直播"
                                         color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 10
                                         elide: Text.ElideRight; maximumLineCount: 1
                                         horizontalAlignment: Text.AlignRight
@@ -536,7 +567,7 @@ Item {
                                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                                     }
                                     Text {
-                                        text: chCell.modelData.groupName || "直播"
+                                        text: chCell.itemData.groupName || "直播"
                                         color: Theme.ink3; font.family: Theme.fontSans; font.pixelSize: 11
                                         elide: Text.ElideRight; maximumLineCount: 1
                                         width: Math.max(40, chTextCol.width - 14)
@@ -612,9 +643,9 @@ Item {
                             anchors.right: parent.right; anchors.rightMargin: 10; anchors.verticalCenter: parent.verticalCenter
                             spacing: 4
                             IconButton {
-                                iconName: "heart"; active: !!chCell.modelData.isFavorite; compact: true
-                                tooltip: chCell.modelData.isFavorite ? "取消收藏频道" : "收藏频道"
-                                onClicked: Hub.toggleIptvFavorite(chCell.modelData.id)
+                                iconName: "heart"; active: !!chCell.itemData.isFavorite; compact: true
+                                tooltip: chCell.itemData.isFavorite ? "取消收藏频道" : "收藏频道"
+                                onClicked: Hub.toggleIptvFavorite(chCell.itemData.id)
                             }
                             Rectangle {
                                 width: 30; height: 30; radius: 15
@@ -627,7 +658,7 @@ Item {
                                 }
                                 MouseArea {
                                     anchors.fill: parent; cursorShape: Qt.PointingHandCursor
-                                    onClicked: iptvView.playChannel(chCell.modelData.url, chCell.modelData.name, chCell.modelData.userAgent || "", chCell.modelData.referrer || "")
+                                    onClicked: iptvView.playChannel(chCell.itemData.url, chCell.itemData.name, chCell.itemData.userAgent || "", chCell.itemData.referrer || "")
                                 }
                             }
                         }

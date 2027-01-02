@@ -3290,6 +3290,7 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
     let thumb_dir = base.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).unwrap();
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    // Mock Jellyfin server: 200ms delay on both /Items and /RemoteSearch/Subtitles
     let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let jf_addr = jf_listener.local_addr().unwrap();
     let jf_srv = tokio::spawn(async move {
