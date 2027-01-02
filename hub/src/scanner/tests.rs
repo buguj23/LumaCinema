@@ -1360,3 +1360,79 @@ fn benchmark_rescan_500_media_and_500_srt_baseline_vs_fingerprinted_batch() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn scan_directory_parses_shared_tvshow_nfo_once_across_100_episodes() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!(
+        "luma_scan_nfo_cache_100ep_{}_{nanos}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let root = base.join("TV");
+    let show_dir = root.join("Frieren");
+    let season_dir = show_dir.join("Season 01");
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&season_dir).unwrap();
+
+    std::fs::write(
+        show_dir.join("tvshow.nfo"),
+        r#"<tvshow>
+            <title>Frieren: Beyond Journey's End</title>
+            <year>2023</year>
+            <rating>9.3</rating>
+            <plot>An elven mage reflects on her journey.</plot>
+            <genre>Fantasy</genre>
+            <studio>Madhouse</studio>
+        </tvshow>"#,
+    )
+    .unwrap();
+
+    for ep in 1..=100 {
+        std::fs::write(
+            season_dir.join(format!("Frieren.S01E{ep:03}.mkv")),
+            format!("episode-payload-{ep:03}").as_bytes(),
+        )
+        .unwrap();
+    }
+
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    nfo::reset_nfo_call_counts();
+    let report = scan_directory(&db, &root, &thumb_dir).expect("scan should succeed");
+    let parses = nfo::parse_nfo_xml_call_count();
+    let reads = nfo::read_nfo_file_call_count();
+
+    assert!(report.is_complete());
+    assert_eq!(report.indexed, 100);
+    assert_eq!(
+        parses, 1,
+        "scan_directory must parse shared tvshow.nfo exactly once across 100 episodes"
+    );
+    assert_eq!(
+        reads, 1,
+        "scan_directory must read only tvshow.nfo once and skip absent per-episode NFOs"
+    );
+
+    let ep_first = db
+        .get_media_by_path(&season_dir.join("Frieren.S01E001.mkv").to_string_lossy())
+        .unwrap()
+        .expect("first episode should be indexed");
+    let ep_last = db
+        .get_media_by_path(&season_dir.join("Frieren.S01E100.mkv").to_string_lossy())
+        .unwrap()
+        .expect("last episode should be indexed");
+    for item in [&ep_first, &ep_last] {
+        assert_eq!(item.title, "Frieren: Beyond Journey's End");
+        assert_eq!(item.year, Some(2023));
+        assert!((item.rating - 9.3).abs() < 0.01);
+        assert_eq!(item.studio, "Madhouse");
+        assert_eq!(item.genres, vec!["Fantasy".to_string()]);
+    }
+
+    drop(db);
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -40,10 +40,14 @@
   --bento-radius-tile: 22px;
   --bento-radius-control: 14px;
   --bento-radius-pill: 999px;
+
+  /* Shared sticky header clearance (74px sticky header + 22px visual buffer) */
+  --sticky-header-offset: 6rem;
 }
 
 html {
   scroll-behavior: smooth;
+  scroll-padding-top: var(--sticky-header-offset);
   background-color: var(--canvas-background);
   color: var(--ink-primary);
 }
@@ -51,7 +55,7 @@ html {
 /* Offset anchor targets beneath sticky Quickshell header */
 section[id],
 main[id] {
-  scroll-margin-top: 6rem;
+  scroll-margin-top: var(--sticky-header-offset);
 }
 
 /* Matte Quickshell Bento topbar capsule (solid matte fill, zero frosted glass) */
