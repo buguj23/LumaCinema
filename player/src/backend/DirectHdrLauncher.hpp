@@ -105,6 +105,7 @@ struct DirectHdrLaunchParams {
     QStringList customShaderFiles;
     QString shaderOpts;
     double availableVramMB = -1.0; // < 0 means VRAM headroom unknown (skip degradation)
+    bool requireEmbeddedSubsurface = false; // If true, Wayland subsurface failure falls back to Tier 2 instead of ExternalWindow
 };
 
 // Dedicated subprocess & IPC manager for Cinema Direct HDR (mpv --vo=gpu-next):

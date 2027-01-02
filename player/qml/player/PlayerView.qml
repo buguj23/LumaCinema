@@ -437,9 +437,11 @@ Item {
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFast } }
                 anchors.verticalCenter: parent.verticalCenter
 
-                readonly property string directTooltip: Player.directHdrActive
-                    ? "退出独立 Direct HDR 窗口并返回内嵌播放器"
-                    : ("点击切换至独立 Vulkan Direct HDR 窗口（原生 mpv gpu-next 渲染；当前内嵌：" + Player.backendMode + "）")
+                readonly property string directTooltip: Player.videoHoleActive
+                    ? ("单窗直出管线已启用（" + Player.backendMode + "）；点击切换回内嵌回退渲染")
+                    : (Player.directHdrActive
+                        ? "退出独立 Direct HDR 窗口并返回内嵌播放器"
+                        : ("点击切换至 Vulkan Direct HDR 直出（原生 mpv gpu-next 渲染；当前：" + Player.backendMode + "）"))
 
                 Row {
                     id: directRow

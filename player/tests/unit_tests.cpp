@@ -9,6 +9,7 @@
 #include "backend/MpvIpcProtocol.hpp"
 #include "backend/MpvIpcTransport.hpp"
 #include "backend/MpvOpenGlFallbackAdapter.hpp"
+#include "backend/PlaybackRoutingPolicy.hpp"
 #include "display/X11VideoChildWindow.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
@@ -6040,6 +6041,149 @@ void testUnifiedMpvIpcTransportAndAdapters() {
     }
 }
 
+void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
+    std::cout << "\n[TEST] Default playback routing decision matrix (Wayland subsurface / X11 Tier 1 / Tier 2 fallback)\n";
+
+    // 1. Wayland + subsurface capable -> Tier 0 WaylandSubsurface
+    {
+        DefaultPlaybackRoutingInput in;
+        in.platformName = QStringLiteral("wayland");
+        in.waylandSubsurfaceCapable = true;
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::WaylandSubsurface,
+               "Wayland platform with subsurface globals routes default playback to WaylandSubsurface");
+
+        in.platformName = QStringLiteral("wayland-egl");
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::WaylandSubsurface,
+               "wayland-egl platform with subsurface globals routes default playback to WaylandSubsurface");
+    }
+
+    // 2. Wayland WITHOUT subsurface globals (missing wl_subcompositor / disconnected adapter) -> Tier 2 EmbeddedFallback
+    {
+        DefaultPlaybackRoutingInput in;
+        in.platformName = QStringLiteral("wayland");
+        in.waylandSubsurfaceCapable = false;
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::EmbeddedFallback,
+               "Wayland without subsurface globals falls back cleanly to Tier 2 EmbeddedFallback");
+    }
+
+    // 3. X11 platform -> Tier 1 X11Standard (keeps X11 --wid / standard path cleanly isolated)
+    {
+        DefaultPlaybackRoutingInput in;
+        in.platformName = QStringLiteral("xcb");
+        in.waylandSubsurfaceCapable = false;
+        in.x11WidCapable = true;
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::X11Standard,
+               "X11 (xcb) platform routes to isolated Tier 1 X11Standard path");
+
+        // Even if subsurface flag were spuriously true, xcb never routes to WaylandSubsurface
+        in.waylandSubsurfaceCapable = true;
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::X11Standard,
+               "X11 (xcb) never routes to WaylandSubsurface");
+    }
+
+    // 4. Headless / offscreen / minimal platforms -> Tier 2 EmbeddedFallback
+    for (const QString &plat : {QStringLiteral("offscreen"), QStringLiteral("minimal"),
+                                QStringLiteral("minimalegl"), QString()}) {
+        DefaultPlaybackRoutingInput in;
+        in.platformName = plat;
+        in.waylandSubsurfaceCapable = true; // Must still refuse non-Wayland platform
+        expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::EmbeddedFallback,
+               QStringLiteral("Non-Wayland headless platform '%1' routes to Tier 2 EmbeddedFallback").arg(plat).toUtf8().constData());
+    }
+
+    // 5. Audio-only, bounded CUE clips, native engine opt-in, and forceEmbeddedFallback -> Tier 2 EmbeddedFallback
+    {
+        DefaultPlaybackRoutingInput base;
+        base.platformName = QStringLiteral("wayland");
+        base.waylandSubsurfaceCapable = true;
+
+        auto audioIn = base;
+        audioIn.audioOnly = true;
+        expect(decideDefaultPlaybackRoute(audioIn) == DefaultPlaybackRoute::EmbeddedFallback,
+               "Audio-only playback stays on Tier 2 in-process libmpv (Audio Stage)");
+
+        auto clipIn = base;
+        clipIn.boundedClip = true;
+        expect(decideDefaultPlaybackRoute(clipIn) == DefaultPlaybackRoute::EmbeddedFallback,
+               "Bounded CUE clip playback stays on Tier 2 in-process libmpv");
+
+        auto nativeIn = base;
+        nativeIn.nativeEngineEnabled = true;
+        expect(decideDefaultPlaybackRoute(nativeIn) == DefaultPlaybackRoute::EmbeddedFallback,
+               "Explicit native-video-engine opt-in bypasses default WaylandSubsurface routing");
+
+        auto fallbackIn = base;
+        fallbackIn.forceEmbeddedFallback = true;
+        expect(decideDefaultPlaybackRoute(fallbackIn) == DefaultPlaybackRoute::EmbeddedFallback,
+               "forceEmbeddedFallback breaks fallback loops and routes strictly to Tier 2");
+    }
+
+    // 6. Explicit LUMA_DIRECT_EMBED_MODE overrides
+    {
+        DefaultPlaybackRoutingInput base;
+        base.platformName = QStringLiteral("wayland");
+        base.waylandSubsurfaceCapable = true;
+
+        for (const QString &ov : {QStringLiteral("embedded"), QStringLiteral("fallback"),
+                                  QStringLiteral("opengl"), QStringLiteral("tier2"),
+                                  QStringLiteral("external")}) {
+            auto in = base;
+            in.embedModeOverride = ov;
+            expect(decideDefaultPlaybackRoute(in) == DefaultPlaybackRoute::EmbeddedFallback,
+                   QStringLiteral("LUMA_DIRECT_EMBED_MODE=%1 routes default playback to Tier 2 EmbeddedFallback").arg(ov).toUtf8().constData());
+        }
+
+        auto wlOv = base;
+        wlOv.embedModeOverride = QStringLiteral("wayland-subsurface");
+        expect(decideDefaultPlaybackRoute(wlOv) == DefaultPlaybackRoute::WaylandSubsurface,
+               "LUMA_DIRECT_EMBED_MODE=wayland-subsurface preserves WaylandSubsurface when capable");
+
+        wlOv.waylandSubsurfaceCapable = false;
+        expect(decideDefaultPlaybackRoute(wlOv) == DefaultPlaybackRoute::EmbeddedFallback,
+               "LUMA_DIRECT_EMBED_MODE=wayland-subsurface still falls back to Tier 2 when subsurface is unavailable");
+    }
+
+    // 7. DirectHdrLauncher::launch with requireEmbeddedSubsurface emits fallbackToEmbeddedRequested
+    //    instead of downgrading to ExternalWindow when subsurface host cannot start
+    {
+        DirectHdrLauncher::clearMpvProbeCache();
+        // Return a real executable so probe succeeds and finishLaunchWithMpv runs on offscreen/non-Wayland
+        DirectHdrLauncher::setMpvProbeFnForTest([](QString *, DirectHdrLauncher::MpvVersion *verOut) -> QString {
+            if (verOut) *verOut = {0, 41};
+            return QStringLiteral("/bin/true");
+        });
+
+        DirectHdrLauncher launcher;
+        QString fallbackReason;
+        QObject::connect(&launcher, &DirectHdrLauncher::fallbackToEmbeddedRequested, &launcher,
+                         [&](const QString &reason) { fallbackReason = reason; });
+
+        DirectHdrLaunchParams params;
+        params.mediaPath = QStringLiteral("/tmp/test-subsurface-required.mkv");
+        params.mediaTitle = QStringLiteral("Subsurface Required");
+        params.embedMode = DirectEmbedMode::WaylandSubsurface;
+        params.requireEmbeddedSubsurface = true;
+
+        launcher.launch(params);
+        auto waitUntil = [](auto predicate, int timeoutMs = 5000) -> bool {
+            QElapsedTimer timer;
+            timer.start();
+            while (!predicate() && timer.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+                QThread::msleep(5);
+            }
+            return predicate();
+        };
+        expect(waitUntil([&]() { return !fallbackReason.isEmpty(); }),
+               "DirectHdrLauncher with requireEmbeddedSubsurface=true emits fallbackToEmbeddedRequested when subsurface host is unavailable");
+        expect(!launcher.isActive() && !launcher.isEmbeddedWaylandSubsurface(),
+               "DirectHdrLauncher does not spawn ExternalWindow when requireEmbeddedSubsurface=true fails");
+
+        DirectHdrLauncher::setMpvProbeFnForTest({});
+        DirectHdrLauncher::clearMpvProbeCache();
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -6089,5 +6233,6 @@ int main(int argc, char *argv[]) {
     testAsyncDisplayColorProbeAndStaleGeneration();
     testAsyncMpvPropertyHelpersAndWorkerCancellation();
     testUnifiedMpvIpcTransportAndAdapters();
+    testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
     return g_failures == 0 ? 0 : 1;
 }
