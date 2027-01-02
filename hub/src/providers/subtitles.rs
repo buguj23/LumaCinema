@@ -17,8 +17,9 @@
 use crate::db::RemoteSource;
 use crate::media_io::BoxFuture;
 use crate::providers::{
-    client_for_url, format_http_status_err, format_reqwest_error, is_private_or_loopback_host,
-    jellyfin_emby, read_body_bounded, shared_client, should_bypass_proxy,
+    authenticated_client_for_url, format_http_status_err, format_reqwest_error,
+    is_private_or_loopback_host, jellyfin_emby, read_body_bounded, should_bypass_proxy,
+    unauthenticated_public_client,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -692,7 +693,7 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 pairs.append_pair("order_direction", "desc");
             }
 
-            let client = client_for_url(url.as_str());
+            let client = authenticated_client_for_url(url.as_str());
             let resp = match client
                 .get(url.as_str())
                 .header("Api-Key", api_key)
@@ -890,7 +891,7 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 .map_err(|_| "无效的 OpenSubtitles 文件 ID".to_string())?;
 
             let endpoint = format!("{}/api/v1/download", self.base_url);
-            let client = client_for_url(&endpoint);
+            let client = authenticated_client_for_url(&endpoint);
             let body = serde_json::json!({ "file_id": file_id }).to_string();
             let resp = client
                 .post(&endpoint)
@@ -919,9 +920,11 @@ impl SubtitleProvider for OpenSubtitlesProvider {
 
             let parsed_link = validate_opensubtitles_download_url(download_link)?;
 
-            // Route untrusted OpenSubtitles download links strictly through shared_client()
-            // so SsrfSafeDnsResolver + ssrf_safe_redirect_policy are always enforced.
-            let dl_client = shared_client();
+            // Route untrusted OpenSubtitles download links strictly through
+            // unauthenticated_public_client() so SsrfSafeDnsResolver +
+            // unauthenticated_ssrf_redirect_policy enforce SSRF/downgrade protection
+            // while still allowing valid cross-origin CDN redirects.
+            let dl_client = unauthenticated_public_client();
             let file_resp = dl_client
                 .get(parsed_link)
                 .timeout(SUBTITLE_HTTP_TIMEOUT)
@@ -956,7 +959,10 @@ impl SubtitleProvider for OpenSubtitlesProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::providers::{ssrf_safe_redirect_policy, validate_public_resolved_addrs};
+    use crate::providers::{
+        client_for_url, ssrf_safe_redirect_policy, unauthenticated_ssrf_redirect_policy,
+        validate_public_resolved_addrs,
+    };
     use std::net::SocketAddr;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1502,6 +1508,206 @@ mod tests {
             "Canary listener must receive 0 connections"
         );
         api_srv.await.unwrap();
+        canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn opensubtitles_api_blocks_cross_origin_redirects_and_allows_same_origin_and_unauthenticated_cdn_redirects()
+     {
+        let api_key = "OS_CROSS_ORIGIN_SECRET_777";
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let canary_hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = canary.accept().await else {
+                    break;
+                };
+                canary_hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        });
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let api_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = api_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = if path.starts_with("/api/v1/subtitles")
+                        || path.starts_with("/api/v1/download")
+                    {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{canary_port}/steal?leak=ApiRedirectQuery\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.starts_with("/same/api/v1/subtitles") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{api_port}/same-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path == "/same-final" {
+                        assert!(
+                            req.lines()
+                                .any(|l| l
+                                    .eq_ignore_ascii_case("api-key: OS_CROSS_ORIGIN_SECRET_777")),
+                            "Same-origin OpenSubtitles redirect must preserve Api-Key"
+                        );
+                        let body = r#"{"data":[{"id":"1","attributes":{"language":"en","download_count":50,"ratings":8.0,"moviehash_match":false,"hearing_impaired":false,"release":"Test.Movie","files":[{"file_id":101,"file_name":"test.srt"}]}}]}"#;
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        )
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let provider = OpenSubtitlesProvider::new(
+            Some(format!("http://127.0.0.1:{api_port}")),
+            Some(api_key.to_string()),
+        );
+
+        // 1. OpenSubtitlesProvider::search rejects cross-origin 302 redirect.
+        let search_out = provider
+            .search(&SubtitleSearchRequest {
+                query: "Dune".into(),
+                language: "en".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            search_out.error.contains("Blocked redirect"),
+            "Expected Blocked redirect in search error, got: {}",
+            search_out.error
+        );
+        assert!(
+            !search_out.error.contains(api_key) && !search_out.error.contains("ApiRedirectQuery"),
+            "Search error leaked sensitive data: {}",
+            search_out.error
+        );
+
+        // 2. OpenSubtitlesProvider::download_bytes rejects cross-origin 302 redirect on metadata POST.
+        let dl_err = provider
+            .download_bytes(&SubtitleDownloadRequest {
+                provider: "opensubtitles".into(),
+                subtitle_id: "101".into(),
+                filename: "test.srt".into(),
+                format: "srt".into(),
+                language: "en".into(),
+                ..Default::default()
+            })
+            .await
+            .expect_err(
+                "OpenSubtitlesProvider::download_bytes must reject cross-origin POST redirect",
+            );
+        assert!(
+            dl_err.contains("Blocked redirect"),
+            "Expected Blocked redirect in download_bytes error, got: {dl_err}"
+        );
+        assert!(
+            !dl_err.contains(api_key) && !dl_err.contains("ApiRedirectQuery"),
+            "download_bytes error leaked sensitive data: {dl_err}"
+        );
+
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Cross-origin canary must receive 0 hits from OpenSubtitles API calls"
+        );
+
+        // 3. Same-origin redirect on OpenSubtitlesProvider::search succeeds.
+        let same_provider = OpenSubtitlesProvider::new(
+            Some(format!("http://127.0.0.1:{api_port}/same")),
+            Some(api_key.to_string()),
+        );
+        let ok_out = same_provider
+            .search(&SubtitleSearchRequest {
+                query: "Dune".into(),
+                language: "en".into(),
+                limit: 5,
+                ..Default::default()
+            })
+            .await;
+        assert!(
+            ok_out.error.is_empty(),
+            "Same-origin redirect should succeed, got error: {}",
+            ok_out.error
+        );
+        assert_eq!(ok_out.candidates.len(), 1);
+
+        // 4. Unauthenticated subtitle file download follows valid cross-origin CDN redirect.
+        let cdn_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn_listener.local_addr().unwrap().port();
+        let cdn_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = cdn_listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    !req.to_ascii_lowercase().contains("api-key:"),
+                    "Unauthenticated CDN download must not carry Api-Key"
+                );
+                let body = "1\n00:00:01,000 --> 00:00:02,000\nCDN subtitle\n";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let dl_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dl_origin_port = dl_origin.local_addr().unwrap().port();
+        let dl_origin_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = dl_origin.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/files/sub.srt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let unauth_client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(SUBTITLE_HTTP_TIMEOUT)
+            .redirect(unauthenticated_ssrf_redirect_policy())
+            .build()
+            .unwrap();
+        let cdn_resp = unauth_client
+            .get(format!("http://127.0.0.1:{dl_origin_port}/download/101"))
+            .send()
+            .await
+            .expect("Unauthenticated subtitle download should follow cross-origin CDN redirect");
+        assert!(cdn_resp.status().is_success());
+        let cdn_body = cdn_resp.text().await.unwrap();
+        assert!(cdn_body.contains("CDN subtitle"));
+
+        dl_origin_srv.await.unwrap();
+        cdn_srv.await.unwrap();
+        api_srv.abort();
         canary_srv.abort();
     }
 }
