@@ -7,7 +7,8 @@ use crate::media_io::{
     BoxFuture, MediaByteSource, StreamMetadata, detect_is_audio_stream, detect_is_live_stream,
 };
 use crate::providers::{
-    SsrfSafeDnsResolver, extract_ssrf_error_message, should_bypass_proxy, ssrf_safe_redirect_policy,
+    SsrfSafeDnsResolver, authenticated_redirect_policy, extract_ssrf_error_message,
+    should_bypass_proxy, unauthenticated_ssrf_redirect_policy,
 };
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use std::sync::{Arc, OnceLock};
@@ -25,7 +26,7 @@ fn stream_http_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
-            .redirect(ssrf_safe_redirect_policy())
+            .redirect(unauthenticated_ssrf_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -40,18 +41,50 @@ fn stream_direct_lan_client() -> &'static reqwest::Client {
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .pool_max_idle_per_host(8)
-            .redirect(ssrf_safe_redirect_policy())
+            .redirect(unauthenticated_ssrf_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
 }
 
-fn client_for_stream_url(raw_url: &str) -> &'static reqwest::Client {
-    if Url::parse(raw_url.trim()).is_ok_and(|u| should_bypass_proxy(&u)) {
-        stream_direct_lan_client()
-    } else {
-        stream_http_client()
+fn stream_authenticated_http_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(8)
+            .dns_resolver(Arc::new(SsrfSafeDnsResolver))
+            .redirect(authenticated_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn stream_authenticated_direct_lan_client() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30))
+            .pool_max_idle_per_host(8)
+            .redirect(authenticated_redirect_policy())
+            .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+fn client_for_stream_url(raw_url: &str, authenticated: bool) -> &'static reqwest::Client {
+    let bypass_proxy = Url::parse(raw_url.trim()).is_ok_and(|u| should_bypass_proxy(&u));
+    match (authenticated, bypass_proxy) {
+        (true, true) => stream_authenticated_direct_lan_client(),
+        (true, false) => stream_authenticated_http_client(),
+        (false, true) => stream_direct_lan_client(),
+        (false, false) => stream_http_client(),
     }
 }
 
@@ -133,8 +166,12 @@ impl HttpByteSource {
         }
     }
 
+    fn http_client(&self) -> &'static reqwest::Client {
+        client_for_stream_url(&self.url, !self.headers.is_empty())
+    }
+
     async fn probe_metadata(&self) -> Result<StreamMetadata, String> {
-        let client = client_for_stream_url(&self.url);
+        let client = self.http_client();
         self.probe_metadata_with_client(client).await
     }
 
@@ -338,7 +375,7 @@ impl MediaByteSource for HttpByteSource {
             };
             let max_expected = (desired_end - offset + 1) as usize;
             let range_hdr = format!("bytes={offset}-{desired_end}");
-            let client = client_for_stream_url(&self.url);
+            let client = self.http_client();
 
             let mut request = client
                 .get(&self.url)
@@ -442,6 +479,7 @@ impl MediaByteSource for HttpByteSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::providers::ssrf_safe_redirect_policy;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
@@ -738,5 +776,132 @@ mod tests {
         );
         origin_srv.await.unwrap();
         canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn authenticated_http_source_blocks_cross_origin_redirect_while_allowing_same_origin_and_unauthenticated_cross_origin()
+     {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let secret = "STREAM_PLEX_SECRET_4242";
+        let cdn = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cdn_port = cdn.local_addr().unwrap().port();
+        let cdn_hits = Arc::new(AtomicUsize::new(0));
+        let cdn_hits_c = cdn_hits.clone();
+        let cdn_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = cdn.accept().await else {
+                    break;
+                };
+                cdn_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    !req.contains("STREAM_PLEX_SECRET_4242"),
+                    "Auth header must never reach cross-origin CDN: {req}"
+                );
+                let resp = if req.starts_with("HEAD ") {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                } else {
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nDATA"
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        let origin_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = origin.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    if n == 0 {
+                        return;
+                    }
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first_line = req.lines().next().unwrap_or("");
+                    let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                    let resp = if path.starts_with("/cross-origin") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{cdn_port}/cdn/media.mkv?token=CdnLeak\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.starts_with("/same-origin") {
+                        format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{origin_port}/final.mkv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        )
+                    } else if path.starts_with("/final.mkv") {
+                        assert!(
+                            req.lines()
+                                .any(|l| l
+                                    .eq_ignore_ascii_case("x-plex-token: STREAM_PLEX_SECRET_4242")),
+                            "Same-origin stream redirect must keep X-Plex-Token"
+                        );
+                        if req.starts_with("HEAD ") {
+                            "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
+                                .to_string()
+                        } else {
+                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/4\r\nContent-Length: 4\r\nConnection: close\r\n\r\nOKAY"
+                                .to_string()
+                        }
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        // 1. Authenticated HttpByteSource rejects cross-origin redirect without hitting CDN.
+        let auth_cross = HttpByteSource::new(
+            format!("http://127.0.0.1:{origin_port}/cross-origin?api_key=QuerySecret"),
+            &[format!("X-Plex-Token: {secret}")],
+            false,
+        );
+        let err = auth_cross
+            .metadata()
+            .await
+            .expect_err("Authenticated HttpByteSource must reject cross-origin redirect");
+        assert!(
+            err.contains("Blocked redirect"),
+            "Expected Blocked redirect error, got: {err}"
+        );
+        assert!(
+            !err.contains(secret) && !err.contains("QuerySecret") && !err.contains("CdnLeak"),
+            "Sanitized error leaked credentials: {err}"
+        );
+        assert_eq!(
+            cdn_hits.load(Ordering::SeqCst),
+            0,
+            "Cross-origin CDN must receive 0 hits for authenticated HttpByteSource"
+        );
+
+        // 2. Authenticated HttpByteSource allows same-origin redirect and reads bytes.
+        let auth_same = HttpByteSource::new(
+            format!("http://127.0.0.1:{origin_port}/same-origin"),
+            &[format!("X-Plex-Token: {secret}")],
+            false,
+        );
+        assert_eq!(auth_same.read_range(0, 4).await.unwrap(), b"OKAY");
+
+        // 3. Unauthenticated HttpByteSource (empty headers) allows cross-origin redirect.
+        let unauth_cross = HttpByteSource::new(
+            format!("http://127.0.0.1:{origin_port}/cross-origin"),
+            &[],
+            false,
+        );
+        assert_eq!(unauth_cross.read_range(0, 4).await.unwrap(), b"DATA");
+        assert!(
+            cdn_hits.load(Ordering::SeqCst) >= 2,
+            "Unauthenticated HttpByteSource should follow cross-origin CDN redirect"
+        );
+
+        origin_srv.abort();
+        cdn_srv.abort();
     }
 }

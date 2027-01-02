@@ -178,6 +178,10 @@ int main(int argc, char *argv[]) {
     luma::RhiBootstrapPlan rhiPlan = luma::selectInitialRhi();
 
     QGuiApplication app(argc, argv);
+    struct ProbeInstanceGuard {
+        luma::RhiBootstrapPlan &plan;
+        ~ProbeInstanceGuard() { plan.releaseProbeVulkanInstance(); }
+    } probeInstanceGuard{rhiPlan};
     const int pixmapCacheLimitKiB = luma::DesktopBridge::configurePixmapCacheLimit(app.devicePixelRatio());
     qInfo().noquote() << "[LumaCinema] Bounded QPixmapCache limit:" << pixmapCacheLimitKiB
                       << "KiB (DPR=" << app.devicePixelRatio() << ")";
@@ -230,7 +234,12 @@ int main(int argc, char *argv[]) {
     }
 
     luma::VulkanTelemetry vulkan(nullptr);
-    vulkan.adoptVulkanInstance(rhiPlan.vkProbe.takeInstance());
+    if (rhiPlan.choice == luma::RhiChoice::Vulkan) {
+        vulkan.adoptVulkanInstance(rhiPlan.vkProbe.takeInstance());
+    } else {
+        rhiPlan.vkProbe.resetInstance();
+        rhiPlan.releaseProbeVulkanInstance();
+    }
     luma::PipeWireController pipewire(nullptr);
     pipewire.applyEnvironment(envCaps);
 

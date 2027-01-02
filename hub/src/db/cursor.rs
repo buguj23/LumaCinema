@@ -226,7 +226,7 @@ fn build_media_cursor_from_summary(
 
 impl LibraryDb {
     #[allow(clippy::too_many_arguments)]
-    fn build_media_cursor_query(
+    pub(super) fn build_media_cursor_query(
         &self,
         query: Option<&str>,
         filter: Option<&str>,
