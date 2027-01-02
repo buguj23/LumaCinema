@@ -608,6 +608,14 @@ public:
     static void setNegativeMpvProbeTtlMsForTest(qint64 ttlMs);
     static QString findWorkingMpvBinaryForTest(QString *diagOut = nullptr, MpvVersion *versionOut = nullptr);
     void attachProcessForTest(QProcess *proc);
+    void setActiveForTest(bool active) {
+        m_active = active;
+        if (!active) {
+            m_playbackRestartedOnce = false;
+            m_estimatedFrameNumber = 0;
+        }
+        emit activeChanged(active);
+    }
 
 signals:
     void activeChanged(bool active);

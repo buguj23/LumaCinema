@@ -1091,12 +1091,85 @@ void testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc() {
     ctrl.attachViewport(nullptr);
 }
 
+void testDirectHdrWaylandDecodedFramesAndFirstFrameTiming() {
+    std::cout << "\n[TEST] DirectHDR / Wayland Route A decodedFrameCount, HDR10 gamma ordering, and firstFrameRendered on playback-restart\n";
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    VideoViewportItem vp;
+    ctrl.attachViewport(&vp);
+
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Controller starts with zero eager embedded libmpv allocation");
+
+    int firstFrameSignals = 0;
+    QObject::connect(&ctrl, &MpvPlayerController::firstFrameRendered, &ctrl, [&]() {
+        ++firstFrameSignals;
+    });
+
+    DirectHdrLauncher *launcher = ctrl.directLauncherForTest();
+    expect(launcher != nullptr && launcher->ipcTransport() != nullptr,
+           "DirectHdrLauncher and MpvIpcTransport are available");
+    if (!launcher || !launcher->ipcTransport()) {
+        ctrl.attachViewport(nullptr);
+        return;
+    }
+
+    launcher->setActiveForTest(true);
+    expect(ctrl.directHdrActive(), "Controller enters DirectHDR active state");
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Activating DirectHDR / Wayland Route A keeps embedded libmpv unallocated");
+    expect(ctrl.decodedFrameCount() == 0,
+           "DirectHDR decodedFrameCount starts at 0 before playback-restart");
+
+    MpvIpcTransport *ipc = launcher->ipcTransport();
+    // 1. Video dimensions arrive before gamma & playback-restart: must NOT emit firstFrameRendered prematurely.
+    ipc->processIncomingLine(R"({"event":"property-change","id":14,"name":"video-params/w","data":1920})");
+    ipc->processIncomingLine(R"({"event":"property-change","id":15,"name":"video-params/h","data":1080})");
+    expect(ctrl.hasVideoFrame(),
+           "DirectHDR video-params/w+h marks hasVideoFrame=true");
+    expect(firstFrameSignals == 0,
+           "DirectHDR video-params/w+h does not emit firstFrameRendered before playback-restart");
+
+    // 2. HDR10 PQ transfer characteristic arrives before playback-restart.
+    ipc->processIncomingLine(R"({"event":"property-change","id":16,"name":"video-params/gamma","data":"pq"})");
+    expect(ctrl.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString() == QStringLiteral("HDR10"),
+           "DirectHDR video-params/gamma=pq populates HDR10 hdrFormatTag before firstFrameRendered");
+    expect(firstFrameSignals == 0,
+           "DirectHDR gamma update alone does not emit firstFrameRendered");
+
+    // 3. playback-restart fires while mpv's 0-indexed estimated-frame-number is still 0.
+    ipc->processIncomingLine(R"({"event":"playback-restart"})");
+    expect(firstFrameSignals == 1,
+           "DirectHDR playback-restart emits firstFrameRendered");
+    expect(ctrl.decodedFrameCount() == 1,
+           "DirectHDR decodedFrameCount reports >= 1 after playback-restart even when 0-indexed estimated-frame-number is 0");
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "DirectHDR playback-restart preserves lazy embedded libmpv invariant (rawHandle stays null)");
+
+    // 4. Subsequent estimated-frame-number property updates advance decodedFrameCount.
+    ipc->processIncomingLine(R"({"event":"property-change","id":24,"name":"estimated-frame-number","data":7})");
+    expect(ctrl.decodedFrameCount() == 7,
+           "DirectHDR decodedFrameCount tracks estimated-frame-number once > 0");
+
+    // 5. Repeat playback-restart (e.g. seek) does not emit duplicate firstFrameRendered for the same load.
+    ipc->processIncomingLine(R"({"event":"playback-restart"})");
+    expect(firstFrameSignals == 1,
+           "Repeated playback-restart does not duplicate firstFrameRendered within the same load");
+
+    // 6. Deactivating DirectHDR resets decodedFrameCount to 0.
+    launcher->setActiveForTest(false);
+    expect(!ctrl.directHdrActive() && ctrl.decodedFrameCount() == 0,
+           "Deactivating DirectHDR resets decodedFrameCount to 0");
+
+    ctrl.attachViewport(nullptr);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
     testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc();
+    testDirectHdrWaylandDecodedFramesAndFirstFrameTiming();
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();

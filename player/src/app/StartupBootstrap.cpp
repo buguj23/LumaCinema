@@ -694,8 +694,9 @@ int runSelfTestMode(QGuiApplication &app,
     auto finalized = std::make_shared<bool>(false);
     auto deferredForAudio = std::make_shared<bool>(false);
     auto deferredForFirstFrame = std::make_shared<bool>(false);
+    auto deferredForHdrFormat = std::make_shared<bool>(false);
     auto finishSelfTestFn = std::make_shared<std::function<void(int)>>();
-    *finishSelfTestFn = [&, finalized, deferredForAudio, deferredForFirstFrame, resizeBurst, finishSelfTestFn](int forcedExitCode) {
+    *finishSelfTestFn = [&, finalized, deferredForAudio, deferredForFirstFrame, deferredForHdrFormat, resizeBurst, finishSelfTestFn](int forcedExitCode) {
         if (*finalized) return;
         const bool requiresVideoFrame =
             (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"))
@@ -712,7 +713,29 @@ int runSelfTestMode(QGuiApplication &app,
                 (*finishSelfTestFn)(forcedExitCode);
             };
             *conn = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, resume);
-            QTimer::singleShot(8000, &app, resume);
+            QTimer::singleShot(12000, &app, resume);
+            return;
+        }
+        const bool requiresHdrFormat =
+            (cli.selfTestProfile == QLatin1String("hdr")) && !cli.firstMedia.isEmpty();
+        if (forcedExitCode < 0 && requiresHdrFormat && player.lastError().isEmpty()
+            && player.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString().trimmed().isEmpty()
+            && !*deferredForHdrFormat) {
+            *deferredForHdrFormat = true;
+            auto resumed = std::make_shared<bool>(false);
+            auto conn = std::make_shared<QMetaObject::Connection>();
+            auto resume = [finishSelfTestFn, forcedExitCode, conn, resumed]() {
+                if (*resumed) return;
+                *resumed = true;
+                QObject::disconnect(*conn);
+                (*finishSelfTestFn)(forcedExitCode);
+            };
+            *conn = QObject::connect(&player, &MpvPlayerController::mediaInfoChanged, &app, [&player, resume]() {
+                if (!player.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString().trimmed().isEmpty()) {
+                    resume();
+                }
+            });
+            QTimer::singleShot(3000, &app, resume);
             return;
         }
         if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {
@@ -780,7 +803,7 @@ int runSelfTestMode(QGuiApplication &app,
         (*finishSelfTestFn)(forcedExitCode);
     };
 
-    QTimer::singleShot(cli.selfTestDurationMs + 15000, &app, [finishSelfTest]() {
+    QTimer::singleShot(cli.selfTestDurationMs + 22000, &app, [finishSelfTest]() {
         finishSelfTest(3);
     });
 
