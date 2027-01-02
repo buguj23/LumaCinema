@@ -1,13 +1,12 @@
 //! SSRF-hardened IPTV M3U / XMLTV EPG fetcher & parser with DNS-rebinding and decompression-bomb defense.
 
+pub use crate::providers::validate_public_fetch_url;
 use crate::providers::{
-    MAX_HTTP_RESPONSE_BYTES, format_reqwest_error, is_private_or_loopback_host,
-    public_fetch_client, read_body_bounded, should_bypass_proxy,
+    MAX_HTTP_RESPONSE_BYTES, format_reqwest_error, public_fetch_client, read_body_bounded,
 };
 use chrono::{FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone};
 use flate2::read::GzDecoder;
 use std::io::Read;
-use url::Url;
 
 pub const MAX_EPG_COMPRESSED_BYTES: usize = MAX_HTTP_RESPONSE_BYTES; // 8 MiB compressed / raw download cap
 pub const MAX_EPG_UNCOMPRESSED_BYTES: usize = 32 * 1024 * 1024; // 32 MiB uncompressed XML cap
@@ -21,23 +20,6 @@ pub struct EpgProgram {
     pub end_utc: i64,
     pub title: String,
     pub description: String,
-}
-
-pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
-    let parsed = Url::parse(url.trim()).map_err(|e| format!("无效远程 URL: {e}"))?;
-    if !matches!(parsed.scheme(), "http" | "https") {
-        return Err(format!(
-            "已拦截不支持的协议 '{}'（仅允许 http / https）",
-            parsed.scheme()
-        ));
-    }
-    if parsed.host().is_none()
-        || is_private_or_loopback_host(&parsed)
-        || should_bypass_proxy(&parsed)
-    {
-        return Err("已拦截对本机回环或内网保留地址的 SSRF 请求".into());
-    }
-    Ok(parsed)
 }
 
 pub async fn fetch_text_url(url: &str) -> Result<String, String> {
@@ -390,6 +372,7 @@ mod tests {
             "http://169.254.169.254/latest/meta-data",
             "http://nas.local/epg.xml",
             "http://router.lan/epg.xml",
+            "http://media.lan/guide.xml",
             "http://intranet/epg.xml",
             "http://[64:ff9b::127.0.0.1]/epg.xml",
             "file:///etc/passwd",

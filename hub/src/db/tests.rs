@@ -424,7 +424,8 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
     cleanup_db(&path);
     let db = LibraryDb::open(&path).unwrap();
     assert_eq!(READ_POOL_SIZE, 2);
-    assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
+    // Reader pool initializes lazily on first read access rather than synchronously in open()
+    assert_eq!(db.read_pool_len(), 0);
 
     // Verify bounded per-connection cache_size and mmap_size pragmas
     {
@@ -440,6 +441,7 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
     }
     {
         let rconn = db.lock_reader();
+        assert_eq!(db.read_pool_len(), READ_POOL_SIZE);
         let r_cache: i64 = rconn
             .pragma_query_value(None, "cache_size", |r| r.get(0))
             .unwrap();
@@ -468,7 +470,12 @@ fn wal_read_pool_serves_reads_without_blocking_on_writer_lock() {
 #[test]
 fn shrink_memory_sweeps_idle_connections_and_skips_contended_locks() {
     let (db, path) = temp_db("shrink_memory_nonblocking");
-    // File-backed DB has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+    // Before any read access, only the writer connection is open (shrink_memory must not open readers)
+    assert_eq!(db.shrink_memory(), 1);
+    assert_eq!(db.read_pool_len(), 0);
+
+    // Warm readers: file-backed DB now has 1 writer + READ_POOL_SIZE (2) readers + 1 slow_reader = 4 connections
+    db.warm_readers();
     assert_eq!(db.shrink_memory(), 1 + READ_POOL_SIZE + 1);
 
     // Hold the writer lock: shrink_memory must NOT block and should still shrink all 3 readers
@@ -1860,10 +1867,11 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
     );
 
     // Also simulate a panic while holding a read transaction on a reader connection
-    if !db.read_pool.is_empty() {
+    let pool = db.ensure_read_pool();
+    if !pool.is_empty() {
         let db_reader = db.clone();
         let reader_panic = std::thread::spawn(move || {
-            let conn = db_reader.read_pool[0].lock().unwrap();
+            let conn = db_reader.ensure_read_pool()[0].lock().unwrap();
             conn.execute_batch("BEGIN DEFERRED;").unwrap();
             let _: i64 = conn
                 .query_row("SELECT COUNT(*) FROM app_settings", [], |r| r.get(0))
@@ -1874,7 +1882,7 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
         .join();
         assert!(reader_panic.is_err());
 
-        for _ in 0..db.read_pool.len().max(1) {
+        for _ in 0..pool.len().max(1) {
             let settings = db.try_get_all_settings().unwrap();
             assert_eq!(
                 settings.get("localCacheMB").map(String::as_str),
@@ -1882,7 +1890,7 @@ fn be_12_poisoned_mutex_recovery_rolls_back_uncommitted_transaction() {
             );
         }
         assert!(
-            db.read_pool[0]
+            pool[0]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .is_autocommit()
@@ -2285,7 +2293,7 @@ fn iptv_include_meta_false_executes_single_select_and_accurate_has_more() {
             rusqlite::hooks::Authorization::Allow
         }));
     };
-    for r in db.read_pool.iter() {
+    for r in db.ensure_read_pool().iter() {
         let conn = r.lock().unwrap();
         install_counter(&conn, Arc::clone(&select_count));
     }
@@ -2384,7 +2392,7 @@ fn iptv_include_meta_false_executes_single_select_and_accurate_has_more() {
     assert_eq!(count_only.total, Some(10));
     assert!(count_only.has_more);
 
-    for r in db.read_pool.iter() {
+    for r in db.ensure_read_pool().iter() {
         let conn = r.lock().unwrap();
         conn.authorizer(
             None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>,
@@ -3369,6 +3377,173 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
 }
 
 #[test]
+fn steady_state_reopen_leaves_data_version_and_wal_unchanged() {
+    let (db1, path) = temp_db("steady_state_no_ddl_writes");
+    db1.upsert_media_chunk(
+        "/vault",
+        &[MediaItem {
+            path: "/vault/Interstellar (2014).mkv".into(),
+            title: "Interstellar".into(),
+            year: Some(2014),
+            container: "mkv".into(),
+            badges: vec!["4K".into(), "HDR".into()],
+            folder_root: "/vault".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let expected_has_trigram = db1.has_trigram_fts;
+    db1.checkpoint_wal().unwrap();
+    drop(db1);
+
+    let wal_path = PathBuf::from(format!("{}-wal", path.to_string_lossy()));
+    let wal_len_before = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+
+    // Hold an independent observer connection to detect any write transaction from LibraryDb::open
+    let observer = Connection::open(&path).unwrap();
+    let dv_before: i64 = observer
+        .pragma_query_value(None, "data_version", |r| r.get(0))
+        .unwrap();
+
+    let db2 = LibraryDb::open(&path).unwrap();
+    assert_eq!(
+        db2.has_trigram_fts, expected_has_trigram,
+        "steady-state open must detect trigram FTS availability via read-only probe"
+    );
+    assert_eq!(
+        db2.read_pool_len(),
+        0,
+        "steady-state open must defer reader-pool connections until first read"
+    );
+
+    let dv_after: i64 = observer
+        .pragma_query_value(None, "data_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(
+        dv_after, dv_before,
+        "reopening an up-to-date LibraryDb must not execute DDL writes or trigger drops/recreates"
+    );
+
+    let wal_len_after = std::fs::metadata(&wal_path).map(|m| m.len()).unwrap_or(0);
+    assert_eq!(
+        wal_len_after, wal_len_before,
+        "reopening an up-to-date LibraryDb must leave WAL unchanged"
+    );
+
+    // Lazy item_count() and FTS5 search still work accurately on first read
+    assert_eq!(db2.item_count(), 1);
+    assert_eq!(db2.read_pool_len(), READ_POOL_SIZE);
+    let hits = db2
+        .list_media(Some("Interstellar"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "Interstellar");
+
+    drop(observer);
+    drop(db2);
+    cleanup_db(&path);
+}
+
+#[test]
+fn upgrade_from_v11_preserves_fts5_search_and_updates_schema_version() {
+    let (db_init, path) = temp_db("upgrade_v11_fts5");
+    db_init
+        .upsert_media_chunk(
+            "/vault",
+            &[MediaItem {
+                path: "/vault/Blade Runner 2049.mkv".into(),
+                title: "Blade Runner 2049".into(),
+                year: Some(2017),
+                container: "mkv".into(),
+                badges: vec!["4K".into(), "DV".into()],
+                folder_root: "/vault".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    db_init
+        .replace_subtitle_cues(
+            "/vault/Blade Runner 2049.mkv",
+            &[SubtitleCue {
+                start_sec: 12.0,
+                end_sec: 15.0,
+                text: "Cells interlinked within cells interlinked".into(),
+            }],
+        )
+        .unwrap();
+    let m3u =
+        "#EXTM3U\n#EXTINF:-1 group-title=\"Cinema\",Luma Cinema 4K\nhttp://tv.example/luma.m3u8\n";
+    assert_eq!(db_init.import_m3u_content(m3u).unwrap(), 1);
+
+    // Simulate a v11 database with missing triggers/indexes that must be repaired on upgrade
+    {
+        let conn = db_init.lock_conn();
+        conn.execute_batch(
+            r#"
+            DROP TRIGGER IF EXISTS media_ai;
+            DROP TRIGGER IF EXISTS media_tri_ai;
+            DROP TRIGGER IF EXISTS sub_cues_ai;
+            DROP TRIGGER IF EXISTS iptv_fts_ai;
+            DROP INDEX IF EXISTS idx_media_accent_candidates;
+            PRAGMA user_version = 11;
+            "#,
+        )
+        .unwrap();
+    }
+    drop(db_init);
+
+    let db = LibraryDb::open(&path).unwrap();
+    let ver: i64 = db
+        .lock_reader()
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, SCHEMA_VERSION);
+
+    // Existing rows remain searchable via FTS5
+    let media_hits = db
+        .list_media(Some("Runner"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(media_hits.len(), 1);
+
+    // Newly inserted rows after upgrade are indexed by recreated triggers
+    db.upsert_media_chunk(
+        "/vault",
+        &[MediaItem {
+            path: "/vault/Dune Part Two.mkv".into(),
+            title: "Dune Part Two".into(),
+            year: Some(2024),
+            container: "mkv".into(),
+            badges: vec!["4K".into()],
+            folder_root: "/vault".into(),
+            ..Default::default()
+        }],
+    )
+    .unwrap();
+    let new_hits = db
+        .list_media(Some("Dune"), Some("all"), None, 10, 0)
+        .unwrap();
+    assert_eq!(new_hits.len(), 1);
+
+    let sub_hits = db.search_dialogue("interlinked", 10).unwrap();
+    assert_eq!(sub_hits.len(), 1);
+
+    let (iptv_hits, _, _) = db.list_iptv(None, Some("Luma"), 10, 0).unwrap();
+    assert_eq!(iptv_hits.len(), 1);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn in_memory_db_keeps_single_connection_fallback() {
+    let db = LibraryDb::open(Path::new(":memory:")).unwrap();
+    assert_eq!(db.read_pool_len(), 0);
+    assert_eq!(db.item_count(), 0);
+    assert_eq!(db.read_pool_len(), 0);
+    assert_eq!(db.shrink_memory(), 1);
+}
+
+#[test]
 fn iptv_import_and_read_sanitize_crlf_nul_control_chars_while_preserving_commas() {
     let (db, path) = temp_db("iptv_hdr_sanitize");
     let long_ua = "A".repeat(700);
@@ -3417,14 +3592,14 @@ fn iptv_import_and_read_sanitize_crlf_nul_control_chars_while_preserving_commas(
 }
 
 #[test]
-fn migration_v12_scrubs_control_chars_from_legacy_iptv_headers_and_reads_sanitize() {
+fn migration_v13_scrubs_control_chars_from_legacy_iptv_headers_and_reads_sanitize() {
     let path = std::env::temp_dir().join(format!(
-        "luma_db_test_v12_iptv_scrub_{}.db",
+        "luma_db_test_v13_iptv_scrub_{}.db",
         std::process::id()
     ));
     cleanup_db(&path);
 
-    // Create a fresh DB, then downgrade user_version to 11 and inject raw unsanitized rows
+    // Create a fresh DB, then downgrade user_version to 12 and inject raw unsanitized rows
     {
         let db = LibraryDb::open(&path).unwrap();
         let conn = db.lock_conn();
@@ -3437,10 +3612,10 @@ fn migration_v12_scrubs_control_chars_from_legacy_iptv_headers_and_reads_sanitiz
             ],
         )
         .unwrap();
-        conn.pragma_update(None, "user_version", 11i64).unwrap();
+        conn.pragma_update(None, "user_version", 12i64).unwrap();
     }
 
-    // Re-opening must run the v12 migration and scrub stored rows in-place
+    // Re-opening must run the v13 migration and scrub stored rows in-place
     let db = LibraryDb::open(&path).unwrap();
     {
         let conn = db.lock_reader();

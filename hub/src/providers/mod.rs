@@ -444,11 +444,14 @@ pub fn ssrf_safe_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// Evaluates redirects for public internet fetches (OpenSubtitles file downloads,
-/// IPTV M3U/EPG feeds): allows cross-origin redirects to public hosts (e.g. HTTPS CDNs)
-/// while blocking private/loopback/LAN hosts, non-HTTP(S) schemes, redirect loops,
-/// and HTTPS-to-HTTP downgrades.
-pub(crate) fn evaluate_public_redirect(previous: &[Url], dest: &Url) -> Result<(), &'static str> {
+/// Evaluates redirects for untrusted public internet fetches (IPTV M3U/EPG feeds,
+/// server-supplied OpenSubtitles download links): allows cross-origin redirects to public
+/// hosts (e.g. HTTPS CDNs) while blocking private/loopback/LAN hosts, non-HTTP(S) schemes,
+/// redirect loops, and HTTPS-to-HTTP downgrades regardless of origin.
+pub(crate) fn evaluate_strict_public_redirect(
+    previous: &[Url],
+    dest: &Url,
+) -> Result<(), &'static str> {
     if previous.len() >= 5 {
         return Err("Too many HTTP redirects");
     }
@@ -459,45 +462,47 @@ pub(crate) fn evaluate_public_redirect(previous: &[Url], dest: &Url) -> Result<(
         return Err("Blocked redirect: HTTPS-to-HTTP scheme downgrade");
     }
     if is_private_or_loopback_host(dest) || should_bypass_proxy(dest) {
-        return Err("Blocked SSRF redirect to private or loopback address");
+        return Err("Blocked SSRF redirect to private, loopback, or LAN-only address");
     }
     Ok(())
 }
 
-pub fn public_redirect_policy() -> reqwest::redirect::Policy {
+/// Strict public-only redirect policy for untrusted remote URLs (e.g. IPTV feeds and
+/// server-supplied OpenSubtitles download links). Blocks every redirect hop to private,
+/// loopback, link-local, or LAN-only destinations regardless of origin.
+pub fn strict_public_redirect_policy() -> reqwest::redirect::Policy {
     reqwest::redirect::Policy::custom(|attempt| {
-        match evaluate_public_redirect(attempt.previous(), attempt.url()) {
+        match evaluate_strict_public_redirect(attempt.previous(), attempt.url()) {
             Ok(()) => attempt.follow(),
             Err(reason) => attempt.error(reason),
         }
     })
 }
 
-fn has_proxy_env() -> bool {
-    [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-}
-
-pub fn format_http_status_err(prefix: &str, status: reqwest::StatusCode) -> String {
-    if (status.as_u16() == 502 || status.as_u16() == 407) && has_proxy_env() {
-        format!("{prefix} HTTP {status}（检测到系统代理，请检查代理状态或 NO_PROXY 绕过设置）")
-    } else {
-        format!("{prefix} HTTP {status}")
+/// Validates an untrusted remote URL before issuing a public-only HTTP request.
+/// Rejects non-HTTP(S) schemes, missing hosts, private/loopback/link-local/CGNAT/ULA/NAT64
+/// addresses, and LAN-only domains.
+pub fn validate_public_fetch_url(url: &str) -> Result<Url, String> {
+    let parsed = Url::parse(url.trim()).map_err(|e| format!("无效远程 URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(format!(
+            "已拦截不支持的协议 '{}'（仅允许 http / https）",
+            parsed.scheme()
+        ));
     }
+    if parsed.host().is_none()
+        || is_private_or_loopback_host(&parsed)
+        || should_bypass_proxy(&parsed)
+    {
+        return Err("已拦截 SSRF：拒绝访问本机回环、内网保留或局域网地址".into());
+    }
+    Ok(parsed)
 }
 
-/// Hardened HTTP client for public internet fetches (OpenSubtitles file downloads,
-/// IPTV M3U/EPG feeds): ignores system HTTP(S)/ALL_PROXY so proxies cannot bypass
-/// connect-time DNS IP validation, enforces `SsrfSafeDnsResolver`, and allows
-/// cross-origin public CDN redirects while blocking private hops & HTTPS downgrades.
+/// Hardened public-only HTTP client for untrusted server-supplied or user-supplied public URLs
+/// (OpenSubtitles file downloads, IPTV M3U/EPG feeds). Ignores system HTTP(S)/ALL_PROXY so
+/// proxies cannot bypass connect-time DNS IP validation, enforces `SsrfSafeDnsResolver`, and
+/// applies `strict_public_redirect_policy()`.
 pub fn public_fetch_client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
@@ -506,7 +511,7 @@ pub fn public_fetch_client() -> &'static reqwest::Client {
             .timeout(Duration::from_secs(12))
             .pool_max_idle_per_host(4)
             .dns_resolver(Arc::new(SsrfSafeDnsResolver))
-            .redirect(public_redirect_policy())
+            .redirect(strict_public_redirect_policy())
             .user_agent(concat!("LumaCinema/", env!("CARGO_PKG_VERSION")))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -529,6 +534,26 @@ pub fn public_api_client() -> &'static reqwest::Client {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+fn has_proxy_env() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
+}
+
+pub fn format_http_status_err(prefix: &str, status: reqwest::StatusCode) -> String {
+    if (status.as_u16() == 502 || status.as_u16() == 407) && has_proxy_env() {
+        format!("{prefix} HTTP {status}（检测到系统代理，请检查代理状态或 NO_PROXY 绕过设置）")
+    } else {
+        format!("{prefix} HTTP {status}")
+    }
 }
 
 pub fn shared_client() -> &'static reqwest::Client {
@@ -973,20 +998,20 @@ mod tests {
         ] {
             let dest = Url::parse(allowed).unwrap();
             assert!(
-                evaluate_public_redirect(std::slice::from_ref(&origin), &dest).is_ok(),
+                evaluate_strict_public_redirect(std::slice::from_ref(&origin), &dest).is_ok(),
                 "Expected public HTTPS CDN redirect to {allowed} to be allowed"
             );
         }
 
         // HTTPS-to-HTTP downgrade must be blocked (direct or after a prior HTTPS hop)
         let http_dest = Url::parse("http://cdn.opensubtitles.org/files/sub.srt").unwrap();
-        let err = evaluate_public_redirect(std::slice::from_ref(&origin), &http_dest)
+        let err = evaluate_strict_public_redirect(std::slice::from_ref(&origin), &http_dest)
             .expect_err("HTTPS-to-HTTP downgrade must be rejected");
         assert!(err.contains("downgrade"), "Got: {err}");
 
         let http_start = Url::parse("http://public.example.com/start").unwrap();
         let https_hop = Url::parse("https://cdn.example.com/hop").unwrap();
-        let err_chain = evaluate_public_redirect(&[http_start, https_hop], &http_dest)
+        let err_chain = evaluate_strict_public_redirect(&[http_start, https_hop], &http_dest)
             .expect_err("Multi-hop HTTPS-to-HTTP downgrade must be rejected");
         assert!(err_chain.contains("downgrade"), "Got: {err_chain}");
 
@@ -1007,7 +1032,7 @@ mod tests {
             "https://intranet/file.srt",
         ] {
             let dest = Url::parse(blocked).unwrap();
-            let err = evaluate_public_redirect(std::slice::from_ref(&origin), &dest)
+            let err = evaluate_strict_public_redirect(std::slice::from_ref(&origin), &dest)
                 .expect_err(&format!("Private/LAN redirect must be rejected: {blocked}"));
             assert!(
                 err.contains("SSRF"),
@@ -1017,7 +1042,9 @@ mod tests {
 
         // Non-HTTP(S) schemes must be rejected
         let file_dest = Url::parse("file:///etc/passwd").unwrap();
-        assert!(evaluate_public_redirect(std::slice::from_ref(&origin), &file_dest).is_err());
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&origin), &file_dest).is_err()
+        );
     }
 
     #[tokio::test]
@@ -1048,7 +1075,7 @@ mod tests {
         );
         assert_eq!(canary_hits.load(Ordering::SeqCst), 0);
 
-        // Verify public_redirect_policy allows a cross-origin redirect to a second public host
+        // Verify strict_public_redirect_policy allows a cross-origin redirect to a second public host
         struct MockTwoPublicHostsResolver;
         impl reqwest::dns::Resolve for MockTwoPublicHostsResolver {
             fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
@@ -1100,7 +1127,7 @@ mod tests {
         let test_client = reqwest::Client::builder()
             .no_proxy()
             .dns_resolver(Arc::new(MockTwoPublicHostsResolver))
-            .redirect(public_redirect_policy())
+            .redirect(strict_public_redirect_policy())
             .build()
             .unwrap();
         let resp = test_client
@@ -1115,5 +1142,86 @@ mod tests {
         origin_srv.await.unwrap();
         cdn_srv.await.unwrap();
         canary_srv.abort();
+    }
+
+    #[test]
+    fn validate_public_fetch_url_blocks_private_loopback_and_lan_only_targets() {
+        for blocked in [
+            "http://127.0.0.1/file",
+            "http://[::1]/file",
+            "http://localhost/file",
+            "http://10.0.0.1/file",
+            "http://172.16.0.1/file",
+            "http://192.168.1.1/file",
+            "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/file",
+            "http://[fc00::1]/file",
+            "http://[fe80::1]/file",
+            "http://[64:ff9b::127.0.0.1]/file",
+            "http://nas.local/file",
+            "http://service.internal/file",
+            "http://router.home.arpa/file",
+            "http://media.lan/file",
+            "http://box.localdomain/file",
+            "http://intranet/file",
+            "file:///etc/passwd",
+            "ftp://example.com/file",
+        ] {
+            assert!(
+                validate_public_fetch_url(blocked).is_err(),
+                "Expected validate_public_fetch_url to reject '{blocked}'"
+            );
+        }
+
+        for allowed in [
+            "https://www.opensubtitles.com/download/12345/movie.srt",
+            "http://93.184.216.34/playlist.m3u",
+        ] {
+            assert!(
+                validate_public_fetch_url(allowed).is_ok(),
+                "Expected validate_public_fetch_url to allow '{allowed}'"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_public_redirect_policy_blocks_private_and_lan_targets_regardless_of_origin() {
+        let public_origin = Url::parse("https://www.opensubtitles.com/download/1").unwrap();
+        let private_origin = Url::parse("http://127.0.0.1:8080/origin").unwrap();
+
+        // Cross-origin public-to-public HTTPS redirect is allowed for public downloads.
+        let public_cdn = Url::parse("https://dl.opensubtitles.org/files/1.srt").unwrap();
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&public_origin), &public_cdn)
+                .is_ok()
+        );
+
+        // HTTPS-to-HTTP downgrade is blocked.
+        let downgrade = Url::parse("http://dl.opensubtitles.org/files/1.srt").unwrap();
+        assert!(
+            evaluate_strict_public_redirect(std::slice::from_ref(&public_origin), &downgrade)
+                .is_err()
+        );
+
+        // Private, loopback, and LAN-only redirect destinations are blocked regardless of origin.
+        for origin in [&public_origin, &private_origin] {
+            for blocked in [
+                "http://127.0.0.1/admin",
+                "https://[::1]/admin",
+                "https://10.0.0.1/internal",
+                "https://192.168.1.1/nas",
+                "https://169.254.169.254/latest/meta-data",
+                "https://nas.local/secret",
+                "https://media.lan/secret",
+                "https://intranet/secret",
+                "file:///etc/passwd",
+            ] {
+                let dest = Url::parse(blocked).unwrap();
+                assert!(
+                    evaluate_strict_public_redirect(std::slice::from_ref(origin), &dest).is_err(),
+                    "Expected strict_public_redirect_policy to block {origin} -> {blocked}"
+                );
+            }
+        }
     }
 }

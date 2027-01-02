@@ -19,6 +19,7 @@ use crate::media_io::BoxFuture;
 use crate::providers::{
     client_for_url, format_http_status_err, format_reqwest_error, is_private_or_loopback_host,
     jellyfin_emby, public_api_client, public_fetch_client, read_body_bounded, should_bypass_proxy,
+    validate_public_fetch_url,
 };
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -564,6 +565,8 @@ pub struct OpenSubtitlesProvider {
     pub base_url: String,
     pub api_key: Option<String>,
     allow_local_fixture: bool,
+    #[cfg(test)]
+    download_client_override: Option<reqwest::Client>,
 }
 
 impl OpenSubtitlesProvider {
@@ -584,6 +587,8 @@ impl OpenSubtitlesProvider {
             base_url: base,
             api_key: key,
             allow_local_fixture: false,
+            #[cfg(test)]
+            download_client_override: None,
         }
     }
 
@@ -592,6 +597,12 @@ impl OpenSubtitlesProvider {
         let mut prov = Self::new(Some(base_url), api_key);
         prov.allow_local_fixture = true;
         prov
+    }
+
+    #[cfg(test)]
+    fn with_download_client(mut self, client: reqwest::Client) -> Self {
+        self.download_client_override = Some(client);
+        self
     }
 
     fn api_client_for_endpoint(&self, endpoint: &str) -> Result<&'static reqwest::Client, String> {
@@ -637,21 +648,6 @@ pub fn validate_opensubtitles_base_url(raw_url: &str) -> Result<Url, String> {
         return Err("已拦截 SSRF：OpenSubtitles 服务地址禁止指向回环或内网地址".into());
     }
     Ok(parsed)
-}
-
-fn validate_opensubtitles_download_url(raw_link: &str) -> Result<Url, String> {
-    let parsed_link =
-        Url::parse(raw_link).map_err(|_| "OpenSubtitles 返回的下载链接格式无效".to_string())?;
-    if !matches!(parsed_link.scheme(), "http" | "https") {
-        return Err("已拦截非 HTTP(S) 字幕下载协议".into());
-    }
-    if parsed_link.host().is_none()
-        || is_private_or_loopback_host(&parsed_link)
-        || should_bypass_proxy(&parsed_link)
-    {
-        return Err("已拦截 SSRF：拒绝从内网或回环地址下载字幕".into());
-    }
-    Ok(parsed_link)
 }
 
 impl SubtitleProvider for OpenSubtitlesProvider {
@@ -965,11 +961,18 @@ impl SubtitleProvider for OpenSubtitlesProvider {
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| "OpenSubtitles 未返回有效下载链接".to_string())?;
 
-            let parsed_link = validate_opensubtitles_download_url(download_link)?;
+            let parsed_link = validate_public_fetch_url(download_link)?;
 
             // Route untrusted OpenSubtitles download links strictly through public_fetch_client()
-            // so .no_proxy() + SsrfSafeDnsResolver + public_redirect_policy (allowing public HTTPS
-            // CDN redirects while blocking private hops & HTTPS-to-HTTP downgrades) are always enforced.
+            // so .no_proxy() + SsrfSafeDnsResolver + strict_public_redirect_policy (allowing public
+            // HTTPS CDN redirects while blocking private hops & HTTPS-to-HTTP downgrades) are always
+            // enforced, and never forward the OpenSubtitles Api-Key header on the secondary download GET.
+            #[cfg(test)]
+            let dl_client = self
+                .download_client_override
+                .as_ref()
+                .unwrap_or_else(|| public_fetch_client());
+            #[cfg(not(test))]
             let dl_client = public_fetch_client();
             let file_resp = dl_client
                 .get(parsed_link)
@@ -1338,7 +1341,7 @@ mod tests {
         assert!(!setup_out.setup_message.is_empty());
         assert!(setup_out.candidates.is_empty());
 
-        // 2. Fixture-backed OpenSubtitles search + 2-step download SSRF guard
+        // 2. Fixture-backed OpenSubtitles ranked search + 2-step public download via test seam
         let api_key = "OS_SECRET_API_KEY_12345";
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1347,7 +1350,7 @@ mod tests {
         let file_hits_c = file_hits.clone();
 
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 if let Ok((mut sock, _)) = listener.accept().await {
                     let mut buf = [0u8; 4096];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -1362,9 +1365,14 @@ mod tests {
                     } else if first_line.starts_with("POST /api/v1/download") {
                         assert!(req.contains(&expected_key), "Missing Api-Key header");
                         format!(
-                            r#"{{"link":"http://127.0.0.1:{port}/files/br2049_hash.ass","file_name":"br2049_hash.ass"}}"#
+                            r#"{{"link":"http://cdn.opensubtitles.test:{port}/files/br2049_hash.ass","file_name":"br2049_hash.ass"}}"#
                         )
                     } else if first_line.starts_with("GET /files/br2049_hash.ass") {
+                        assert!(
+                            !req.contains(&expected_key)
+                                && !req.to_ascii_lowercase().contains("api-key"),
+                            "Secondary subtitle download MUST NOT forward Api-Key header: {req}"
+                        );
                         file_hits_c.fetch_add(1, Ordering::SeqCst);
                         "[Script Info]\nTitle: Blade Runner 2049\n".to_string()
                     } else {
@@ -1380,10 +1388,37 @@ mod tests {
             }
         });
 
+        struct MockPublicCdnResolver;
+        impl reqwest::dns::Resolve for MockPublicCdnResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    if host == "cdn.opensubtitles.test" {
+                        let iter: reqwest::dns::Addrs =
+                            Box::new(std::iter::once(SocketAddr::from(([127, 0, 0, 1], 0))));
+                        return Ok(iter);
+                    }
+                    Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        format!("Unexpected host in fixture resolver: {host}"),
+                    ))
+                        as Box<dyn std::error::Error + Send + Sync>)
+                })
+            }
+        }
+
+        let test_dl_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MockPublicCdnResolver))
+            .redirect(crate::providers::strict_public_redirect_policy())
+            .build()
+            .unwrap();
+
         let provider = OpenSubtitlesProvider::new_local_fixture(
             format!("http://127.0.0.1:{port}"),
             Some(api_key.to_string()),
-        );
+        )
+        .with_download_client(test_dl_client);
         let outcome = provider
             .search(&SubtitleSearchRequest {
                 query: "Blade Runner 2049".into(),
@@ -1408,8 +1443,7 @@ mod tests {
             "API key leaked into OpenSubtitles search response!"
         );
 
-        // Loopback download links returned by /api/v1/download must be blocked before connect.
-        let dl_err = provider
+        let (bytes, suggested_name, ext) = provider
             .download_bytes(&SubtitleDownloadRequest {
                 provider: "opensubtitles".into(),
                 subtitle_id: "2002".into(),
@@ -1419,20 +1453,11 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect_err("Loopback OpenSubtitles download link must be rejected");
-        assert!(
-            dl_err.contains("SSRF"),
-            "Expected SSRF error on loopback download link, got: {dl_err}"
-        );
-        assert!(
-            !dl_err.contains(api_key),
-            "API key leaked into download error: {dl_err}"
-        );
-        assert_eq!(
-            file_hits.load(Ordering::SeqCst),
-            0,
-            "Loopback subtitle download target must receive 0 hits"
-        );
+            .expect("Ranked public OpenSubtitles download should succeed via test seam");
+        assert_eq!(suggested_name, "br2049_hash.ass");
+        assert_eq!(ext, "ass");
+        assert!(String::from_utf8_lossy(&bytes).contains("Blade Runner 2049"));
+        assert_eq!(file_hits.load(Ordering::SeqCst), 1);
 
         srv.await.unwrap();
     }
@@ -1451,6 +1476,8 @@ mod tests {
             "http://media.lan/sub.srt",
             "http://intranet/sub.srt",
             "http://169.254.169.254/latest/meta-data",
+            "http://100.64.0.1/sub.srt",
+            "http://[fc00::1]/sub.srt",
             "http://[fe80::1]/sub.srt",
             "http://[64:ff9b::127.0.0.1]/sub.srt",
             "http://[64:ff9b:1::1]/sub.srt",
@@ -1458,8 +1485,8 @@ mod tests {
             "ftp://example.com/sub.srt",
         ] {
             assert!(
-                validate_opensubtitles_download_url(blocked).is_err(),
-                "Expected validate_opensubtitles_download_url to reject '{blocked}'"
+                validate_public_fetch_url(blocked).is_err(),
+                "Expected validate_public_fetch_url to reject '{blocked}'"
             );
         }
 
@@ -1468,8 +1495,8 @@ mod tests {
             "https://dl.opensubtitles.org/en/download/sub/98765",
         ] {
             assert!(
-                validate_opensubtitles_download_url(allowed).is_ok(),
-                "Expected validate_opensubtitles_download_url to allow '{allowed}'"
+                validate_public_fetch_url(allowed).is_ok(),
+                "Expected validate_public_fetch_url to allow '{allowed}'"
             );
         }
     }
@@ -1491,9 +1518,12 @@ mod tests {
 
         let malicious_links = vec![
             format!("http://127.0.0.1:{canary_port}/canary.srt"),
+            "http://[::1]/loopback.srt".to_string(),
+            "http://localhost/local.srt".to_string(),
             "http://10.0.0.1/internal.srt".to_string(),
-            "http://192.168.1.50/nas.srt".to_string(),
+            "http://192.168.1.1/nas.srt".to_string(),
             "http://printer.local/secret.srt".to_string(),
+            "http://intranet/secret.srt".to_string(),
             "http://169.254.169.254/latest/meta-data".to_string(),
             "http://[64:ff9b::127.0.0.1]/nat64.srt".to_string(),
         ];
@@ -1626,6 +1656,139 @@ mod tests {
             0,
             "Production OpenSubtitlesProvider must never contact loopback base_url"
         );
+        canary_srv.abort();
+    }
+
+    #[tokio::test]
+    async fn opensubtitles_download_bytes_blocks_redirect_and_dns_rebinding_to_private_ip() {
+        struct MockRebindAndRedirectResolver;
+        impl reqwest::dns::Resolve for MockRebindAndRedirectResolver {
+            fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+                let host = name.as_str().to_string();
+                Box::pin(async move {
+                    if host == "cdn.opensubtitles.test" {
+                        let iter: reqwest::dns::Addrs =
+                            Box::new(std::iter::once(SocketAddr::from(([127, 0, 0, 1], 0))));
+                        return Ok(iter);
+                    }
+                    // Any other host (e.g. rebind.opensubtitles.test) simulates resolving to
+                    // 127.0.0.1 and is validated via validate_public_resolved_addrs just like
+                    // SsrfSafeDnsResolver.
+                    let simulated = [SocketAddr::from(([127, 0, 0, 1], 0))];
+                    validate_public_resolved_addrs(&host, &simulated).map_err(|msg| {
+                        Box::new(std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            msg,
+                        )) as Box<dyn std::error::Error + Send + Sync>
+                    })?;
+                    let iter: reqwest::dns::Addrs = Box::new(simulated.into_iter());
+                    Ok(iter)
+                })
+            }
+        }
+
+        let canary = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let canary_port = canary.local_addr().unwrap().port();
+        let canary_hits = Arc::new(AtomicUsize::new(0));
+        let hits_c = canary_hits.clone();
+        let canary_srv = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = canary.accept().await {
+                hits_c.fetch_add(1, Ordering::SeqCst);
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+                    .await;
+            }
+        });
+
+        let redirect_origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let redirect_port = redirect_origin.local_addr().unwrap().port();
+        let redirect_srv = tokio::spawn(async move {
+            let locations = [
+                format!("http://127.0.0.1:{canary_port}/ssrf-hop"),
+                "http://intranet/ssrf-lan-hop".to_string(),
+            ];
+            for loc in locations {
+                if let Ok((mut sock, _)) = redirect_origin.accept().await {
+                    let mut buf = [0u8; 2048];
+                    let _ = sock.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let links = vec![
+            format!("http://cdn.opensubtitles.test:{redirect_port}/redirect-loopback"),
+            format!("http://cdn.opensubtitles.test:{redirect_port}/redirect-lan"),
+            format!("http://rebind.opensubtitles.test:{canary_port}/rebind.srt"),
+        ];
+
+        let api_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let links_c = links.clone();
+        let api_srv = tokio::spawn(async move {
+            for link in links_c {
+                if let Ok((mut sock, _)) = api_listener.accept().await {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let body = format!(r#"{{"link":"{link}","file_name":"rebind.srt"}}"#);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            }
+        });
+
+        let dl_client = reqwest::Client::builder()
+            .no_proxy()
+            .dns_resolver(Arc::new(MockRebindAndRedirectResolver))
+            .redirect(crate::providers::strict_public_redirect_policy())
+            .build()
+            .unwrap();
+
+        let api_key = "OS_REBIND_SECRET_KEY_777";
+        let provider = OpenSubtitlesProvider::new_local_fixture(
+            format!("http://127.0.0.1:{api_port}"),
+            Some(api_key.to_string()),
+        )
+        .with_download_client(dl_client);
+
+        for link in &links {
+            let err = provider
+                .download_bytes(&SubtitleDownloadRequest {
+                    provider: "opensubtitles".into(),
+                    subtitle_id: "77".into(),
+                    filename: "rebind.srt".into(),
+                    format: "srt".into(),
+                    language: "en".into(),
+                    ..Default::default()
+                })
+                .await
+                .expect_err(&format!(
+                    "Expected redirect/rebind SSRF rejection for '{link}'"
+                ));
+            assert!(
+                err.contains("SSRF"),
+                "Expected SSRF error for '{link}', got: {err}"
+            );
+            assert!(
+                !err.contains(api_key),
+                "API key leaked into error for '{link}': {err}"
+            );
+        }
+
+        assert_eq!(
+            canary_hits.load(Ordering::SeqCst),
+            0,
+            "Canary listener must receive 0 connections on redirect or DNS rebinding"
+        );
+        api_srv.await.unwrap();
+        redirect_srv.await.unwrap();
         canary_srv.abort();
     }
 }
