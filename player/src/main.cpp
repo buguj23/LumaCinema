@@ -25,6 +25,7 @@
 #include <QElapsedTimer>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QMetaObject>
 #include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlError>
@@ -35,6 +36,7 @@
 #include <algorithm>
 #include <clocale>
 #include <memory>
+#include <mutex>
 #include <thread>
 
 extern void qml_register_types_LumaCinema();
@@ -145,6 +147,9 @@ void connectMpris2ToPlayer(luma::Mpris2Adapter &mpris,
                      });
 
     auto syncMprisState = [&mpris, &player]() {
+        if (player.hasMedia() && !mpris.isRegistered()) {
+            mpris.registerOnSessionBus();
+        }
         mpris.updateState(snapshotMprisPlaybackState(player));
     };
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged, &mpris, syncMprisState);
@@ -212,12 +217,12 @@ int main(int argc, char *argv[]) {
         instanceGuard.startPrimary();
     }
 
-    // Unified Runtime Environment Capability Probe (zero distro/DE hardcoding!)
-    const luma::EnvironmentCapabilities envCaps = luma::CapabilityProbe::probeEnvironment();
+    // Unified Runtime Environment Capability Probe (fast local checks only pre-paint;
+    // D-Bus portal & colord probes run asynchronously after first paint).
+    luma::EnvironmentCapabilities envCaps = luma::CapabilityProbe::probeEnvironment(QString(), false);
 
     // CRITICAL LIFETIME ORDER (LOG-01): declare `hub` BEFORE `player` so ~MpvPlayerController() flushes cleanly.
     luma::PortalAdapter portalAdapter(&app);
-    portalAdapter.seedFromCapabilities(envCaps.portals);
 
     luma::WaylandNativeBridge waylandBridge(nullptr);
     std::unique_ptr<luma::IDisplayAdapter> fallbackDisplayAdapter;
@@ -303,11 +308,88 @@ int main(int argc, char *argv[]) {
     QObject::connect(&player, &luma::MpvPlayerController::playbackStateChanged,
                      &ticketAudio, stopTicketAudioOnMoviePlay);
 
-    // Owned in main() after QGuiApplication so it is always stopped and joined before Qt teardown.
+    // Owned in main() after QGuiApplication so they are always stopped and joined before Qt teardown.
     std::jthread hubAutoStartThread;
+    std::jthread portalProbeThread;
 
-    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &idleInhibit, &hubAutoStartThread, selfTestMode]() {
+    struct DeferredPortalProbeState {
+        std::mutex mutex;
+        bool completed = false;
+        bool applied = false;
+        luma::PortalCapabilities result;
+    };
+    auto portalProbeState = std::make_shared<DeferredPortalProbeState>();
+    bool postPaintDeferredStarted = false;
+
+    auto applyProbedPortals = [&envCaps, &portalAdapter, &idleInhibit, &player, portalProbeState]() {
+        luma::PortalCapabilities caps;
+        {
+            std::lock_guard<std::mutex> lock(portalProbeState->mutex);
+            if (!portalProbeState->completed || portalProbeState->applied) {
+                return;
+            }
+            caps = portalProbeState->result;
+            portalProbeState->applied = true;
+        }
+        envCaps.portals = caps;
+        portalAdapter.seedFromCapabilities(caps);
+        idleInhibit.updatePortalCapabilities(caps);
+        player.setEnvironmentCapabilities(envCaps);
+    };
+
+    auto startPostPaintDeferredInit = [&app, &mpris, &portalProbeThread, portalProbeState, applyProbedPortals, &postPaintDeferredStarted]() {
+        if (postPaintDeferredStarted) {
+            return;
+        }
+        postPaintDeferredStarted = true;
+        mpris.registerOnSessionBus();
+        portalProbeThread = std::jthread([&app, portalProbeState, applyProbedPortals](std::stop_token stopToken) {
+            const luma::PortalCapabilities probed = luma::CapabilityProbe::probePortalsFast(150, stopToken);
+            if (stopToken.stop_requested()) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lock(portalProbeState->mutex);
+                portalProbeState->result = probed;
+                portalProbeState->completed = true;
+            }
+            QMetaObject::invokeMethod(&app, [applyProbedPortals]() {
+                applyProbedPortals();
+            }, Qt::QueuedConnection);
+        });
+    };
+
+    auto ensurePortalsResolvedForReport = [&portalProbeThread, &portalAdapter, &mpris, portalProbeState, applyProbedPortals, &postPaintDeferredStarted]() {
+        postPaintDeferredStarted = true;
+        mpris.registerOnSessionBus();
+        bool alreadyApplied = false;
+        {
+            std::lock_guard<std::mutex> lock(portalProbeState->mutex);
+            alreadyApplied = portalProbeState->applied;
+        }
+        if (!alreadyApplied) {
+            if (portalProbeThread.joinable()) {
+                portalProbeThread.join();
+            }
+            bool needsSyncProbe = false;
+            {
+                std::lock_guard<std::mutex> lock(portalProbeState->mutex);
+                needsSyncProbe = !portalProbeState->completed;
+            }
+            if (needsSyncProbe) {
+                const luma::PortalCapabilities probed = luma::CapabilityProbe::probePortalsFast(150);
+                std::lock_guard<std::mutex> lock(portalProbeState->mutex);
+                portalProbeState->result = probed;
+                portalProbeState->completed = true;
+            }
+            applyProbedPortals();
+        }
+        portalAdapter.ensureProbed(150);
+    };
+
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &app, [&player, &hub, &ticketAudio, &vulkan, &idleInhibit, &hubAutoStartThread, &portalProbeThread, selfTestMode]() {
         hubAutoStartThread.request_stop();
+        portalProbeThread.request_stop();
         idleInhibit.setInhibitRequested(false);
         vulkan.shutdownWorker();
         ticketAudio.stop();
@@ -379,10 +461,18 @@ int main(int argc, char *argv[]) {
                                  startupLatencyLatch.latchOnce(startupTimer.elapsed());
                              },
                              Qt::DirectConnection);
+            QObject::connect(win, &QQuickWindow::frameSwapped, &app,
+                             [startPostPaintDeferredInit]() {
+                                 startPostPaintDeferredInit();
+                             },
+                             static_cast<Qt::ConnectionType>(Qt::QueuedConnection | Qt::SingleShotConnection));
 
             // LNX-19: Main.qml starts with visible: false so QQuickWindow::setGraphicsConfiguration()
             // and all window bridges are installed strictly BEFORE the first show() call.
             win->show();
+            QTimer::singleShot(250, &app, [startPostPaintDeferredInit]() {
+                startPostPaintDeferredInit();
+            });
             if (!cli.selfTestMode) {
                 hubAutoStartThread = luma::maybeAutoStartHub(hub.socketPath());
             }
@@ -398,6 +488,7 @@ int main(int argc, char *argv[]) {
         if (firstFrameMs < 0) firstFrameMs = startupTimer.elapsed();
     });
     auto buildFullReport = [&]() -> luma::PipelineDiagnosticReport {
+        ensurePortalsResolvedForReport();
         vulkan.ensureInitialized();
         vulkan.waitForPendingProbes();
         const QJsonObject desktopObj = mpris.toDesktopJson(&idleInhibit, &portalAdapter, -1);

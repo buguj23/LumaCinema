@@ -491,9 +491,30 @@ bool CapabilityProbe::isNonZeroUuid(const QByteArray &uuid) {
 }
 
 PortalCapabilities CapabilityProbe::probePortalsFast(int timeoutMs) {
+    return probePortalsFast(timeoutMs, std::stop_token{});
+}
+
+PortalCapabilities CapabilityProbe::probePortalsFast(int timeoutMs, const std::stop_token &stopToken) {
+    if (stopToken.stop_requested()) {
+        return {};
+    }
+    return probePortalsOnConnections(
+        QDBusConnection::sessionBus(),
+        QDBusConnection::systemBus(),
+        timeoutMs,
+        stopToken);
+}
+
+PortalCapabilities CapabilityProbe::probePortalsOnConnections(const QDBusConnection &sessionBus,
+                                                              const QDBusConnection &systemBus,
+                                                              int timeoutMs,
+                                                              const std::stop_token &stopToken) {
     PortalCapabilities caps;
-    QDBusConnection sessionBus = QDBusConnection::sessionBus();
-    if (sessionBus.isConnected()) {
+    if (stopToken.stop_requested()) {
+        return caps;
+    }
+    QDBusConnection session = sessionBus;
+    if (session.isConnected()) {
         caps.sessionDbusAvailable = true;
         QDBusMessage hasOwner = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.DBus"),
@@ -501,28 +522,39 @@ PortalCapabilities CapabilityProbe::probePortalsFast(int timeoutMs) {
             QStringLiteral("org.freedesktop.DBus"),
             QStringLiteral("NameHasOwner"));
         hasOwner << QStringLiteral("org.freedesktop.portal.Desktop");
-        const QDBusMessage ownerReply = sessionBus.call(hasOwner, QDBus::Block, timeoutMs);
+        const QDBusMessage ownerReply = session.call(hasOwner, QDBus::Block, timeoutMs);
         if (ownerReply.type() == QDBusMessage::ReplyMessage && !ownerReply.arguments().isEmpty()
             && ownerReply.arguments().first().toBool()) {
             caps.desktopPortalAvailable = true;
-            caps.inhibitVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.Inhibit"), timeoutMs);
-            caps.openUriVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.OpenURI"), timeoutMs);
-            caps.fileChooserVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.FileChooser"), timeoutMs);
-            caps.backgroundVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.Background"), timeoutMs);
-            caps.globalShortcutsVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.GlobalShortcuts"), timeoutMs);
-            caps.secretVersion = queryPortalInterfaceVersion(sessionBus, QStringLiteral("org.freedesktop.portal.Secret"), timeoutMs);
+            if (!stopToken.stop_requested()) {
+                caps.inhibitVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.Inhibit"), timeoutMs);
+            }
+            if (!stopToken.stop_requested()) {
+                caps.openUriVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.OpenURI"), timeoutMs);
+            }
+            if (!stopToken.stop_requested()) {
+                caps.fileChooserVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.FileChooser"), timeoutMs);
+            }
+            if (!stopToken.stop_requested()) {
+                caps.backgroundVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.Background"), timeoutMs);
+            }
+            if (!stopToken.stop_requested()) {
+                caps.globalShortcutsVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.GlobalShortcuts"), timeoutMs);
+            }
+            if (!stopToken.stop_requested()) {
+                caps.secretVersion = queryPortalInterfaceVersion(session, QStringLiteral("org.freedesktop.portal.Secret"), timeoutMs);
+            }
         }
     }
 
-    QDBusConnection sysBus = QDBusConnection::systemBus();
-    if (sysBus.isConnected()) {
+    if (!stopToken.stop_requested() && systemBus.isConnected()) {
         QDBusMessage hasColord = QDBusMessage::createMethodCall(
             QStringLiteral("org.freedesktop.DBus"),
             QStringLiteral("/org/freedesktop/DBus"),
             QStringLiteral("org.freedesktop.DBus"),
             QStringLiteral("NameHasOwner"));
         hasColord << QStringLiteral("org.freedesktop.ColorManager");
-        const QDBusMessage colordReply = sysBus.call(hasColord, QDBus::Block, timeoutMs);
+        const QDBusMessage colordReply = systemBus.call(hasColord, QDBus::Block, timeoutMs);
         if (colordReply.type() == QDBusMessage::ReplyMessage && !colordReply.arguments().isEmpty()) {
             caps.colordAvailable = colordReply.arguments().first().toBool();
         }

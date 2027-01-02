@@ -70,7 +70,14 @@ public:
 
     // Probes and caches available portal interface versions (bounded non-hanging D-Bus calls).
     PortalVersionInfo probeVersions(int timeoutMs = 250);
-    // Seeds cached portal versions from shared CapabilityProbe::probeEnvironment() (avoids double D-Bus probe).
+    // Resolves portal versions synchronously if called before post-paint async seeding completes.
+    const PortalVersionInfo &ensureProbed(int timeoutMs = 150) {
+        if (!m_probed) {
+            probeVersions(timeoutMs);
+        }
+        return m_versions;
+    }
+    // Seeds cached portal versions from shared CapabilityProbe::probeEnvironment() or async post-paint probe.
     void seedFromCapabilities(const PortalCapabilities &caps) {
         m_versions.busConnected = caps.sessionDbusAvailable;
         m_versions.portalServiceAvailable = caps.desktopPortalAvailable;
@@ -81,6 +88,7 @@ public:
         m_versions.fileChooserVersion = caps.fileChooserVersion;
         m_versions.secretVersion = caps.secretVersion;
         m_probed = true;
+        emit versionsProbed(m_versions);
     }
     const PortalVersionInfo &versions() const { return m_versions; }
     bool isProbed() const { return m_probed; }

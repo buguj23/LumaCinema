@@ -50,6 +50,23 @@ void IdleInhibitCoordinator::configure(const IdleEnvironmentFlags &env,
     }
 }
 
+void IdleInhibitCoordinator::updatePortalCapabilities(const PortalCapabilities &portals) {
+    m_env.hasSessionDbus = portals.sessionDbusAvailable;
+    m_env.hasPortalInhibit = portals.inhibitVersion > 0;
+
+    if (!m_wantInhibit || !m_env.hasPortalInhibit) {
+        return;
+    }
+    // ADR-001: Never stack a second backend when Wayland or Portal inhibit is already active/pending.
+    if (m_waylandActive || m_portalActive || m_portalPending) {
+        return;
+    }
+    if (m_xdgFallbackActive) {
+        stopXdgScreensaverFallback();
+    }
+    tryPortalOrFallback();
+}
+
 int IdleInhibitCoordinator::activeBackendCount() const {
     int count = 0;
     if (m_waylandActive) ++count;
