@@ -151,7 +151,6 @@ pub(super) async fn handle(
     params: &Value,
     db: &LibraryDb,
     thumb_dir: &Path,
-    mcp_info: &McpRuntimeInfo,
 ) -> Option<Value> {
     let result = match method {
         "hub.ping" => {
@@ -161,14 +160,6 @@ pub(super) async fn handle(
                 "itemCount": count,
                 "pendingThumbs": scanner::pending_thumb_count(),
                 "status": "ok"
-            })
-        }
-        "hub.mcp_info" => {
-            json!({
-                "endpoint": mcp_info.endpoint,
-                "tokenPath": mcp_info.token_path,
-                "token": mcp_info.token,
-                "readOnly": mcp_info.read_only.load(Ordering::Acquire)
             })
         }
         "hub.memory_stats" => {
@@ -290,11 +281,6 @@ pub(super) async fn handle(
                             "fieldErrors": []
                         })
                     } else {
-                        let read_only = compiled
-                            .entries
-                            .iter()
-                            .find(|(key, _)| key == "mcp_read_only")
-                            .map(|(_, value)| value == "1");
                         let clear_existing = compiled.mode == crate::config::ImportMode::Replace;
                         let entries = compiled.entries;
                         let db_c = db.clone();
@@ -304,13 +290,6 @@ pub(super) async fn handle(
                         .await
                         {
                             Ok(Ok(())) => {
-                                if clear_existing {
-                                    mcp_info
-                                        .read_only
-                                        .store(read_only.unwrap_or(false), Ordering::Release);
-                                } else if let Some(ro) = read_only {
-                                    mcp_info.read_only.store(ro, Ordering::Release);
-                                }
                                 json!({
                                     "ok": true,
                                     "dryRun": false,
@@ -355,16 +334,9 @@ pub(super) async fn handle(
                     let applied_count = compiled.entries.len();
                     let profile = compiled.profile;
                     let values = compiled.entries;
-                    let read_only = values
-                        .iter()
-                        .find(|(key, _)| key == "mcp_read_only")
-                        .map(|(_, value)| value == "1");
                     let db_c = db.clone();
                     match tokio::task::spawn_blocking(move || db_c.apply_settings(&values)).await {
                         Ok(Ok(())) => {
-                            if let Some(read_only) = read_only {
-                                mcp_info.read_only.store(read_only, Ordering::Release);
-                            }
                             let mut resp = json!({
                                 "ok": true,
                                 "schemaVersion": crate::config::SCHEMA_VERSION,
@@ -421,15 +393,7 @@ pub(super) async fn handle(
                     match tokio::task::spawn_blocking(move || db_c.set_setting(&key_c, &val_c))
                         .await
                     {
-                        Ok(Ok(())) => {
-                            // Persist to DB BEFORE updating in-memory atomic so state never diverges on DB error!
-                            if key == "mcp_read_only" {
-                                mcp_info
-                                    .read_only
-                                    .store(value == "true" || value == "1", Ordering::Release);
-                            }
-                            json!({ "ok": true })
-                        }
+                        Ok(Ok(())) => json!({ "ok": true }),
                         Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                         Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
@@ -672,10 +636,7 @@ pub(super) async fn handle(
         "settings.reset" => {
             let db_c = db.clone();
             match tokio::task::spawn_blocking(move || db_c.reset_settings()).await {
-                Ok(Ok(())) => {
-                    mcp_info.read_only.store(false, Ordering::Release);
-                    json!({ "ok": true })
-                }
+                Ok(Ok(())) => json!({ "ok": true }),
                 Ok(Err(e)) => json!({ "ok": false, "error": e.to_string() }),
                 Err(e) => json!({ "ok": false, "error": e.to_string() }),
             }
