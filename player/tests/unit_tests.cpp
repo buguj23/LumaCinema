@@ -6609,6 +6609,25 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
         DirectHdrLauncher::setMpvProbeFnForTest({});
         DirectHdrLauncher::clearMpvProbeCache();
     }
+
+    // 8. DirectHdrLauncher tracks decoded frames when mpv sends 0-indexed estimated-frame-number and time-pos
+    {
+        DirectHdrLauncher launcher;
+        expect(launcher.estimatedFrameNumber() == 0,
+               "DirectHdrLauncher::estimatedFrameNumber starts at 0");
+        launcher.injectIpcPropertyForTest(14, QStringLiteral("video-params/w"), 1280);
+        launcher.injectIpcPropertyForTest(15, QStringLiteral("video-params/h"), 720);
+        launcher.injectIpcPropertyForTest(20, QStringLiteral("container-fps"), 30.0);
+        launcher.injectIpcPropertyForTest(24, QStringLiteral("estimated-frame-number"), 0);
+        expect(launcher.estimatedFrameNumber() == 1,
+               "DirectHdrLauncher treats 0-indexed mpv estimated-frame-number=0 as 1 decoded frame");
+        launcher.injectIpcPropertyForTest(1, QStringLiteral("time-pos"), 0.5);
+        expect(launcher.estimatedFrameNumber() >= 15,
+               "DirectHdrLauncher advances decoded frame count from time-pos * container-fps");
+        launcher.stop(false);
+        expect(launcher.estimatedFrameNumber() == 0,
+               "DirectHdrLauncher::stop resets estimatedFrameNumber to 0");
+    }
 }
 
 void testMpvIpcTransportLinearReadCursorAndFraming() {

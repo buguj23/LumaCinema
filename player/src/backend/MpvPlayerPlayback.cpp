@@ -230,9 +230,6 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         return;
     }
 
-    ensureInitialized();
-    if (!m_mpv) return;
-
     if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
         resetQueueState();
     }
@@ -286,6 +283,9 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         }
         return;
     }
+
+    ensureInitialized();
+    if (!m_mpv) return;
 
     if (!m_renderContextReady && !m_isAudioOnly) {
         m_session.deferUntilRenderContextReady(req);
@@ -379,6 +379,7 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
 }
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume, std::optional<bool> paused) {
+    ensureInitialized();
     if (!m_mpv) return;
     const bool isRemote = req.target.contains(QStringLiteral("://"));
     CacheBudgetRequest cacheReq;

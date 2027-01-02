@@ -209,6 +209,12 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
     const QSize pxSize(static_cast<int>(std::max<long>(1L, std::lround(logicalSize.width() * dpr))),
                        static_cast<int>(std::max<long>(1L, std::lround(logicalSize.height() * dpr))));
 
+    // Defer Tier-2 VulkanRingInterop (3x RGBA16F DMA-BUF + MESA-EGL probe), GL FBO ring,
+    // and SW fallback allocation until an embedded libmpv handle is actually attached.
+    if (!m_bridge || !m_bridge->mpv.load(std::memory_order_acquire)) {
+        return;
+    }
+
     if (rhi->isDeviceLost()) {
         const QString lostReason = QStringLiteral("Qt QRhi reported device lost");
         if (m_isVulkan && m_vkRing && !m_vkRing->isDeviceLost()) {
