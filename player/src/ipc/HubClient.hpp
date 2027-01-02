@@ -133,7 +133,6 @@ class HubClient : public QObject {
     Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
     Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
-    Q_PROPERTY(QVariantMap mcpInfo READ mcpInfo NOTIFY mcpInfoChanged)
     Q_PROPERTY(int pendingThumbs READ pendingThumbs NOTIFY thumbStatusChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     Q_PROPERTY(bool generatingTicket READ generatingTicket NOTIFY ticketGenerationChanged)
@@ -210,7 +209,6 @@ public:
     QString browseParent() const { return m_browseParent; }
     QVariantList browseEntries() const { return m_browseEntries; }
     QVariantMap settings() const { return m_settings; }
-    QVariantMap mcpInfo() const { return m_mcpInfo; }
     int pendingThumbs() const { return m_pendingThumbs; }
     bool scanning() const { return m_scanning; }
     bool generatingTicket() const { return m_generatingTicket; }
@@ -293,11 +291,6 @@ public:
                                            double timestampSec,
                                            const QString &subtitleText = QString(),
                                            const QString &note = QString());
-    Q_INVOKABLE void saveScrapbookFrame(const QString &mediaPath,
-                                        const QString &title,
-                                        double timestampSec,
-                                        const QString &imagePath = QString(),
-                                        const QString &subtitleText = QString());
     Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
     Q_INVOKABLE void deleteScrapbookFrame(int id);
     Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
@@ -316,11 +309,6 @@ public:
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
     Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0, bool directHdr = false);
-    Q_INVOKABLE void resolveStream(const QString &path,
-                                   int sourceId = 0,
-                                   bool preferProxy = true,
-                                   bool liveStream = false,
-                                   bool isAudio = false);
     void resolveStreamAsync(const QString &path,
                             int sourceId,
                             bool preferProxy,
@@ -340,7 +328,6 @@ public:
     Q_INVOKABLE void applyPlaybackProfile(const QString &profile);
     Q_INVOKABLE void resetSettings();
     Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
-    Q_INVOKABLE void refreshMcpInfo();
     Q_INVOKABLE void requestFramePreview(const QString &path, double timestampSec);
 
 signals:
@@ -388,7 +375,6 @@ signals:
     void settingsChanged();
     void settingsLoaded();
     void settingUpdated(const QString &key, const QString &value);
-    void mcpInfoChanged();
     void thumbStatusChanged();
     void scanningChanged();
     void ticketGenerationChanged();
@@ -398,7 +384,6 @@ signals:
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId, bool directHdr);
-    void streamProxyResolved(const QVariantMap &streamInfo);
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
@@ -573,7 +558,6 @@ private:
     QString m_browseParent;
     QVariantList m_browseEntries;
     QVariantMap m_settings;
-    QVariantMap m_mcpInfo;
 
     std::atomic<int> m_nextId{1};
     LatestRequest m_libRequest;
@@ -585,10 +569,8 @@ private:
     LatestRequest m_sourcesRequest;
     LatestRequest m_settingsRequest;
     LatestRequest m_scrapbookRequest;
-    LatestRequest m_mcpInfoRequest;
     LatestRequest m_cacheStatsRequest;
     LatestRequest m_resolveRequest;
-    LatestRequest m_resolveStreamRequest;
     LatestRequest m_remoteBrowseRequest;
     LatestRequest m_iptvRequest;
     LatestRequest m_localBrowseRequest;

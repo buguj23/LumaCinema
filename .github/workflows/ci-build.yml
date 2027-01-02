@@ -222,9 +222,10 @@ jobs:
           python3 tests/test_rust_notices.py
           python3 tests/test_mpv_observation.py
           python3 tests/test_headless_matrix_subsurface.py
+          python3 tests/test_performance_harness.py
           python3 tests/test_site_docs_parity.py
           python3 tests/test_shader_assets.py
-          python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py
+          python3 -m py_compile shaders/*.vpy tests/*.py packaging/ci/*.py scripts/benchmark-vs-mpv.py
       - name: Shell script lint (shellcheck + bash -n)
         run: |
           bash -n scripts/install-local.sh scripts/run.sh scripts/luma-hil-check.sh \
@@ -298,16 +299,18 @@ jobs:
             ghcr.io/flathub/flatpak-builder-lint:latest \
             --exceptions --user-exceptions /src/packaging/flatpak/flathub-lint-exceptions.json \
             manifest "/src/$manifest"
-      - name: Cache built luma-camilladsp binary (x86_64)
+      - name: Cache built luma-camilladsp binary and corresponding source archive (x86_64)
         id: cdsp-cache
         uses: actions/cache@v4
         with:
-          path: /tmp/camilladsp-dist
-          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v3
+          path: |
+            /tmp/camilladsp-dist
+            /tmp/camilladsp-source-archive
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v4
       - name: Setup Rust toolchain (CamillaDSP cache miss only)
         if: steps.cdsp-cache.outputs.cache-hit != 'true'
         uses: dtolnay/rust-toolchain@stable
-      - name: Compile pinned CamillaDSP if cache miss
+      - name: Compile pinned CamillaDSP, generate crate notices, and archive vendored source if cache miss
         if: steps.cdsp-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
@@ -320,15 +323,42 @@ jobs:
             echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
             exit 1
           fi
+          if [[ -f /tmp/camilladsp-src/Cargo.lock ]]; then
+            if ! cmp -s packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock; then
+              echo "[ERROR] Cloned CamillaDSP Cargo.lock differs from committed packaging/ci/camilladsp-Cargo.lock" >&2
+              exit 1
+            fi
+          else
+            cp packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock
+          fi
           cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
-            --release --features pipewire-backend
-          mkdir -p /tmp/camilladsp-dist
+            --locked --release --features pipewire-backend
+          mkdir -p /tmp/camilladsp-dist /tmp/camilladsp-source-archive
           install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
             /tmp/camilladsp-dist/luma-camilladsp
           for lic in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt; do
             test -s "/tmp/camilladsp-src/${lic}"
             install -m0644 "/tmp/camilladsp-src/${lic}" "/tmp/camilladsp-dist/${lic}"
           done
+          python3 packaging/ci/generate-rust-notices.py \
+            --component "luma-camilladsp:/tmp/camilladsp-src/Cargo.toml" \
+            --header "CamillaDSP Third-Party Rust Crate License Notices" \
+            --source-label "HEnquist/camilladsp ${CAMILLADSP_TAG} (${CAMILLADSP_COMMIT})" \
+            --output /tmp/camilladsp-dist/RUST_CRATES.txt
+          (
+            cd /tmp/camilladsp-src
+            mkdir -p .cargo
+            cargo vendor --locked vendor > .cargo/config.toml
+          )
+          python3 packaging/ci/archive-camilladsp-source.py \
+            --src-dir /tmp/camilladsp-src \
+            --output-dir /tmp/camilladsp-source-archive \
+            --tag "${CAMILLADSP_TAG}" \
+            --commit "${CAMILLADSP_COMMIT}" \
+            --reported-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --json-output /tmp/camilladsp-source-archive/archive-meta.json
+          ARCHIVE_NAME="$(python3 -c 'import json; print(json.load(open("/tmp/camilladsp-source-archive/archive-meta.json"))["archive_name"])')"
+          ARCHIVE_SHA256="$(python3 -c 'import json; print(json.load(open("/tmp/camilladsp-source-archive/archive-meta.json"))["sha256"])')"
           REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
           grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
           cat > /tmp/camilladsp-dist/SOURCE.txt <<EOF
@@ -337,12 +367,23 @@ jobs:
           Upstream git tag:    ${CAMILLADSP_TAG}
           Pinned commit SHA:   ${CAMILLADSP_COMMIT}
           Source tree URL:     https://github.com/HEnquist/camilladsp/tree/${CAMILLADSP_COMMIT}
+          Corresponding source archive: ${ARCHIVE_NAME}
+          Corresponding source SHA-256: ${ARCHIVE_SHA256}
           Reported --version:  ${REPORTED_VER}
           Version note:        Upstream tag ${CAMILLADSP_TAG} at commit ${CAMILLADSP_COMMIT} reports pre-release version ${CAMILLADSP_REPORTED_VERSION} and is documented honestly as such (not advertised as a certified final 4.1.0 release).
-          Cargo build command: cargo build --release --features pipewire-backend
+          Cargo build command: cargo build --locked --release --features pipewire-backend
           Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
-          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
+          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt, LICENSE_GLPv3.txt, and RUST_CRATES.txt)
           EOF
+      - name: Verify CamillaDSP crate notices and corresponding source archive digest
+        run: |
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt RUST_CRATES.txt; do
+            test -s "/tmp/camilladsp-dist/${notice}"
+          done
+          ARCHIVE_NAME="$(awk -F': ' '/^Corresponding source archive:/ { print $2 }' /tmp/camilladsp-dist/SOURCE.txt)"
+          ARCHIVE_SHA256="$(awk -F': ' '/^Corresponding source SHA-256:/ { print $2 }' /tmp/camilladsp-dist/SOURCE.txt)"
+          test -s "/tmp/camilladsp-source-archive/${ARCHIVE_NAME}"
+          printf '%s  %s\n' "${ARCHIVE_SHA256}" "/tmp/camilladsp-source-archive/${ARCHIVE_NAME}" | sha256sum -c -
       - name: Build & lint Arch AUR PKGBUILD (.pkg.tar.zst + namcap + compliance)
         run: |
           chmod +x /tmp/camilladsp-dist/luma-camilladsp

@@ -75,6 +75,75 @@ QRhiTexture::Format ringFormatToRhi(VulkanRingInterop::SurfaceFormat f) {
 
 namespace detail {
 
+class SwUploadQsgTexture final : public QSGTexture {
+public:
+    SwUploadQsgTexture(std::unique_ptr<QRhiTexture> rhiTex, const QSize &size)
+        : m_rhiTex(std::move(rhiTex)), m_size(size) {
+        setFiltering(QSGTexture::Linear);
+        setHorizontalWrapMode(QSGTexture::ClampToEdge);
+        setVerticalWrapMode(QSGTexture::ClampToEdge);
+    }
+
+    qint64 comparisonKey() const override {
+        return reinterpret_cast<qint64>(m_rhiTex.get());
+    }
+
+    QRhiTexture *rhiTexture() const override {
+        return m_rhiTex.get();
+    }
+
+    QSize textureSize() const override {
+        return m_size;
+    }
+
+    bool hasAlphaChannel() const override {
+        return false;
+    }
+
+    bool hasMipmaps() const override {
+        return false;
+    }
+
+    void queueUpload(const QImage &image) {
+        m_pendingImage = image;
+        m_uploadPending = true;
+    }
+
+    void commitTextureOperations(QRhi * /*rhi*/, QRhiResourceUpdateBatch *resourceUpdates) override {
+        if (!m_uploadPending || !m_rhiTex || !resourceUpdates || m_pendingImage.isNull()) {
+            return;
+        }
+        resourceUpdates->uploadTexture(m_rhiTex.get(), m_pendingImage);
+        m_pendingImage = QImage();
+        m_uploadPending = false;
+    }
+
+private:
+    std::unique_ptr<QRhiTexture> m_rhiTex;
+    QSize m_size;
+    QImage m_pendingImage;
+    bool m_uploadPending = false;
+};
+
+bool VideoStageNode::hasPostShaders() {
+    static const bool kAvailable = QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
+                                   && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+    return kAvailable;
+}
+
+void VideoStageNode::resetImageNodeCache() {
+    m_lastImageTexture = nullptr;
+    m_lastImageLogicalSize = QSizeF();
+}
+
+void VideoStageNode::resetPostNodeCache() {
+    m_lastPostTexture = nullptr;
+    m_lastPostLogicalSize = QSizeF();
+    m_lastPostPixelSize = QSize();
+    m_lastPostParams = VideoPostParams{};
+    m_hasPostState = false;
+}
+
 VideoStageNode::VideoStageNode(std::shared_ptr<VideoRenderBridge> bridge)
     : m_bridge(std::move(bridge)),
       m_traceFramesRemaining(qEnvironmentVariableIntValue("LUMA_SURFACE_TRACE") == 1 ? 64 : 0) {}
@@ -207,9 +276,7 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
         m_slotRhiTextures[static_cast<size_t>(displaySlot)]->setNativeLayout(VK_IMAGE_LAYOUT_GENERAL);
     }
 
-    const bool usePost = post.enabled
-                         && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
-                         && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+    const bool usePost = post.enabled && hasPostShaders();
     if (!usePost) {
         ensurePassthroughNode(win, tex, logicalSize);
     } else {
@@ -376,15 +443,14 @@ void VideoStageNode::presentSoftwareFallback(QQuickWindow *win,
         publishStats(pxSize);
         return;
     }
-    if (!renderMpvSwFrame(win, pxSize) || !m_swQsgTexture) {
+    bool uploaded = false;
+    if (!renderMpvSwFrame(win, pxSize, &uploaded) || !m_swQsgTexture) {
         publishStats(pxSize);
         return;
     }
-    const bool usePost = post.enabled
-                         && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
-                         && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
-    if (!usePost) ensurePassthroughNode(win, m_swQsgTexture, logicalSize);
-    else ensurePostNode(m_swQsgTexture, logicalSize, pxSize, post);
+    const bool usePost = post.enabled && hasPostShaders();
+    if (!usePost) ensurePassthroughNode(win, m_swQsgTexture, logicalSize, uploaded);
+    else ensurePostNode(m_swQsgTexture, logicalSize, pxSize, post, uploaded);
     publishStats(pxSize);
 }
 
@@ -395,12 +461,14 @@ void VideoStageNode::dropQsgTextures() {
         delete m_imageNode;
         m_imageNode = nullptr;
     }
+    resetImageNodeCache();
     if (m_postNode) {
         removeChildNode(m_postNode);
         delete m_postNode;
         m_postNode = nullptr;
         m_postMat = nullptr;
     }
+    resetPostNodeCache();
     for (int i = 0; i < kRingSlots; ++i) {
         // QQuickWindow::createTextureFromRhiTexture() transfers ownership of QRhiTexture
         // to QSGTexture! Deleting m_slotQsgTextures[i] frees its QRhiTexture automatically.
@@ -411,6 +479,7 @@ void VideoStageNode::dropQsgTextures() {
     }
     delete m_swQsgTexture;
     m_swQsgTexture = nullptr;
+    m_swTextureSize = QSize();
 }
 
 bool VideoStageNode::ensureVulkanRing(const QSize &size) {
@@ -606,7 +675,8 @@ bool VideoStageNode::ensureMpvSwContext() {
     return false;
 }
 
-bool VideoStageNode::renderMpvSwFrame(QQuickWindow *win, const QSize &size) {
+bool VideoStageNode::renderMpvSwFrame(QQuickWindow * /*win*/, const QSize &size, bool *uploadedOut) {
+    if (uploadedOut) *uploadedOut = false;
     if (!ensureMpvSwContext() || !m_renderCtx || !m_bridge
         || !m_bridge->alive.load(std::memory_order_acquire)) {
         return false;
@@ -618,7 +688,7 @@ bool VideoStageNode::renderMpvSwFrame(QQuickWindow *win, const QSize &size) {
 
     const uint64_t flags = mpv_render_context_update(m_renderCtx);
     const bool isFreshFrame = (flags & MPV_RENDER_UPDATE_FRAME) != 0;
-    if (!isFreshFrame && m_swQsgTexture && m_lastRenderedSize == size) {
+    if (!isFreshFrame && m_swQsgTexture && m_swTextureSize == size && m_lastRenderedSize == size) {
         ++m_reusedRenderFrames;
         return true;
     }
@@ -640,16 +710,28 @@ bool VideoStageNode::renderMpvSwFrame(QQuickWindow *win, const QSize &size) {
         mpv_render_context_report_swap(m_renderCtx);
     }
 
-    QSGTexture *nextTex = win->createTextureFromImage(m_swImage, QQuickWindow::TextureIsOpaque);
-    if (!nextTex) return false;
-    nextTex->setFiltering(QSGTexture::Linear);
-    nextTex->setHorizontalWrapMode(QSGTexture::ClampToEdge);
-    nextTex->setVerticalWrapMode(QSGTexture::ClampToEdge);
-    if (m_imageNode) m_imageNode->setTexture(nextTex);
-    if (m_postMat) m_postMat->texture = nextTex;
-    delete m_swQsgTexture;
-    m_swQsgTexture = nextTex;
+    if (!m_swQsgTexture || m_swTextureSize != size) {
+        if (!m_rhi) return false;
+        std::unique_ptr<QRhiTexture> rhiTex(m_rhi->newTexture(QRhiTexture::RGBA8, size, 1, {}));
+        if (!rhiTex || !rhiTex->create()) {
+            return false;
+        }
+        auto *nextTex = new SwUploadQsgTexture(std::move(rhiTex), size);
+        nextTex->queueUpload(m_swImage);
+        if (m_imageNode && m_imageNode->texture() == m_swQsgTexture) {
+            m_imageNode->setTexture(nextTex);
+        }
+        if (m_postMat && m_postMat->texture == m_swQsgTexture) {
+            m_postMat->texture = nextTex;
+        }
+        delete m_swQsgTexture;
+        m_swQsgTexture = nextTex;
+        m_swTextureSize = size;
+    } else {
+        m_swQsgTexture->queueUpload(m_swImage);
+    }
     m_lastRenderedSize = size;
+    if (uploadedOut) *uploadedOut = true;
 
     ++m_presentedFrames;
     if (!m_bridge->paused.load(std::memory_order_relaxed)) {
@@ -848,12 +930,14 @@ QSGTexture *VideoStageNode::ensureSlotQsgTexture(QQuickWindow *win, int slotIdx,
             removeChildNode(m_imageNode);
             delete m_imageNode;
             m_imageNode = nullptr;
+            resetImageNodeCache();
         }
         if (m_postNode && m_postMat && m_postMat->texture == m_slotQsgTextures[idx]) {
             removeChildNode(m_postNode);
             delete m_postNode;
             m_postNode = nullptr;
             m_postMat = nullptr;
+            resetPostNodeCache();
         }
     }
     // QSGTexture owns the wrapped QRhiTexture; never double-delete m_slotRhiTextures[idx]!
@@ -904,13 +988,17 @@ QSGTexture *VideoStageNode::ensureSlotQsgTexture(QQuickWindow *win, int slotIdx,
     return qsgTex;
 }
 
-void VideoStageNode::ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex, const QSizeF &logicalSize) {
+void VideoStageNode::ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex,
+                                           const QSizeF &logicalSize,
+                                           bool textureContentUpdated) {
     if (m_postNode) {
         removeChildNode(m_postNode);
         delete m_postNode;
         m_postNode = nullptr;
         m_postMat = nullptr;
+        resetPostNodeCache();
     }
+    bool created = false;
     if (!m_imageNode) {
         m_imageNode = win->createImageNode();
         m_imageNode->setOwnsTexture(false);
@@ -918,19 +1006,37 @@ void VideoStageNode::ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex, c
         // libmpv renders with flipY = 0, matching standard top-down QSG UVs (0..1)
         m_imageNode->setTextureCoordinatesTransform(QSGImageNode::NoTransform);
         appendChildNode(m_imageNode);
+        created = true;
     }
-    m_imageNode->setTexture(tex);
-    m_imageNode->setRect(0.0, 0.0, logicalSize.width(), logicalSize.height());
-    m_imageNode->markDirty(QSGNode::DirtyMaterial | QSGNode::DirtyGeometry);
+
+    QSGNode::DirtyState dirty;
+    if (created || m_lastImageTexture != tex || textureContentUpdated) {
+        if (created || m_imageNode->texture() != tex) {
+            m_imageNode->setTexture(tex);
+        }
+        m_lastImageTexture = tex;
+        dirty |= QSGNode::DirtyMaterial;
+    }
+    if (created || m_lastImageLogicalSize != logicalSize) {
+        m_imageNode->setRect(0.0, 0.0, logicalSize.width(), logicalSize.height());
+        m_lastImageLogicalSize = logicalSize;
+        dirty |= QSGNode::DirtyGeometry;
+    }
+    if (dirty) {
+        m_imageNode->markDirty(dirty);
+    }
 }
 
 void VideoStageNode::ensurePostNode(QSGTexture *tex, const QSizeF &logicalSize,
-                    const QSize &pxSize, const VideoPostParams &post) {
+                    const QSize &pxSize, const VideoPostParams &post,
+                    bool textureContentUpdated) {
     if (m_imageNode) {
         removeChildNode(m_imageNode);
         delete m_imageNode;
         m_imageNode = nullptr;
+        resetImageNodeCache();
     }
+    bool created = false;
     if (!m_postNode) {
         m_postNode = new QSGGeometryNode();
         auto *geom = new QSGGeometry(QSGGeometry::defaultAttributes_TexturedPoint2D(), 4);
@@ -942,21 +1048,39 @@ void VideoStageNode::ensurePostNode(QSGTexture *tex, const QSizeF &logicalSize,
         m_postNode->setMaterial(m_postMat);
         m_postNode->setFlag(QSGNode::OwnsMaterial, true);
         appendChildNode(m_postNode);
+        created = true;
     }
 
-    // Standard top-down UVs (0.0=top .. 1.0=bottom) matching flipY=0 & luma_post.frag vidRect/scopes!
-    auto *v = m_postNode->geometry()->vertexDataAsTexturedPoint2D();
-    const float w = static_cast<float>(logicalSize.width());
-    const float h = static_cast<float>(logicalSize.height());
-    v[0].set(0.0f, 0.0f, 0.0f, 0.0f);
-    v[1].set(0.0f, h,    0.0f, 1.0f);
-    v[2].set(w,    0.0f, 1.0f, 0.0f);
-    v[3].set(w,    h,    1.0f, 1.0f);
+    QSGNode::DirtyState dirty;
+    if (created || m_lastPostLogicalSize != logicalSize) {
+        // Standard top-down UVs (0.0=top .. 1.0=bottom) matching flipY=0 & luma_post.frag vidRect/scopes!
+        auto *v = m_postNode->geometry()->vertexDataAsTexturedPoint2D();
+        const float w = static_cast<float>(logicalSize.width());
+        const float h = static_cast<float>(logicalSize.height());
+        v[0].set(0.0f, 0.0f, 0.0f, 0.0f);
+        v[1].set(0.0f, h,    0.0f, 1.0f);
+        v[2].set(w,    0.0f, 1.0f, 0.0f);
+        v[3].set(w,    h,    1.0f, 1.0f);
+        m_lastPostLogicalSize = logicalSize;
+        dirty |= QSGNode::DirtyGeometry;
+    }
 
-    m_postMat->texture = tex;
-    m_postMat->pixelSize = pxSize;
-    m_postMat->params = post;
-    m_postNode->markDirty(QSGNode::DirtyGeometry | QSGNode::DirtyMaterial);
+    if (created || !m_hasPostState || m_lastPostTexture != tex
+        || m_lastPostPixelSize != pxSize || m_lastPostParams != post
+        || textureContentUpdated) {
+        m_postMat->texture = tex;
+        m_postMat->pixelSize = pxSize;
+        m_postMat->params = post;
+        m_lastPostTexture = tex;
+        m_lastPostPixelSize = pxSize;
+        m_lastPostParams = post;
+        m_hasPostState = true;
+        dirty |= QSGNode::DirtyMaterial;
+    }
+
+    if (dirty) {
+        m_postNode->markDirty(dirty);
+    }
 }
 
 void VideoStageNode::publishStats(const QSize &pxSize) {

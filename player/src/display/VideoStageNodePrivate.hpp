@@ -32,6 +32,8 @@ class VideoPostMaterial;
 
 namespace detail {
 
+class SwUploadQsgTexture;
+
 struct CallbackContext {
     std::weak_ptr<VideoRenderBridge> bridge;
 };
@@ -59,6 +61,9 @@ private:
         Failed,
     };
 
+    static bool hasPostShaders();
+    void resetImageNodeCache();
+    void resetPostNodeCache();
     void attachWindowHooks(QQuickWindow *win);
     void disconnectWindowHooks();
     void onWindowFrameEnded();
@@ -74,13 +79,15 @@ private:
     bool ensureGlRing(const QSize &size);
     bool ensureMpvContext();
     bool ensureMpvSwContext();
-    bool renderMpvSwFrame(QQuickWindow *win, const QSize &size);
+    bool renderMpvSwFrame(QQuickWindow *win, const QSize &size, bool *uploadedOut = nullptr);
     FrameRenderOutcome renderMpvFrame(const QSize &size, int *renderedSlotOut);
     void traceRenderTarget(unsigned int framebuffer, const QSize &size);
     bool renderMpvInto(mpv_render_param *params, const QSize &size);
     QSGTexture *ensureSlotQsgTexture(QQuickWindow *win, int slotIndex, const QSize &size);
-    void ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex, const QSizeF &logicalSize);
-    void ensurePostNode(QSGTexture *tex, const QSizeF &logicalSize, const QSize &renderSize, const VideoPostParams &post);
+    void ensurePassthroughNode(QQuickWindow *win, QSGTexture *tex, const QSizeF &logicalSize,
+                               bool textureContentUpdated = false);
+    void ensurePostNode(QSGTexture *tex, const QSizeF &logicalSize, const QSize &renderSize,
+                        const VideoPostParams &post, bool textureContentUpdated = false);
     void publishStats(const QSize &pxSize);
     void cleanupGraphicsResources();
     void cleanupAll();
@@ -103,7 +110,8 @@ private:
     QString m_interopFallbackReason;
     bool m_useSwFallback = false;
     QImage m_swImage;
-    QSGTexture *m_swQsgTexture = nullptr;
+    SwUploadQsgTexture *m_swQsgTexture = nullptr;
+    QSize m_swTextureSize;
     std::array<QOpenGLFramebufferObject *, kRingSlots> m_glFbos{};
     int m_glInternalFmt = GL_RGBA16F;
     int m_glNextWrite = 0;
@@ -117,6 +125,13 @@ private:
     QSGImageNode *m_imageNode = nullptr;
     QSGGeometryNode *m_postNode = nullptr;
     VideoPostMaterial *m_postMat = nullptr;
+    QSGTexture *m_lastImageTexture = nullptr;
+    QSizeF m_lastImageLogicalSize;
+    QSGTexture *m_lastPostTexture = nullptr;
+    QSizeF m_lastPostLogicalSize;
+    QSize m_lastPostPixelSize;
+    VideoPostParams m_lastPostParams;
+    bool m_hasPostState = false;
 
     mpv_render_context *m_renderCtx = nullptr;
     bool m_renderCtxIsSw = false;

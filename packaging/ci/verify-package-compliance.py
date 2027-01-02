@@ -4,26 +4,51 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
 
 
 DEFAULT_EXPECTED_LICENSE = (
-    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
+    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND GPL-2.0-or-later "
+    "AND GPL-3.0-or-later AND MPL-2.0 AND Apache-2.0 "
     "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
-HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml")
+FLATPAK_METAINFO_REL_PATHS = (
+    Path("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"),
+    Path("app/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"),
+)
 RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices"
+CAMILLADSP_RUST_NOTICES_HEADER = "CamillaDSP Third-Party Rust Crate License Notices"
 DEFAULT_RUST_NOTICES_PATHS = (
     Path("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
     Path("usr/share/licenses/lumacinema/RUST_CRATES.txt"),
+)
+FLATPAK_RUST_NOTICES_PATHS = (
+    Path("share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
+    Path("share/licenses/lumacinema/RUST_CRATES.txt"),
+    Path("app/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
+    Path("app/share/licenses/lumacinema/RUST_CRATES.txt"),
+)
+REQUIRED_LICENSE_FILES = (
+    "UPSTREAM_LICENSES.md",
+    "LGPL-2.1-or-later.txt",
+    "LGPL-3.0-or-later.txt",
+)
+DEFAULT_LICENSE_DIRS = (
+    Path("usr/share/licenses/lumacinema"),
+)
+FLATPAK_LICENSE_DIRS = (
+    Path("share/licenses/lumacinema"),
+    Path("app/share/licenses/lumacinema"),
 )
 REQUIRED_CAMILLADSP_NOTICES = (
     "LICENSE_MPL2.0.txt",
     "LICENSE_GLPv3.txt",
     "SOURCE.txt",
+    "RUST_CRATES.txt",
 )
 DEFAULT_CAMILLADSP_BIN_PATHS = (
     Path("usr/libexec/lumacinema/luma-camilladsp"),
@@ -53,23 +78,26 @@ def resolve_under_root(root: Path, candidate: str | Path) -> Path:
     return root_resolved / path
 
 
-def find_removed_native_helpers(root: Path) -> list[Path]:
+def find_removed_native_helpers(root: Path, *, flatpak: bool = False) -> list[Path]:
     """Return any unexpected removed libluma-placebo-libav.so* artifacts under root."""
     root_resolved = root.resolve()
+    lib_prefixes = (Path("lib"), Path("app/lib")) if flatpak else (Path("usr/lib"),)
+    lib64_prefixes = (Path("lib64"), Path("app/lib64")) if flatpak else (Path("usr/lib64"),)
     candidates: list[Path] = []
-    for rel_dir in ("usr/lib/lumacinema", "usr/lib64/lumacinema"):
-        lib_dir = root_resolved / rel_dir
+    for prefix in (*lib_prefixes, *lib64_prefixes):
+        lib_dir = root_resolved / prefix / "lumacinema"
         if lib_dir.is_dir():
             candidates.extend(sorted(lib_dir.glob("libluma-placebo-libav.so*")))
-    usr_lib = root_resolved / "usr/lib"
-    if usr_lib.is_dir():
-        candidates.extend(sorted(usr_lib.glob("*/lumacinema/libluma-placebo-libav.so*")))
+    for prefix in lib_prefixes:
+        lib_root = root_resolved / prefix
+        if lib_root.is_dir():
+            candidates.extend(sorted(lib_root.glob("*/lumacinema/libluma-placebo-libav.so*")))
     return [c for c in candidates if c.exists() or c.is_symlink()]
 
 
-def verify_no_removed_native_helper(root: Path) -> None:
+def verify_no_removed_native_helper(root: Path, *, flatpak: bool = False) -> None:
     """Verify the removed libluma-placebo-libav helper library is absent from the package tree."""
-    unexpected = find_removed_native_helpers(root)
+    unexpected = find_removed_native_helpers(root, flatpak=flatpak)
     if unexpected:
         raise ComplianceError(
             f"Unexpected removed native engine helper library present: {unexpected[0]}"
@@ -209,6 +237,40 @@ def verify_camilladsp_notices(
         raise ComplianceError(
             f"{source_path} does not contain expected CamillaDSP version {expected_version!r}"
         )
+    archive_match = re.search(
+        r"^Corresponding source archive:\s*(\S+\.tar\.(?:gz|xz|zst))\s*$",
+        source_text,
+        re.MULTILINE,
+    )
+    if not archive_match:
+        raise ComplianceError(
+            f"{source_path} is missing 'Corresponding source archive:' metadata"
+        )
+    sha_match = re.search(
+        r"^Corresponding source SHA-256:\s*([0-9a-fA-F]{64})\s*$",
+        source_text,
+        re.MULTILINE,
+    )
+    if not sha_match:
+        raise ComplianceError(
+            f"{source_path} is missing valid 64-hex 'Corresponding source SHA-256:' metadata"
+        )
+
+    cdsp_rust_notices_path = notice_dir / "RUST_CRATES.txt"
+    cdsp_rust_notices_text = cdsp_rust_notices_path.read_text(encoding="utf-8")
+    if not cdsp_rust_notices_text.startswith(CAMILLADSP_RUST_NOTICES_HEADER):
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} is missing expected CamillaDSP notice header "
+            f"{CAMILLADSP_RUST_NOTICES_HEADER!r}"
+        )
+    if "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY" not in cdsp_rust_notices_text:
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} is missing resolved crate inventory section"
+        )
+    if not re.search(r"^- [A-Za-z0-9_.-]+ [0-9][^\s]*$", cdsp_rust_notices_text, re.MULTILINE):
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} contains no resolved third-party crate entries"
+        )
 
     return notice_dir
 
@@ -217,14 +279,27 @@ def verify_metainfo(
     root: Path,
     expected_license: str = DEFAULT_EXPECTED_LICENSE,
     explicit_metainfo: str | Path | None = None,
+    *,
+    flatpak: bool = False,
 ) -> Path:
     """Verify AppStream metainfo.xml declares the expected license fields."""
     root_resolved = root.resolve()
-    metainfo_path = (
-        resolve_under_root(root_resolved, explicit_metainfo)
-        if explicit_metainfo is not None
-        else root_resolved / METAINFO_REL_PATH
-    )
+    if explicit_metainfo is not None:
+        metainfo_path = resolve_under_root(root_resolved, explicit_metainfo)
+    elif flatpak:
+        metainfo_path = None
+        for rel in FLATPAK_METAINFO_REL_PATHS:
+            candidate = root_resolved / rel
+            if candidate.is_file():
+                metainfo_path = candidate
+                break
+        if metainfo_path is None:
+            raise ComplianceError(
+                f"Missing AppStream metainfo file under {root_resolved} "
+                f"(checked {', '.join(str(p) for p in FLATPAK_METAINFO_REL_PATHS)})"
+            )
+    else:
+        metainfo_path = root_resolved / METAINFO_REL_PATH
     if not metainfo_path.is_file():
         raise ComplianceError(f"Missing AppStream metainfo file: {metainfo_path}")
 
@@ -258,7 +333,12 @@ def verify_metainfo(
     return metainfo_path
 
 
-def find_rust_notices(root: Path, explicit: str | Path | None = None) -> Path:
+def find_rust_notices(
+    root: Path,
+    explicit: str | Path | None = None,
+    *,
+    flatpak: bool = False,
+) -> Path:
     """Locate the installed Rust third-party crate notices file under root."""
     root_resolved = root.resolve()
     if explicit is not None:
@@ -267,20 +347,26 @@ def find_rust_notices(root: Path, explicit: str | Path | None = None) -> Path:
             raise ComplianceError(f"Missing Rust third-party notice file: {candidate}")
         return candidate
 
-    for rel in DEFAULT_RUST_NOTICES_PATHS:
+    search_paths = FLATPAK_RUST_NOTICES_PATHS if flatpak else DEFAULT_RUST_NOTICES_PATHS
+    for rel in search_paths:
         candidate = root_resolved / rel
         if candidate.is_file():
             return candidate
 
     raise ComplianceError(
         f"Missing Rust third-party notice file under {root_resolved} "
-        f"(checked {', '.join(str(p) for p in DEFAULT_RUST_NOTICES_PATHS)})"
+        f"(checked {', '.join(str(p) for p in search_paths)})"
     )
 
 
-def verify_rust_notices(root: Path, explicit_notices: str | Path | None = None) -> Path:
+def verify_rust_notices(
+    root: Path,
+    explicit_notices: str | Path | None = None,
+    *,
+    flatpak: bool = False,
+) -> Path:
     """Verify the installed Rust third-party crate notice bundle exists and is non-empty."""
-    notice_path = find_rust_notices(root, explicit=explicit_notices)
+    notice_path = find_rust_notices(root, explicit=explicit_notices, flatpak=flatpak)
     content = notice_path.read_text(encoding="utf-8")
     if not content.strip():
         raise ComplianceError(f"Empty Rust third-party notice file: {notice_path}")
@@ -291,52 +377,122 @@ def verify_rust_notices(root: Path, explicit_notices: str | Path | None = None) 
     return notice_path
 
 
+def find_license_dir(
+    root: Path,
+    explicit: str | Path | None = None,
+    *,
+    flatpak: bool = False,
+) -> Path:
+    """Locate the installed LumaCinema license notice directory under root."""
+    root_resolved = root.resolve()
+    if explicit is not None:
+        candidate = resolve_under_root(root_resolved, explicit)
+        if not candidate.is_dir():
+            raise ComplianceError(f"Missing LumaCinema license directory: {candidate}")
+        return candidate
+
+    search_dirs = FLATPAK_LICENSE_DIRS if flatpak else DEFAULT_LICENSE_DIRS
+    for rel in search_dirs:
+        candidate = root_resolved / rel
+        if candidate.is_dir():
+            return candidate
+
+    raise ComplianceError(
+        f"Missing LumaCinema license directory under {root_resolved} "
+        f"(checked {', '.join(str(p) for p in search_dirs)})"
+    )
+
+
+def verify_license_files(
+    root: Path,
+    explicit_dir: str | Path | None = None,
+    *,
+    flatpak: bool = False,
+) -> Path:
+    """Verify mandatory LumaCinema upstream and LGPL license texts exist and are non-empty."""
+    license_dir = find_license_dir(root, explicit=explicit_dir, flatpak=flatpak)
+    for filename in REQUIRED_LICENSE_FILES:
+        license_path = license_dir / filename
+        if not license_path.is_file():
+            raise ComplianceError(f"Missing mandatory license file: {license_path}")
+        content = license_path.read_text(encoding="utf-8")
+        if not content.strip():
+            raise ComplianceError(f"Empty mandatory license file: {license_path}")
+    return license_dir
+
+
 def verify_package_tree(
     root: Path,
     *,
-    camilladsp_version: str,
-    camilladsp_commit: str,
+    camilladsp_version: str = "",
+    camilladsp_commit: str = "",
     expected_license: str = DEFAULT_EXPECTED_LICENSE,
     camilladsp_bin: str | Path | None = None,
     camilladsp_notice_dir: str | Path | None = None,
     metainfo: str | Path | None = None,
     rust_notices: str | Path | None = None,
+    license_dir: str | Path | None = None,
     ld_library_path: str | None = None,
+    flatpak: bool = False,
+    allow_missing_camilladsp: bool = False,
 ) -> dict[str, str]:
     """Run all compliance checks against an installed or extracted package tree."""
     if not root.is_dir():
         raise ComplianceError(f"Package root directory does not exist: {root}")
 
-    verify_no_removed_native_helper(root)
-    cdsp_bin, reported_version = verify_camilladsp_binary(
-        root,
-        expected_version=camilladsp_version,
-        explicit_bin=camilladsp_bin,
-        ld_library_path=ld_library_path,
+    verify_no_removed_native_helper(root, flatpak=flatpak)
+    skip_camilladsp = (
+        (flatpak or allow_missing_camilladsp)
+        and camilladsp_bin is None
+        and camilladsp_notice_dir is None
     )
-    notice_dir = verify_camilladsp_notices(
-        root,
-        expected_commit=camilladsp_commit,
-        expected_version=camilladsp_version,
-        explicit_dir=camilladsp_notice_dir,
-    )
+    if skip_camilladsp:
+        cdsp_bin_str = "absent"
+        reported_version = "absent"
+        notice_dir_str = "absent"
+    else:
+        cdsp_bin, reported_version = verify_camilladsp_binary(
+            root,
+            expected_version=camilladsp_version,
+            explicit_bin=camilladsp_bin,
+            ld_library_path=ld_library_path,
+        )
+        notice_dir = verify_camilladsp_notices(
+            root,
+            expected_commit=camilladsp_commit,
+            expected_version=camilladsp_version,
+            explicit_dir=camilladsp_notice_dir,
+        )
+        cdsp_bin_str = str(cdsp_bin)
+        notice_dir_str = str(notice_dir)
+
     metainfo_path = verify_metainfo(
         root,
         expected_license=expected_license,
         explicit_metainfo=metainfo,
+        flatpak=flatpak,
     )
     rust_notices_path = verify_rust_notices(
         root,
         explicit_notices=rust_notices,
+        flatpak=flatpak,
     )
-    return {
+    result = {
         "helper_lib": "absent",
-        "camilladsp_bin": str(cdsp_bin),
+        "camilladsp_bin": cdsp_bin_str,
         "camilladsp_version": reported_version,
-        "camilladsp_notice_dir": str(notice_dir),
+        "camilladsp_notice_dir": notice_dir_str,
         "metainfo": str(metainfo_path),
         "rust_notices": str(rust_notices_path),
     }
+    if flatpak or license_dir is not None:
+        verified_license_dir = verify_license_files(
+            root,
+            explicit_dir=license_dir,
+            flatpak=flatpak,
+        )
+        result["license_dir"] = str(verified_license_dir)
+    return result
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -382,6 +538,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional explicit path to RUST_CRATES.txt third-party notice bundle",
     )
     parser.add_argument(
+        "--license-dir",
+        default=None,
+        help="Optional explicit path to LumaCinema license directory containing UPSTREAM_LICENSES.md and LGPL texts",
+    )
+    parser.add_argument(
+        "--flatpak",
+        action="store_true",
+        default=False,
+        help="Verify a Flatpak /app tree (allows omitting CamillaDSP and checks UPSTREAM_LICENSES.md and LGPL texts)",
+    )
+    parser.add_argument(
+        "--allow-missing-camilladsp",
+        action="store_true",
+        default=False,
+        help="Allow omitting bundled luma-camilladsp binary and notices",
+    )
+    parser.add_argument(
         "--ld-library-path",
         default=None,
         help="Optional extra LD_LIBRARY_PATH entry when executing luma-camilladsp --version",
@@ -402,12 +575,16 @@ def main(argv: list[str] | None = None) -> int:
             camilladsp_notice_dir=args.camilladsp_notice_dir,
             metainfo=args.metainfo,
             rust_notices=args.rust_notices,
+            license_dir=args.license_dir,
             ld_library_path=args.ld_library_path,
+            flatpak=args.flatpak,
+            allow_missing_camilladsp=args.allow_missing_camilladsp,
         )
     except ComplianceError as exc:
         print(f"[FAIL] Package compliance verification failed: {exc}", file=sys.stderr)
         return 1
 
+    extra = f" license_dir={result['license_dir']}" if "license_dir" in result else ""
     print(
         "[OK] Package compliance verified: "
         f"helper={result['helper_lib']} "
@@ -415,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
         f"notices={result['camilladsp_notice_dir']} "
         f"metainfo={result['metainfo']} "
         f"rust_notices={result['rust_notices']}"
+        f"{extra}"
     )
     return 0
 

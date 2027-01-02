@@ -22,7 +22,8 @@ SPEC.loader.exec_module(MODULE)
 TEST_COMMIT = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
 TEST_VERSION = "4.1.0-alpha.1"
 EXPECTED_LICENSE = (
-    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
+    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND GPL-2.0-or-later "
+    "AND GPL-3.0-or-later AND MPL-2.0 AND Apache-2.0 "
     "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
 VALID_METAINFO = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -37,6 +38,22 @@ VALID_RUST_NOTICES = (
     "============================================================\n\n"
     "Resolved third-party crates: 1\n"
 )
+VALID_CAMILLADSP_RUST_NOTICES = (
+    "CamillaDSP Third-Party Rust Crate License Notices\n"
+    "=================================================\n\n"
+    "Generated deterministically by packaging/ci/generate-rust-notices.py.\n"
+    "Source: HEnquist/camilladsp v4.1.0 (0f5d56a9d5d393e81ab065292827629dcc500ba9)\n"
+    "Components covered: luma-camilladsp\n"
+    "Resolved third-party crates: 1\n\n"
+    "================================================================================\n"
+    "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY\n"
+    "================================================================================\n\n"
+    "- camilladsp-dep 1.0.0\n"
+    "  Components:   luma-camilladsp\n"
+    "  License:      MIT\n"
+)
+VALID_ARCHIVE_NAME = "camilladsp-v4.1.0-0f5d56a9d5d3-vendored-src.tar.gz"
+VALID_ARCHIVE_SHA256 = "a" * 64
 
 
 def write_executable_script(path: Path, body: str) -> None:
@@ -54,10 +71,13 @@ def populate_valid_tree(
     notice_dir_rel: str = "usr/share/licenses/lumacinema/camilladsp",
     rust_notices_rel: str = "usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt",
     rust_notices_body: str = VALID_RUST_NOTICES,
+    camilladsp_rust_notices_body: str = VALID_CAMILLADSP_RUST_NOTICES,
     metainfo_xml: str = VALID_METAINFO,
     version_output: str = f"CamillaDSP {TEST_VERSION}",
     source_commit: str = TEST_COMMIT,
     source_version: str = TEST_VERSION,
+    source_archive_name: str | None = VALID_ARCHIVE_NAME,
+    source_archive_sha256: str | None = VALID_ARCHIVE_SHA256,
 ) -> None:
     if include_helper:
         helper_target = root / f"{helper_rel}.0.0"
@@ -75,10 +95,16 @@ def populate_valid_tree(
     notice_dir.mkdir(parents=True, exist_ok=True)
     (notice_dir / "LICENSE_MPL2.0.txt").write_text("MPL-2.0 text\n", encoding="utf-8")
     (notice_dir / "LICENSE_GLPv3.txt").write_text("GPL-3.0 text\n", encoding="utf-8")
-    (notice_dir / "SOURCE.txt").write_text(
-        f"Pinned commit SHA: {source_commit}\nReported --version: CamillaDSP {source_version}\n",
-        encoding="utf-8",
-    )
+    source_lines = [
+        f"Pinned commit SHA: {source_commit}",
+        f"Reported --version: CamillaDSP {source_version}",
+    ]
+    if source_archive_name is not None:
+        source_lines.append(f"Corresponding source archive: {source_archive_name}")
+    if source_archive_sha256 is not None:
+        source_lines.append(f"Corresponding source SHA-256: {source_archive_sha256}")
+    (notice_dir / "SOURCE.txt").write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+    (notice_dir / "RUST_CRATES.txt").write_text(camilladsp_rust_notices_body, encoding="utf-8")
 
     rust_notices_path = root / rust_notices_rel
     rust_notices_path.parent.mkdir(parents=True, exist_ok=True)
@@ -172,6 +198,71 @@ class PackageComplianceTests(unittest.TestCase):
             root = Path(tmp)
             populate_valid_tree(root, source_version="0.0.0")
             with self.assertRaisesRegex(MODULE.ComplianceError, "does not contain expected CamillaDSP version"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_source_txt_missing_archive_metadata_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, source_archive_name=None)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Corresponding source archive"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, source_archive_sha256="not-a-sha256")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Corresponding source SHA-256"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_camilladsp_rust_notices_missing_empty_or_invalid_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root)
+            (root / "usr/share/licenses/lumacinema/camilladsp/RUST_CRATES.txt").unlink()
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing mandatory CamillaDSP notice"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, camilladsp_rust_notices_body="  \n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Empty mandatory CamillaDSP notice"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, camilladsp_rust_notices_body="Wrong Header\n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "missing expected CamillaDSP notice header"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(
+                root,
+                camilladsp_rust_notices_body=(
+                    "CamillaDSP Third-Party Rust Crate License Notices\n"
+                    "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY\n"
+                ),
+            )
+            with self.assertRaisesRegex(MODULE.ComplianceError, "contains no resolved third-party crate entries"):
                 MODULE.verify_package_tree(
                     root,
                     camilladsp_version=TEST_VERSION,
@@ -275,11 +366,96 @@ class PackageComplianceTests(unittest.TestCase):
         for token in required_spdx:
             self.assertIn(token, MODULE.DEFAULT_EXPECTED_LICENSE)
             self.assertIn(f"'{token}'", pkgbuild_text, f"PKGBUILD license() missing SPDX token {token}")
+        for extra_token in ("GPL-2.0-or-later", "GPL-3.0-or-later", "MPL-2.0"):
+            self.assertIn(extra_token, MODULE.DEFAULT_EXPECTED_LICENSE)
+        for conditional_pkgbuild_token in ("MPL-2.0", "GPL-3.0-or-later"):
+            self.assertIn(
+                f"'{conditional_pkgbuild_token}'",
+                pkgbuild_text,
+                f"PKGBUILD license() missing conditional SPDX token {conditional_pkgbuild_token}",
+            )
         rust_notices = REPO_ROOT / "LICENSES/THIRD_PARTY/RUST_CRATES.txt"
         self.assertEqual(
             MODULE.verify_rust_notices(REPO_ROOT, explicit_notices=rust_notices),
             rust_notices,
         )
+
+    def test_flatpak_app_prefix_verification_passes_and_catches_missing_files(self) -> None:
+        def populate_flatpak_tree(base: Path, *, include_helper: bool = False) -> None:
+            if include_helper:
+                helper_target = base / "lib/lumacinema/libluma-placebo-libav.so.1.0.0"
+                helper_target.parent.mkdir(parents=True, exist_ok=True)
+                helper_target.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+                (base / "lib/lumacinema/libluma-placebo-libav.so.1").symlink_to(helper_target.name)
+
+            lic_dir = base / "share/licenses/lumacinema"
+            (lic_dir / "third-party").mkdir(parents=True, exist_ok=True)
+            (lic_dir / "third-party/RUST_CRATES.txt").write_text(VALID_RUST_NOTICES, encoding="utf-8")
+            (lic_dir / "UPSTREAM_LICENSES.md").write_text("# Upstream Shader Licenses\n", encoding="utf-8")
+            (lic_dir / "LGPL-2.1-or-later.txt").write_text("LGPL-2.1 text\n", encoding="utf-8")
+            (lic_dir / "LGPL-3.0-or-later.txt").write_text("LGPL-3.0 text\n", encoding="utf-8")
+
+            metainfo_path = base / "share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"
+            metainfo_path.parent.mkdir(parents=True, exist_ok=True)
+            metainfo_path.write_text(VALID_METAINFO, encoding="utf-8")
+
+        # 1. Direct /app root (as invoked inside `flatpak run` with root=/app).
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp)
+            populate_flatpak_tree(app_root, include_helper=False)
+            result = MODULE.verify_package_tree(app_root, flatpak=True)
+            self.assertEqual(result["camilladsp_bin"], "absent")
+            self.assertEqual(result["helper_lib"], "absent")
+            self.assertTrue(result["rust_notices"].endswith("share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
+            self.assertTrue(result["license_dir"].endswith("share/licenses/lumacinema"))
+            self.assertTrue(result["metainfo"].endswith("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
+
+            # CLI invocation via stdin matches ci-release.yml Flatpak smoke-test step.
+            script_source = SCRIPT_PATH.read_text(encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-", str(app_root), "--flatpak"],
+                input=script_source,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("[OK] Package compliance verified", proc.stdout)
+            self.assertIn("helper=absent", proc.stdout)
+            self.assertIn("camilladsp=absent", proc.stdout)
+            self.assertIn("license_dir=", proc.stdout)
+
+            # Unexpected removed native helper fails in Flatpak mode.
+            populate_flatpak_tree(app_root, include_helper=True)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected removed native engine helper"):
+                MODULE.verify_package_tree(app_root, flatpak=True)
+
+        # 2. Root filesystem layout containing app/ subdirectory (e.g. root=/ with /app).
+        with tempfile.TemporaryDirectory() as tmp:
+            fs_root = Path(tmp)
+            populate_flatpak_tree(fs_root / "app", include_helper=False)
+            result = MODULE.verify_package_tree(fs_root, flatpak=True)
+            self.assertEqual(result["helper_lib"], "absent")
+            self.assertTrue(result["metainfo"].endswith("app/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
+
+            populate_flatpak_tree(fs_root / "app", include_helper=True)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected removed native engine helper"):
+                MODULE.verify_package_tree(fs_root, flatpak=True)
+
+        # 3. Missing each mandatory Flatpak notice file fails with an exact error.
+        for missing_rel, expected_err in (
+            ("share/licenses/lumacinema/third-party/RUST_CRATES.txt", "Missing Rust third-party notice file"),
+            ("share/licenses/lumacinema/UPSTREAM_LICENSES.md", "UPSTREAM_LICENSES.md"),
+            ("share/licenses/lumacinema/LGPL-2.1-or-later.txt", "LGPL-2.1-or-later.txt"),
+            ("share/licenses/lumacinema/LGPL-3.0-or-later.txt", "LGPL-3.0-or-later.txt"),
+            ("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml", "Missing AppStream metainfo file"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                app_root = Path(tmp)
+                populate_flatpak_tree(app_root, include_helper=False)
+                (app_root / missing_rel).unlink()
+                with self.assertRaisesRegex(MODULE.ComplianceError, expected_err):
+                    MODULE.verify_package_tree(app_root, flatpak=True)
 
     def test_flatpak_manifest_x86_64_lgpl_and_portal_posture(self) -> None:
         manifest_path = REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml"
@@ -309,6 +485,7 @@ class PackageComplianceTests(unittest.TestCase):
         namcap_text = (REPO_ROOT / "packaging/arch/check-namcap.sh").read_text(encoding="utf-8")
 
         self.assertIn("arch=('x86_64')", pkgbuild_text)
+        self.assertIn("LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt RUST_CRATES.txt", pkgbuild_text)
         self.assertNotIn("aarch64", pkgbuild_text)
         self.assertNotIn("plasma-wayland-protocols", pkgbuild_text)
         self.assertIn("-DENABLE_NVOF_PLUGIN=ON", pkgbuild_text)
