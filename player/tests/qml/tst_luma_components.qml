@@ -344,6 +344,44 @@ Item {
             compare(glass.surfaceColor, old ? Theme.theaterGlassSolid : Theme.theaterGlassTint)
         }
 
+        function test_glass_island_motion_active_false_keeps_surface_at_rest() {
+            const oldReduced = Theme.reducedMotion
+            Theme.reducedMotion = false
+
+            const glass = createTemporaryObject(glassComp, host, {
+                motionActive: false,
+                radius: Theme.radiusControlLg
+            })
+            verify(glass !== null)
+            compare(glass.motionActive, false)
+            compare(glass.hasLiveBackdrop, false)
+            compare(glass.radius, Theme.radiusControlLg)
+
+            const surface = findChild(glass, "glassIslandSurface")
+            verify(surface !== null)
+            compare(surface.radius, Theme.radiusControlLg)
+
+            const motionShell = findChild(glass, "glassIslandMotion")
+            verify(motionShell !== null)
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+            compare(motionShell.enterDuration, 0)
+            compare(motionShell.exitDuration, 0)
+
+            // Toggling visibility while motionActive is false must not trigger internal BentoMotion fade/scale
+            glass.visible = false
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+            glass.visible = true
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+
+            Theme.reducedMotion = oldReduced
+        }
+
         function test_vector_icon_svgtoqml_bank() {
             const icon = createTemporaryObject(iconComp, host)
             verify(icon !== null)

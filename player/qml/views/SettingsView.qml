@@ -82,7 +82,7 @@ Item {
 
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 原生 圆角 窗口 边框 theme dark light system home native rounded window frame corners")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
-    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
+    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 motion")
     readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile native libplacebo ffmpeg 实验引擎诊断")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night camilla camilladsp dsp 分频 crossover linkwitz butterworth 抖动 噪声整形 dither lipshitz shibata")
@@ -166,9 +166,9 @@ Item {
                         width: parent.width
                         height: 36
                         radius: Theme.radiusControlLg
-                        color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                        color: Theme.surfaceContainerHighest
                         border.width: 1
-                        border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
+                        border.color: Theme.borderSubtle
                         readonly property real targetY: Math.max(0, parent.activeCatIdx) * 40
                         transform: Translate {
                             y: activeCatPill.targetY
@@ -179,7 +179,7 @@ Item {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                             anchors.leftMargin: 3
                             width: 2.5; height: 16; radius: 1.25
-                            color: Theme.darkMode ? "#e8b44c" : Theme.accent
+                            color: Theme.uiAccent
                         }
                     }
 
@@ -2115,9 +2115,6 @@ Item {
                             visible: !!WaylandBridge
                             text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
                                   + " · 视频内容标记 " + (WaylandBridge && WaylandBridge.contentTypeAvailable ? "就绪" : "无")
-                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurActive
-                                                        ? "已启用"
-                                                        : (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "协议支持（应用未启用）" : "无"))
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
                         }
                     }

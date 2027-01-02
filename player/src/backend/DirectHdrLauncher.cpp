@@ -748,9 +748,14 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         break;
     case 24:
         if (data.isDouble()) {
-            const uint64_t reported = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
-            if (reported > m_estimatedFrameNumber) {
-                m_estimatedFrameNumber = reported;
+            const qint64 raw = data.toInteger(-1);
+            if (raw >= 0) {
+                // mpv's estimated-frame-number is 0-indexed (0 = first decoded frame) and is not
+                // re-emitted via observe_property on subsequent frames; keep monotonic count >= raw + 1.
+                const uint64_t count = static_cast<uint64_t>(raw) + 1ULL;
+                if (count > m_estimatedFrameNumber) {
+                    m_estimatedFrameNumber = count;
+                }
             }
         }
         break;

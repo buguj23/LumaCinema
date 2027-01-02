@@ -95,11 +95,8 @@ Item {
                     enterDuration: Theme.durDrawerEnter
                     exitDuration: Theme.durDrawerExit
 
-            Rectangle {
-                anchors.fill: parent; radius: 14
-                color: Theme.darkMode ? "#cc13161c" : Theme.bgRaised
-                border.width: 1
-                border.color: Theme.cardRim
+            BentoTile {
+                anchors.fill: parent
 
                 Column {
                     id: addCol
@@ -264,13 +261,13 @@ Item {
                     Rectangle {
                         id: srvNodeCard
                         required property var modelData
-                        width: parent.width; height: 68; radius: 12
+                        width: parent.width; height: 68; radius: Theme.radiusControlLg
                         color: srvNodeHover.hovered
-                               ? (Theme.darkMode ? "#1c202a" : Theme.bgRaised)
-                               : (Theme.darkMode ? "#cc13161c" : Theme.bgRaised)
+                               ? Theme.surfaceContainerHighest
+                               : Theme.bgRaised
                         border.width: 1
                         border.color: srvNodeHover.hovered
-                                      ? (Theme.darkMode ? "#50ffffff" : Theme.accent)
+                                      ? Theme.borderStrong
                                       : Theme.borderSubtle
                         Behavior on color { ColorAnimation { duration: Theme.durFast } }
                         Behavior on border.color { ColorAnimation { duration: Theme.durFast } }

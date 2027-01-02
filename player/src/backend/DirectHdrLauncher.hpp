@@ -139,6 +139,12 @@ public:
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
     uint64_t droppedFrames() const { return m_droppedFrames; }
     QString lastHwdecReason() const { return m_hwdecReason; }
+    void injectIpcPropertyForTest(int propertyId, const QString &propertyName, const QJsonValue &data) {
+        const bool wasActive = m_active;
+        m_active = true;
+        handleIpcPropertyChanged(propertyId, propertyName, data);
+        m_active = wasActive;
+    }
 
     // VapourSynth interpolation filters operate on the whole filter graph and, on
     // precise seeks, mpv has to run them over every frame from the preceding GOP
