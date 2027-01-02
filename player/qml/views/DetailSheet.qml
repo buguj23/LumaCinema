@@ -23,6 +23,7 @@ Item {
     onItemDataChanged: {
         if (itemData !== null) {
             displayItem = itemData
+            Theme.setAmbientOrDefault(itemData.accentColor)
             const pathKey = String(itemData.path || "")
             // Details arrive asynchronously for the same selected item; keep local toggle state and shelf.
             if (pathKey.length > 0 && pathKey === lastDetailPath) return
@@ -88,9 +89,9 @@ Item {
         height: Math.min(parent.height - 64, outerCol.implicitHeight + 52)
         radius: 18
         clip: true
-        color: Theme.bgRaised
+        color: Theme.surfaceContainerHigh
         border.width: 1
-        border.color: Theme.darkMode ? "#14ffffff" : Theme.borderStrong
+        border.color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, Theme.darkMode ? 0.42 : 0.55)
         scale: modal.isOpen ? 1.0 : 0.96
         transform: Translate {
             y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 12)
@@ -117,9 +118,9 @@ Item {
             anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
             height: 212
             gradient: Gradient {
-                GradientStop { position: 0.0; color: Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.0) }
-                GradientStop { position: 0.62; color: Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.86) }
-                GradientStop { position: 1.0; color: Theme.bgRaised }
+                GradientStop { position: 0.0; color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.0) }
+                GradientStop { position: 0.62; color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.86) }
+                GradientStop { position: 1.0; color: Theme.surfaceContainerHigh }
             }
         }
         // Top optical catch-light hairline
@@ -151,8 +152,8 @@ Item {
                     Rectangle {
                         visible: modal.artUrl.length > 0
                         width: 124; height: 180; radius: 12
-                        color: Theme.bgSunken
-                        border.width: 1; border.color: Theme.borderSubtle
+                        color: Theme.surfaceContainerLow
+                        border.width: 1; border.color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.45)
                         RoundedImage {
                             anchors.fill: parent
                             anchors.margins: 1
@@ -170,7 +171,7 @@ Item {
                             width: parent.width
                             Text {
                                 text: modal.activeItem ? (modal.activeItem.title || "Untitled") : ""
-                                color: Theme.ink1
+                                color: Theme.onSurface
                                 font.family: Theme.fontSans; font.pixelSize: 20; font.weight: Font.Bold
                                 width: parent.width - 36; elide: Text.ElideRight
                             }
@@ -180,7 +181,7 @@ Item {
                         // Metadata strip: Year · Container · Size · Duration · Ends At HH:MM
                         Text {
                             width: parent.width; wrapMode: Text.Wrap
-                            color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11
+                            color: Theme.onSurfaceVariant; font.family: Theme.fontMono; font.pixelSize: 11
                             text: {
                                 if (!modal.activeItem) return ""
                                 var p = []
@@ -214,8 +215,8 @@ Item {
                                     id: badgeChip
                                     required property string modelData
                                     height: 22; width: bt.implicitWidth + 14; radius: 6
-                                    color: Theme.bgSunken; border.width: 1; border.color: Theme.borderSubtle
-                                    Text { id: bt; anchors.centerIn: parent; text: badgeChip.modelData; color: Theme.ink1; font.pixelSize: 11; font.family: Theme.fontMono }
+                                    color: Theme.primaryContainer; border.width: 1; border.color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.40)
+                                    Text { id: bt; anchors.centerIn: parent; text: badgeChip.modelData; color: Theme.onPrimaryContainer; font.pixelSize: 11; font.family: Theme.fontMono }
                                 }
                             }
                         }
@@ -224,7 +225,7 @@ Item {
                             visible: modal.creditsLine.length > 0
                             width: parent.width
                             text: modal.creditsLine
-                            color: Theme.ink3
+                            color: Theme.onSurfaceVariant
                             font.family: Theme.fontSans; font.pixelSize: 11; lineHeight: 1.4
                             wrapMode: Text.Wrap; maximumLineCount: 2; elide: Text.ElideRight
                         }
@@ -233,7 +234,7 @@ Item {
                             visible: !!(modal.activeItem && modal.activeItem.overview && modal.activeItem.overview.length > 0)
                             width: parent.width
                             text: (modal.activeItem && modal.activeItem.overview) ? modal.activeItem.overview : ""
-                            color: Theme.ink2
+                            color: Theme.onSurfaceVariant
                             font.family: Theme.fontSans; font.pixelSize: 12; lineHeight: 1.5
                             wrapMode: Text.Wrap; maximumLineCount: 4; elide: Text.ElideRight
                         }
@@ -272,9 +273,9 @@ Item {
                             width: Math.min(parent.width, auxActionsRow.width + 10)
                             height: 46
                             radius: 12
-                            color: Theme.bgSunken
+                            color: Theme.surfaceContainerLow
                             border.width: 1
-                            border.color: Theme.cardRim
+                            border.color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.42)
 
                             Row {
                                 id: auxActionsRow
@@ -375,10 +376,10 @@ Item {
                     width: parent.width
                     spacing: 8
 
-                    Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+                    Rectangle { width: parent.width; height: 1; color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.42) }
                     Text {
                         text: "分集列表 (" + modal.episodeList.length + " 集 · 点击任意集连播)"
-                        color: Theme.ink1; font.pixelSize: 14; font.weight: Font.DemiBold
+                        color: Theme.onSurface; font.pixelSize: 14; font.weight: Font.DemiBold
                     }
 
                     Column {
@@ -390,7 +391,7 @@ Item {
                                 required property int index
                                 required property var modelData
                                 width: parent.width; height: 38; radius: 8
-                                color: epMa.containsMouse ? Theme.bgControl : Theme.bgSunken
+                                color: epMa.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerLow
 
                                 readonly property bool epWatched: modal.batchWatchedOverride >= 0 ? (modal.batchWatchedOverride === 1) : !!modelData.isWatched
                                 Row {
@@ -401,12 +402,12 @@ Item {
                                     VectorIcon { name: epRow.epWatched ? "check" : "play"; size: 12; color: epRow.epWatched ? Theme.badgeOk : Theme.uiAccent; anchors.verticalCenter: parent.verticalCenter }
                                     Text {
                                         text: (epRow.modelData.seasonEpisode || ("E" + (epRow.index + 1))) + "  ·  " + epRow.modelData.title
-                                        color: Theme.ink1; font.pixelSize: 12; font.weight: Font.Medium
+                                        color: Theme.onSurface; font.pixelSize: 12; font.weight: Font.Medium
                                         elide: Text.ElideRight; width: parent.width - 110; anchors.verticalCenter: parent.verticalCenter
                                     }
                                     Text {
                                         text: (epRow.modelData.resumeSec || 0) > 5 ? ("看到 " + Theme.formatTime(epRow.modelData.resumeSec)) : Theme.formatSize(epRow.modelData.sizeBytes)
-                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10
+                                        color: Theme.onSurfaceVariant; font.family: Theme.fontMono; font.pixelSize: 10
                                         width: 82; horizontalAlignment: Text.AlignRight; anchors.verticalCenter: parent.verticalCenter
                                     }
                                 }
@@ -430,7 +431,7 @@ Item {
                     width: parent.width
                     spacing: 8
 
-                    Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
+                    Rectangle { width: parent.width; height: 1; color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.42) }
                     Row {
                         spacing: 8
                         Rectangle {
@@ -440,7 +441,7 @@ Item {
                         }
                         Text {
                             text: "同色系影片 · Oklab 光谱策展"
-                            color: Theme.ink1; font.pixelSize: 13; font.weight: Font.DemiBold
+                            color: Theme.onSurface; font.pixelSize: 13; font.weight: Font.DemiBold
                         }
                     }
                     Row {
@@ -454,9 +455,9 @@ Item {
                                 width: Math.floor((parent.width - 40) / 5)
                                 height: 118
                                 radius: 8
-                                color: simMa.containsMouse ? Theme.bgControl : Theme.bgSunken
+                                color: simMa.containsMouse ? Theme.surfaceContainerHighest : Theme.surfaceContainerLow
                                 border.width: 1
-                                border.color: simMa.containsMouse ? Theme.uiAccent : Theme.borderSubtle
+                                border.color: simMa.containsMouse ? Theme.uiAccent : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.42)
                                 clip: true
 
                                 Column {
@@ -480,7 +481,7 @@ Item {
                                         width: parent.width - 10; anchors.horizontalCenter: parent.horizontalCenter
                                         height: 32; verticalAlignment: Text.AlignVCenter
                                         text: simCard.modelData.title || "Untitled"
-                                        color: Theme.ink1; font.pixelSize: 10; font.weight: Font.Medium
+                                        color: Theme.onSurface; font.pixelSize: 10; font.weight: Font.Medium
                                         elide: Text.ElideRight; maximumLineCount: 2; wrapMode: Text.Wrap
                                     }
                                 }
@@ -502,21 +503,21 @@ Item {
                     width: parent.width
                     height: visible ? 34 : 0
                     radius: 9
-                    color: Theme.bgSunken
+                    color: Theme.surfaceContainerLow
                     border.width: 1
-                    border.color: pathBarMa.containsMouse ? Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.35) : Theme.cardRim
+                    border.color: pathBarMa.containsMouse ? Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.35) : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.42)
 
                     Row {
                         anchors.fill: parent
                         anchors.leftMargin: 11
                         anchors.rightMargin: 11
                         spacing: 8
-                        VectorIcon { name: "folder"; size: 13; color: Theme.ink3; anchors.verticalCenter: parent.verticalCenter }
+                        VectorIcon { name: "folder"; size: 13; color: Theme.onSurfaceVariant; anchors.verticalCenter: parent.verticalCenter }
                         Text {
                             width: parent.width - 66
                             anchors.verticalCenter: parent.verticalCenter
                             text: modal.activeItem ? String(modal.activeItem.path || "") : ""
-                            color: Theme.ink3
+                            color: Theme.onSurfaceVariant
                             font.family: Theme.fontMono
                             font.pixelSize: 11
                             elide: Text.ElideMiddle
@@ -526,7 +527,7 @@ Item {
                         Text {
                             anchors.verticalCenter: parent.verticalCenter
                             text: "复制"
-                            color: pathBarMa.containsMouse ? Theme.uiAccent : Theme.ink3
+                            color: pathBarMa.containsMouse ? Theme.uiAccent : Theme.onSurfaceVariant
                             font.family: Theme.fontSans
                             font.pixelSize: 11
                             font.weight: Font.Medium

@@ -63,7 +63,6 @@ public:
     int patchArtworkBatch(const QVariantList &patches);
 
     Q_INVOKABLE QVariantMap itemAt(int row) const;
-    Q_INVOKABLE QVariantList allDisplayItems() const;
     Q_INVOKABLE QVariantList displayItems(int offset = 0, int limit = -1) const;
 
 signals:

@@ -339,15 +339,6 @@ QString HubClient::stitchScrapbookFrames(const QVariantList &frames, const QStri
     return QString();
 }
 
-void HubClient::saveScrapbookFrame(const QString &mediaPath,
-                                   const QString &title,
-                                   double timestampSec,
-                                   const QString &imagePath,
-                                   const QString &subtitleText) {
-    Q_UNUSED(imagePath);
-    captureScrapbookFrame(mediaPath, title, timestampSec, subtitleText, QString());
-}
-
 void HubClient::fetchSimilarColorFilms(const QString &mediaPath, const QString &hex, int limit) {
     const uint64_t seq = m_similarRequest.begin();
     QVariantMap params;

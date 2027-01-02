@@ -2,7 +2,7 @@
 <component type="desktop-application">
   <id>io.github.buguj23.LumaCinema</id>
   <metadata_license>CC0-1.0</metadata_license>
-  <project_license>MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0</project_license>
+  <project_license>MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND GPL-2.0-or-later AND GPL-3.0-or-later AND MPL-2.0 AND Apache-2.0 AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0</project_license>
 
   <name>LumaCinema</name>
   <summary>Linux-first Wayland/Vulkan HDR cinema player and local media library</summary>
@@ -34,11 +34,11 @@
   <screenshots>
     <screenshot type="default">
       <caption>Cinema Atelier library with generated calibration artwork</caption>
-      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/06d2affdd3b7397cc7a4b2cdc0b7844d904b2bf1/docs/screenshots/library.png</image>
+      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/0ca6eb7c84275daad5e3aa5c2c444a0b01eeb244/docs/screenshots/library.png</image>
     </screenshot>
     <screenshot>
       <caption>Playback controls and color settings with a generated calibration video</caption>
-      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/06d2affdd3b7397cc7a4b2cdc0b7844d904b2bf1/docs/screenshots/player_hdr.png</image>
+      <image>https://raw.githubusercontent.com/buguj23/LumaCinema/0ca6eb7c84275daad5e3aa5c2c444a0b01eeb244/docs/screenshots/player_hdr.png</image>
     </screenshot>
   </screenshots>
 
@@ -75,7 +75,7 @@
   <content_rating type="oars-1.1" />
 
   <releases>
-    <release version="0.7.0" date="2026-12-25">
+    <release version="0.7.0" date="2027-01-01">
       <description>
         <p>
           Hardens SSRF/DNS-rebinding defenses, Linux Secret Service credential storage, and

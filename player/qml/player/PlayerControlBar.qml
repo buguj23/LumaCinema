@@ -128,6 +128,11 @@ Item {
                 bar.checkScrubReleaseArrival()
             }
         }
+    }
+
+    Connections {
+        target: Player
+        enabled: bar.scrubbing && bar.releaseSeekTargetSec >= 0
         function onPositionChanged() {
             bar.checkScrubReleaseArrival()
         }
@@ -424,8 +429,10 @@ Item {
 
                 Text {
                     id: curTimeTxt
-                    text: Theme.formatTime(bar.scrubbing ? (bar.scrubRatio * Player.duration) : Player.position)
-                          + (bar.showSeekSpinner ? " · 缓冲中" : "")
+                    text: !bar.visible
+                          ? ""
+                          : (Theme.formatTime(bar.scrubbing ? (bar.scrubRatio * Player.duration) : Player.positionSeconds)
+                             + (bar.showSeekSpinner ? " · 缓冲中" : ""))
                     color: bar.showSeekSpinner ? Theme.accent : "#e6e8ee"
                     font.family: Theme.fontMono
                     font.pixelSize: 11
@@ -500,9 +507,11 @@ Item {
                         anchors.verticalCenter: parent.verticalCenter
                         width: parent.width
                         readonly property bool expanded: scrubMa.containsMouse || bar.scrubbing
-                        readonly property real progressRatio: bar.scrubbing
-                                ? bar.scrubRatio
-                                : (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0)
+                        readonly property real progressRatio: !bar.visible
+                                ? 0.0
+                                : (bar.scrubbing
+                                   ? bar.scrubRatio
+                                   : (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0))
                         height: bar.filmColorDna.length > 0 ? 11 : 6
                         transform: Scale {
                             origin.x: timelineRail.width * 0.5
@@ -650,9 +659,11 @@ Item {
                 // Clickable Remaining Time <-> Total Duration Toggle
                 Text {
                     id: remTimeTxt
-                    text: bar.showTotalTime
-                          ? Theme.formatTime(Player.duration)
-                          : Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * Player.duration) : Player.position, Player.duration)
+                    text: !bar.visible
+                          ? ""
+                          : (bar.showTotalTime
+                             ? Theme.formatTime(Player.duration)
+                             : Theme.formatRemaining(bar.scrubbing ? (bar.scrubRatio * Player.duration) : Player.positionSeconds, Player.duration))
                     color: timeToggleMa.containsMouse ? "#ffffff" : "#9aa2b1"
                     font.family: Theme.fontMono
                     font.pixelSize: 11
