@@ -4,7 +4,7 @@ import LumaCinema
 
 // LumaCinema v0.6 — Cinema Atelier Archival Poster Card
 // - Physical series slipcase stack spines (fan outward on hover)
-// - Pointer-tracked coated-paper specular foil sweep (poster_sheen.frag.qsb) + ±2.2° GPU micro-tilt
+// - Pointer-tracked coated-paper specular foil sweep + ±2.2° GPU micro-tilt
 // - Perforated 35mm film-frame progress ruler
 // - Oklab ambient spill trigger on hover + zero-layout-shift GPU interaction
 Item {
