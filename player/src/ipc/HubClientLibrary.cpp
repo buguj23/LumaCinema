@@ -6,20 +6,78 @@ namespace luma {
 
 namespace {
 constexpr int kLibraryPageSize = 300;
+constexpr int kMaxCatalogProjectionItems = 500;
+}
+
+QVariantMap HubClient::CompactCatalogItem::toVariantMap() const {
+    QVariantMap m;
+    m[QStringLiteral("path")] = path;
+    m[QStringLiteral("title")] = title;
+    if (!posterPath.isEmpty()) m[QStringLiteral("posterPath")] = posterPath;
+    if (!backdropPath.isEmpty()) m[QStringLiteral("backdropPath")] = backdropPath;
+    if (!accentColor.isEmpty()) m[QStringLiteral("accentColor")] = accentColor;
+    if (!seasonEpisode.isEmpty()) m[QStringLiteral("seasonEpisode")] = seasonEpisode;
+    if (!container.isEmpty()) m[QStringLiteral("container")] = container;
+    if (!badges.isEmpty()) m[QStringLiteral("badges")] = badges;
+    if (sourceId != 0) m[QStringLiteral("sourceId")] = sourceId;
+    if (resumeSec > 0.0) m[QStringLiteral("resumeSec")] = resumeSec;
+    m[QStringLiteral("isFavorite")] = isFavorite;
+    return m;
+}
+
+QVariantList HubClient::allLibraryItems() const {
+    if (m_catalogProjection.isEmpty()) {
+        return {};
+    }
+    QVariantList out;
+    out.reserve(m_catalogProjection.size());
+    for (const CompactCatalogItem &entry : m_catalogProjection) {
+        out.append(entry.toVariantMap());
+    }
+    return out;
 }
 
 void HubClient::refreshCatalog() {
-    // Lightweight summary catalog for global search / playback accent / ticket forge, independent
-    // of the lazy-paged visible library window so loading more pages never shrinks the catalog.
+    // Bounded compact catalog projection for quick lookup / picker fallback without duplicating
+    // 2,000 full QVariantMap entries on the client heap.
     const uint64_t allSeq = m_allLibRequest.begin();
     callRpcAsync(QStringLiteral("library.list"),
                  {{QStringLiteral("limit"), 2000}, {QStringLiteral("summary"), true}}, 8000,
                  [this, allSeq](bool ok, const QVariantMap &res) {
                      if (ok && m_allLibRequest.isCurrent(allSeq)) {
-                         m_allLibraryItems = res.value(QStringLiteral("items")).toList();
+                         const QVariantList raw = res.value(QStringLiteral("items")).toList();
+                         const qsizetype keep = std::min<qsizetype>(raw.size(), kMaxCatalogProjectionItems);
+                         m_catalogProjection.clear();
+                         m_catalogProjection.reserve(keep);
+                         m_catalogPathIndex.clear();
+                         m_catalogPathIndex.reserve(keep);
+                         for (qsizetype i = 0; i < keep; ++i) {
+                             const QVariantMap item = raw[i].toMap();
+                             CompactCatalogItem compact;
+                             compact.path = item.value(QStringLiteral("path")).toString();
+                             compact.title = item.value(QStringLiteral("title")).toString();
+                             compact.posterPath = item.value(QStringLiteral("posterPath")).toString();
+                             compact.backdropPath = item.value(QStringLiteral("backdropPath")).toString();
+                             compact.accentColor = item.value(QStringLiteral("accentColor")).toString();
+                             compact.seasonEpisode = item.value(QStringLiteral("seasonEpisode")).toString();
+                             compact.container = item.value(QStringLiteral("container")).toString();
+                             for (const QVariant &b : item.value(QStringLiteral("badges")).toList()) {
+                                 compact.badges.append(b.toString());
+                             }
+                             compact.sourceId = item.value(QStringLiteral("sourceId")).toInt();
+                             compact.resumeSec = item.value(QStringLiteral("resumeSec")).toDouble();
+                             compact.isFavorite = item.value(QStringLiteral("isFavorite")).toBool();
+                             const int idx = static_cast<int>(m_catalogProjection.size());
+                             if (!compact.path.isEmpty() && !m_catalogPathIndex.contains(compact.path)) {
+                                 m_catalogPathIndex.insert(compact.path, idx);
+                             }
+                             m_catalogProjection.append(std::move(compact));
+                         }
+                         bumpLibraryRevision();
                          emit allLibraryChanged();
                      }
-                 });
+                 },
+                 [this, allSeq]() { return !m_allLibRequest.isCurrent(allSeq); });
 }
 
 void HubClient::refreshLibrary(const QString &query, const QString &filter, const QString &folder) {
@@ -75,24 +133,16 @@ void HubClient::fetchLibraryPage(uint64_t seq, bool append) {
                      m_libraryNextCursor = nextCursor;
 
                      if (append) {
-                         if (!page.isEmpty()) {
-                             const int baseIdx = static_cast<int>(m_libraryItems.size());
-                             m_libraryItems.append(page);
-                             m_libraryPathIndex.reserve(m_libraryItems.size());
-                             for (int i = 0; i < page.size(); ++i) {
-                                 const QString p = page[i].toMap().value(QStringLiteral("path")).toString();
-                                 if (!p.isEmpty() && !m_libraryPathIndex.contains(p)) {
-                                     m_libraryPathIndex.insert(p, baseIdx + i);
-                                 }
-                             }
+                         if (!page.isEmpty() && m_libraryModel) {
                              m_libraryModel->appendRawItems(page);
                          }
                      } else {
-                         m_libraryItems = page;
-                         rebuildLibraryPathIndex();
-                         m_libraryModel->setRawItems(m_libraryItems);
+                         if (m_libraryModel) {
+                             m_libraryModel->setRawItems(page);
+                         }
                          m_libraryLoaded = true;
                      }
+                     bumpLibraryRevision();
                      emit libraryPageStateChanged();
                      emit libraryChanged();
                  },
@@ -235,61 +285,19 @@ void HubClient::refreshFolders() {
 }
 
 
-void HubClient::rebuildLibraryPathIndex() {
-    m_libraryPathIndex.clear();
-    m_libraryPathIndex.reserve(m_libraryItems.size());
-    for (int i = 0; i < m_libraryItems.size(); ++i) {
-        const QString p = m_libraryItems[i].toMap().value(QStringLiteral("path")).toString();
-        if (!p.isEmpty() && !m_libraryPathIndex.contains(p)) {
-            m_libraryPathIndex.insert(p, i);
-        }
-    }
-}
-
 bool HubClient::patchLibraryProgressInPlace(const QString &path,
                                             double resumeSec,
                                             double durationSec,
                                             bool clearAll,
                                             bool completed,
                                             bool emitSignal) {
-    auto applyOne = [&](int i) {
-        QVariantMap item = m_libraryItems[i].toMap();
-        const double dur = clearAll ? item.value(QStringLiteral("durationSec")).toDouble() : durationSec;
-        const bool finished = (!clearAll && completed);
-        const bool nearEof = (!clearAll && dur > 1.0 && resumeSec >= dur * 0.99 && (dur - resumeSec) <= 1.0);
-        const double storedPos = (clearAll || finished || nearEof)
-                                     ? 0.0
-                                     : std::max(0.0, resumeSec);
-        item[QStringLiteral("resumeSec")] = storedPos;
-        if (!clearAll && dur > 1.0) {
-            item[QStringLiteral("durationSec")] = dur;
-        }
-        item[QStringLiteral("progress")] = (dur > 1.0) ? std::clamp(storedPos / dur, 0.0, 1.0) : 0.0;
-        if (finished) {
-            item[QStringLiteral("isWatched")] = true;
-        }
-        m_libraryItems[i] = item;
-    };
-
-    bool mutated = false;
-    if (clearAll) {
-        for (int i = 0; i < m_libraryItems.size(); ++i) {
-            applyOne(i);
-            mutated = true;
-        }
-    } else {
-        const auto idxIt = m_libraryPathIndex.constFind(path);
-        if (idxIt != m_libraryPathIndex.constEnd()) {
-            const int i = idxIt.value();
-            if (i >= 0 && i < m_libraryItems.size()) {
-                applyOne(i);
-                mutated = true;
-            }
-        }
+    if (!m_libraryModel) {
+        return false;
     }
+    const bool mutated = m_libraryModel->patchProgress(path, resumeSec, durationSec, clearAll, completed);
     if (mutated) {
-        m_libraryModel->patchProgress(path, resumeSec, durationSec, clearAll, completed);
         if (clearAll) {
+            bumpLibraryRevision();
             emit libraryChanged();
         } else if (emitSignal) {
             emit progressPatched(path, resumeSec, durationSec, completed);

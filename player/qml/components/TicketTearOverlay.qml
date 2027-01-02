@@ -152,7 +152,7 @@ Item {
                 opacity: tearRoot.torn ? 0.94 : 0.0
                 scale: tearRoot.torn ? 1.0 : 1.75
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 180; easing.type: Easing.OutCubic } }
-                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 220; easing.type: Easing.OutBack } }
+                Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
 
                 Text {
                     anchors.centerIn: parent

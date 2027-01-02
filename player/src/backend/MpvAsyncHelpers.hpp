@@ -18,7 +18,6 @@ inline constexpr uint64_t kScreenshotMin = 1001;
 inline constexpr uint64_t kScreenshotMax = 99999;
 inline constexpr uint64_t kAsyncPropertyMin = 100000;
 inline constexpr uint64_t kAsyncPropertyMax = (uint64_t{1} << 62) - 1;
-inline constexpr uint64_t kNativeReplyBase = uint64_t{1} << 62;
 
 inline constexpr uint64_t kObserveTrackList = 18;
 inline constexpr uint64_t kObserveChapterList = 19;

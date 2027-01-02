@@ -48,7 +48,8 @@ void HubClient::searchDialogue(const QString &query, int limit) {
                      m_dialogueSearching = false;
                      m_dialogueHits = ok ? res.value(QStringLiteral("hits")).toList() : QVariantList{};
                      emit dialogueHitsChanged();
-                 });
+                 },
+                 [this, seq]() { return !m_dialogueRequest.isCurrent(seq); });
 }
 
 void HubClient::clearDialogueHits() {
@@ -126,7 +127,7 @@ void HubClient::refreshScrapbook(const QString &mediaPathFilter) {
             m_scrapbookFrames = res.value(QStringLiteral("frames")).toList();
             emit scrapbookChanged();
         }
-    });
+    }, [this, seq]() { return !m_scrapbookRequest.isCurrent(seq); });
 }
 
 void HubClient::deleteScrapbookFrame(int id) {

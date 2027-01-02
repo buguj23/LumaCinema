@@ -629,8 +629,28 @@ void MediaLibraryModel::rebuildDisplayItems() {
     emit countChanged();
 }
 
-void MediaLibraryModel::removePaths(const QSet<QString> &paths) {
-    if (paths.isEmpty()) return;
+QVariantMap MediaLibraryModel::rawItemByPath(const QString &path) const {
+    const auto it = m_rawPathIndex.constFind(path);
+    if (it == m_rawPathIndex.constEnd()) return {};
+    const int idx = it.value();
+    if (idx < 0 || idx >= m_rawItems.size()) return {};
+    return m_rawItems[idx].toMap();
+}
+
+QVariantList MediaLibraryModel::rawPaths() const {
+    QVariantList paths;
+    paths.reserve(m_rawItems.size());
+    for (const QVariant &v : m_rawItems) {
+        const QString p = v.toMap().value(QStringLiteral("path")).toString();
+        if (!p.isEmpty()) {
+            paths.append(p);
+        }
+    }
+    return paths;
+}
+
+bool MediaLibraryModel::removePaths(const QSet<QString> &paths) {
+    if (paths.isEmpty()) return false;
 
     bool rawRemoved = false;
     for (int i = m_rawItems.size() - 1; i >= 0; --i) {
@@ -654,7 +674,7 @@ void MediaLibraryModel::removePaths(const QSet<QString> &paths) {
             matched.append({loc.row, loc.episodeIndex});
         }
     }
-    if (matched.isEmpty()) return;
+    if (matched.isEmpty()) return rawRemoved;
 
     // Sort descending by (row, episodeIndex) so removing a row or episode never
     // invalidates earlier row/episode indices still pending in this batch.
@@ -720,17 +740,18 @@ void MediaLibraryModel::removePaths(const QSet<QString> &paths) {
         rebuildDisplayPathIndex();
         emit countChanged();
     }
+    return rawRemoved || removedAnyRow;
 }
 
-void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse) {
-    if (paths.isEmpty()) return;
+bool MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite, bool removeWhenFalse) {
+    if (paths.isEmpty()) return false;
 
     if (!favorite && removeWhenFalse) {
-        removePaths(paths);
-        return;
+        return removePaths(paths);
     }
 
     // Keep raw items synchronized in O(K) via m_rawPathIndex
+    bool anyMutated = false;
     for (const QString &p : paths) {
         const auto rawIt = m_rawPathIndex.constFind(p);
         if (rawIt == m_rawPathIndex.constEnd()) continue;
@@ -739,6 +760,7 @@ void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite,
         QVariantMap item = m_rawItems[idx].toMap();
         item[QStringLiteral("isFavorite")] = favorite;
         m_rawItems[idx] = item;
+        anyMutated = true;
     }
 
     // Incremental in-place dataChanged() in O(K) without tearing down GridView delegates!
@@ -752,7 +774,7 @@ void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite,
             matched.append({loc.row, loc.episodeIndex});
         }
     }
-    if (matched.isEmpty()) return;
+    if (matched.isEmpty()) return anyMutated;
 
     std::sort(matched.begin(), matched.end());
     qsizetype cursor = 0;
@@ -787,19 +809,21 @@ void MediaLibraryModel::patchFavorite(const QSet<QString> &paths, bool favorite,
             m_displayItems[row] = item;
             const QModelIndex idx = index(row);
             emit dataChanged(idx, idx, {ItemDataRole, IsFavoriteRole});
+            anyMutated = true;
         }
         cursor = end;
     }
+    return anyMutated;
 }
 
-void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue) {
-    if (paths.isEmpty()) return;
+bool MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, bool removeWhenTrue) {
+    if (paths.isEmpty()) return false;
 
     if (watched && removeWhenTrue) {
-        removePaths(paths);
-        return;
+        return removePaths(paths);
     }
 
+    bool anyMutated = false;
     for (const QString &p : paths) {
         const auto rawIt = m_rawPathIndex.constFind(p);
         if (rawIt == m_rawPathIndex.constEnd()) continue;
@@ -808,6 +832,7 @@ void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, b
         QVariantMap item = m_rawItems[idx].toMap();
         item[QStringLiteral("isWatched")] = watched;
         m_rawItems[idx] = item;
+        anyMutated = true;
     }
 
     QList<std::pair<int, int>> matched;
@@ -820,7 +845,7 @@ void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, b
             matched.append({loc.row, loc.episodeIndex});
         }
     }
-    if (matched.isEmpty()) return;
+    if (matched.isEmpty()) return anyMutated;
 
     std::sort(matched.begin(), matched.end());
     qsizetype cursor = 0;
@@ -855,12 +880,14 @@ void MediaLibraryModel::patchWatched(const QSet<QString> &paths, bool watched, b
             m_displayItems[row] = item;
             const QModelIndex idx = index(row);
             emit dataChanged(idx, idx, {ItemDataRole, IsWatchedRole});
+            anyMutated = true;
         }
         cursor = end;
     }
+    return anyMutated;
 }
 
-void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
+bool MediaLibraryModel::patchProgress(const QString &path, double resumeSec, double durationSec, bool clearAll, bool completed) {
     auto applyOne = [&](QVariantMap &item) -> bool {
         if (!clearAll && item.value(QStringLiteral("path")).toString() != path) {
             return false;
@@ -882,6 +909,7 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
         return true;
     };
 
+    bool anyMutated = false;
     if (!clearAll) {
         const auto rawIt = m_rawPathIndex.constFind(path);
         if (rawIt != m_rawPathIndex.constEnd()) {
@@ -890,6 +918,7 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
                 QVariantMap item = m_rawItems[idx].toMap();
                 if (applyOne(item)) {
                     m_rawItems[idx] = item;
+                    anyMutated = true;
                 }
             }
         }
@@ -917,16 +946,18 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
                     m_displayItems[loc.row] = item;
                     const QModelIndex idx = index(loc.row);
                     emit dataChanged(idx, idx, {ItemDataRole, ProgressRole, IsWatchedRole});
+                    anyMutated = true;
                 }
             }
         }
-        return;
+        return anyMutated;
     }
 
     for (int i = 0; i < m_rawItems.size(); ++i) {
         QVariantMap item = m_rawItems[i].toMap();
         if (applyOne(item)) {
             m_rawItems[i] = item;
+            anyMutated = true;
         }
     }
 
@@ -954,8 +985,10 @@ void MediaLibraryModel::patchProgress(const QString &path, double resumeSec, dou
             m_displayItems[row] = item;
             const QModelIndex idx = index(row);
             emit dataChanged(idx, idx, {ItemDataRole, ProgressRole, IsWatchedRole});
+            anyMutated = true;
         }
     }
+    return anyMutated;
 }
 
 int MediaLibraryModel::patchArtworkBatch(const QVariantList &patches) {

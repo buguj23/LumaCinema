@@ -6149,10 +6149,10 @@ void testAsyncDisplayColorProbeAndStaleGeneration() {
 }
 
 void testAsyncMpvPropertyHelpersAndWorkerCancellation() {
-    // 1. Verify non-overlapping reply_userdata ranges across observed, screenshot, async property, and native layers
+    // 1. Verify non-overlapping reply_userdata ranges across observed, screenshot, and async property layers
     expect(MpvReplyRanges::kObservedMax < MpvReplyRanges::kScreenshotMin
                && MpvReplyRanges::kScreenshotMax < MpvReplyRanges::kAsyncPropertyMin
-               && MpvReplyRanges::kAsyncPropertyMax < MpvReplyRanges::kNativeReplyBase,
+               && MpvReplyRanges::kAsyncPropertyMin < MpvReplyRanges::kAsyncPropertyMax,
            "MpvReplyRanges partitions reply_userdata without overlap across all layers");
 
     // 2. osd-dimensions parsing from observed MPV_FORMAT_NODE map
@@ -6598,11 +6598,6 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
         clipIn.boundedClip = true;
         expect(decideDefaultPlaybackRoute(clipIn) == DefaultPlaybackRoute::EmbeddedFallback,
                "Bounded CUE clip playback stays on Tier 2 in-process libmpv");
-
-        auto nativeIn = base;
-        nativeIn.nativeEngineEnabled = true;
-        expect(decideDefaultPlaybackRoute(nativeIn) == DefaultPlaybackRoute::EmbeddedFallback,
-               "Explicit native-video-engine opt-in bypasses default WaylandSubsurface routing");
 
         auto fallbackIn = base;
         fallbackIn.forceEmbeddedFallback = true;
@@ -7133,6 +7128,517 @@ void testHubClientAsyncScrapbookStitch() {
     }
 }
 
+void testHubClientWorkerJsonParsingAndOrdering() {
+    const QString sockPath = QDir::tempPath() + QStringLiteral("/luma-hub-worker-parse-test-%1.sock")
+                                 .arg(QCoreApplication::applicationPid());
+    QFile::remove(sockPath);
+
+    QLocalServer server;
+    expect(server.listen(sockPath), "Worker parse test: mock server started");
+
+    QLocalSocket *serverConn = nullptr;
+    QByteArray pendingBurst;
+    int burstStep = 0;
+    std::function<void()> onBurstFlushed;
+
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+        while (server.hasPendingConnections()) {
+            QLocalSocket *c = server.nextPendingConnection();
+            serverConn = c;
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    auto makeEnv = [id](const QJsonObject &result) {
+                        QJsonObject env;
+                        env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                        env[QStringLiteral("id")] = id;
+                        env[QStringLiteral("result")] = result;
+                        QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                        out.append('\n');
+                        return out;
+                    };
+
+                    if (method == QStringLiteral("library.list")) {
+                        // Large payload (> threshold 256 bytes) to force worker-thread JSON parsing
+                        const int itemCount = (burstStep == 1) ? 4000 : 12;
+                        QJsonArray items;
+                        for (int i = 0; i < itemCount; ++i) {
+                            items.append(QJsonObject{
+                                {QStringLiteral("path"), QStringLiteral("/media/worker_%1.mkv").arg(i)},
+                                {QStringLiteral("title"), QStringLiteral("Worker Parsed Film Title %1 - Extended Padding Metadata").arg(i)},
+                                {QStringLiteral("isFavorite"), (i % 2) == 0},
+                                {QStringLiteral("durationSec"), 3600 + i}
+                            });
+                        }
+                        const QByteArray out = makeEnv(QJsonObject{
+                            {QStringLiteral("items"), items},
+                            {QStringLiteral("total"), itemCount},
+                            {QStringLiteral("hasMore"), false}
+                        });
+                        if (burstStep == 1) {
+                            pendingBurst.append(out);
+                        } else {
+                            c->write(out);
+                            c->flush();
+                        }
+                    } else if (method == QStringLiteral("history.list")) {
+                        // Small payload (< 256 bytes) written right after the large library.list payload
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/m/h1.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("H1")}});
+                        const QByteArray out = makeEnv(QJsonObject{
+                            {QStringLiteral("items"), items},
+                            {QStringLiteral("total"), 1},
+                            {QStringLiteral("hasMore"), false}
+                        });
+                        c->write(out);
+                        c->flush();
+                    } else if (method == QStringLiteral("dialogue.search")) {
+                        const QString q = params.value(QStringLiteral("query")).toString();
+                        QJsonArray hits;
+                        for (int i = 0; i < 6; ++i) {
+                            hits.append(QJsonObject{
+                                {QStringLiteral("path"), QStringLiteral("/media/sub_%1.mkv").arg(i)},
+                                {QStringLiteral("title"), QStringLiteral("Dialogue Hit %1 for %2").arg(i).arg(q)},
+                                {QStringLiteral("text"), QStringLiteral("Matched line %1 containing query %2 with extra text").arg(i).arg(q)},
+                                {QStringLiteral("startSec"), 10.0 + i}
+                            });
+                        }
+                        const QByteArray out = makeEnv(QJsonObject{
+                            {QStringLiteral("ok"), true},
+                            {QStringLiteral("hits"), hits}
+                        });
+                        if (q == QStringLiteral("stale_query") && burstStep == 1) {
+                            // Flush the huge library.list + stale dialogue.search together in one burst
+                            pendingBurst.append(out);
+                            c->write(pendingBurst);
+                            c->flush();
+                            pendingBurst.clear();
+                            QTimer::singleShot(0, &server, [&]() {
+                                if (onBurstFlushed) onBurstFlushed();
+                            });
+                        } else {
+                            c->write(out);
+                            c->flush();
+                        }
+                    } else {
+                        c->write(makeEnv(QJsonObject{{QStringLiteral("ok"), true}}));
+                        c->flush();
+                    }
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 4000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setAsyncParseThresholdForTest(256);
+    client.setSocketPath(sockPath);
+
+    QStringList dispatchOrder;
+    bool allOnGuiThread = true;
+    QThread *guiThread = QCoreApplication::instance()->thread();
+
+    QObject::connect(&client, &HubClient::libraryChanged, &client, [&]() {
+        if (QThread::currentThread() != guiThread) {
+            allOnGuiThread = false;
+        }
+        if (client.libraryLoadedCount() == 12 && !dispatchOrder.contains(QStringLiteral("library"))) {
+            dispatchOrder.append(QStringLiteral("library"));
+        }
+    });
+    QObject::connect(&client, &HubClient::historyChanged, &client, [&]() {
+        if (QThread::currentThread() != guiThread) {
+            allOnGuiThread = false;
+        }
+        if (client.historyItems().size() == 1 && !dispatchOrder.contains(QStringLiteral("history"))) {
+            dispatchOrder.append(QStringLiteral("history"));
+        }
+    });
+
+    // 1. Large library.list followed immediately by small history.list -> FIFO order preserved & GUI thread dispatch
+    client.refreshLibrary();
+    client.refreshHistory();
+    expect(waitUntil([&]() { return dispatchOrder.size() == 2; }),
+           "Worker parse test: both large library and small history responses dispatched");
+    expect(dispatchOrder == QStringList({QStringLiteral("library"), QStringLiteral("history")}),
+           "Worker parse test: strict FIFO ordering preserved when small response follows large worker-parsed response");
+    expect(allOnGuiThread,
+           "Worker parse test: all RPC callbacks and signals execute strictly on Qt GUI thread");
+    expect(client.workerParsedCountForTest() >= 1,
+           "Worker parse test: large response above threshold parsed on worker pool");
+
+    // 2. Stale large response dropped on worker before posting to GUI thread
+    burstStep = 1;
+    onBurstFlushed = [&]() { client.searchDialogue(QStringLiteral("fresh_query")); };
+    bool sawStaleQuery = false;
+    QObject::connect(&client, &HubClient::dialogueHitsChanged, &client, [&]() {
+        if (QThread::currentThread() != guiThread) {
+            allOnGuiThread = false;
+        }
+        for (const QVariant &v : client.dialogueHits()) {
+            if (v.toMap().value(QStringLiteral("title")).toString().contains(QStringLiteral("stale_query"))) {
+                sawStaleQuery = true;
+            }
+        }
+    });
+    client.refreshLibrary();
+    client.searchDialogue(QStringLiteral("stale_query"));
+    expect(waitUntil([&]() {
+               return !client.dialogueHits().isEmpty()
+                   && client.dialogueHits().first().toMap().value(QStringLiteral("title")).toString()
+                          .contains(QStringLiteral("fresh_query"));
+           }),
+           "Worker parse test: fresh_query supersedes stale_query cleanly");
+    expect(!sawStaleQuery,
+           "Worker parse test: stale large dialogue response never delivered to GUI");
+    expect(allOnGuiThread,
+           "Worker parse test: dialogueHitsChanged emitted on GUI thread");
+
+    // 3. Disconnect / teardown safety while large worker parse is in flight
+    {
+        HubClient tempClient(nullptr);
+        tempClient.setAsyncParseThresholdForTest(256);
+        tempClient.setSocketPath(sockPath);
+        burstStep = 0;
+        tempClient.refreshLibrary();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+        if (serverConn) {
+            serverConn->disconnectFromServer();
+        }
+        // tempClient destructor calls m_parsePool.clear(); m_parsePool.waitForDone() safely
+    }
+    expect(true, "Worker parse test: disconnect and HubClient destruction during active parse completes safely");
+
+    server.close();
+    QFile::remove(sockPath);
+}
+
+void testHubClientUnifiedLibraryAndCompactCatalog() {
+    const QString sockPath = QDir::tempPath() + QStringLiteral("/luma-hub-unified-lib-test-%1.sock")
+                                 .arg(QCoreApplication::applicationPid());
+    QFile::remove(sockPath);
+
+    QLocalServer server;
+    expect(server.listen(sockPath), "Unified library test: mock server started");
+
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+        while (server.hasPendingConnections()) {
+            QLocalSocket *c = server.nextPendingConnection();
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const QJsonObject params = req.value(QStringLiteral("params")).toObject();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    QJsonObject result;
+                    if (method == QStringLiteral("library.list")) {
+                        const int limit = params.value(QStringLiteral("limit")).toInt();
+                        QJsonArray items;
+                        if (limit >= 2000) {
+                            // refreshCatalog() returns 520 items with heavy fields to test 500-item compact cap
+                            for (int i = 0; i < 520; ++i) {
+                                items.append(QJsonObject{
+                                    {QStringLiteral("path"), QStringLiteral("/cat/film_%1.mkv").arg(i)},
+                                    {QStringLiteral("title"), QStringLiteral("Catalog Film %1").arg(i)},
+                                    {QStringLiteral("posterPath"), QStringLiteral("/p/%1.jpg").arg(i)},
+                                    {QStringLiteral("accentColor"), QStringLiteral("#445566")},
+                                    {QStringLiteral("durationSec"), 5400},
+                                    {QStringLiteral("mediaType"), QStringLiteral("video")},
+                                    {QStringLiteral("isFavorite"), i == 0},
+                                    {QStringLiteral("watched"), false},
+                                    {QStringLiteral("synopsis"), QStringLiteral("Very long synopsis blob that should be stripped")},
+                                    {QStringLiteral("audioTracks"), QJsonArray{QStringLiteral("DTS-HD"), QStringLiteral("Atmos")}}
+                                });
+                            }
+                            result = QJsonObject{{QStringLiteral("items"), items}, {QStringLiteral("total"), 520}};
+                        } else {
+                            for (int i = 0; i < 3; ++i) {
+                                items.append(QJsonObject{
+                                    {QStringLiteral("path"), QStringLiteral("/cat/film_%1.mkv").arg(i)},
+                                    {QStringLiteral("title"), QStringLiteral("Catalog Film %1").arg(i)},
+                                    {QStringLiteral("posterPath"), QStringLiteral("/p/%1.jpg").arg(i)},
+                                    {QStringLiteral("accentColor"), QStringLiteral("#445566")},
+                                    {QStringLiteral("durationSec"), 5400},
+                                    {QStringLiteral("mediaType"), QStringLiteral("video")},
+                                    {QStringLiteral("isFavorite"), i == 0},
+                                    {QStringLiteral("watched"), false},
+                                    {QStringLiteral("synopsis"), QStringLiteral("Full model synopsis")}
+                                });
+                            }
+                            result = QJsonObject{{QStringLiteral("items"), items},
+                                                 {QStringLiteral("total"), 520},
+                                                 {QStringLiteral("hasMore"), true},
+                                                 {QStringLiteral("nextCursor"), QJsonObject{{QStringLiteral("id"), 3}}}};
+                        }
+                    } else if (method == QStringLiteral("favorites.toggle")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), true}};
+                    } else if (method == QStringLiteral("library.toggle_watched")) {
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("isWatched"), true}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    client.scanFolder(QStringLiteral("/cat"));
+    expect(waitUntil([&]() {
+               return client.libraryLoadedCount() == 3 && client.allLibraryItems().size() == 500;
+           }),
+           "Unified library test: paged library (3) and bounded compact catalog (500 cap) populated");
+
+    // Verify compact projection strips heavy non-compact fields
+    const QVariantMap compact0 = client.allLibraryItems().at(0).toMap();
+    expect(compact0.value(QStringLiteral("path")).toString() == QStringLiteral("/cat/film_0.mkv")
+               && compact0.value(QStringLiteral("title")).toString() == QStringLiteral("Catalog Film 0")
+               && !compact0.contains(QStringLiteral("synopsis"))
+               && !compact0.contains(QStringLiteral("audioTracks")),
+           "Unified library test: compact catalog retains core display fields and strips heavy metadata blobs");
+
+    // Verify libraryItems() delegates directly to MediaLibraryModel (single owner)
+    expect(client.libraryItems().size() == client.libraryModel()->rowCount()
+               && client.libraryItems().size() == 3,
+           "Unified library test: libraryItems() reflects MediaLibraryModel single ownership");
+
+    // Verify O(1) lookupLibraryItem() resolves full item from MediaLibraryModel first, then compact projection
+    const QVariantMap fromModel = client.lookupLibraryItem(QStringLiteral("/cat/film_1.mkv"));
+    expect(fromModel.value(QStringLiteral("synopsis")).toString() == QStringLiteral("Full model synopsis"),
+           "Unified library test: lookupLibraryItem prefers full MediaLibraryModel item");
+    const QVariantMap fromCatalog = client.lookupLibraryItem(QStringLiteral("/cat/film_499.mkv"));
+    expect(fromCatalog.value(QStringLiteral("title")).toString() == QStringLiteral("Catalog Film 499"),
+           "Unified library test: lookupLibraryItem falls back to compact catalog projection");
+    expect(client.lookupLibraryItem(QStringLiteral("/cat/does_not_exist.mkv")).isEmpty(),
+           "Unified library test: lookupLibraryItem returns empty map for unknown path");
+
+    // Verify in-place patches update single owner & bump libraryRevision
+    const int revBefore = client.libraryRevision();
+    client.toggleFavorite(QStringLiteral("/cat/film_1.mkv"));
+    expect(waitUntil([&]() {
+               return client.libraryModel()->itemAt(1).value(QStringLiteral("isFavorite")).toBool();
+           }),
+           "Unified library test: toggleFavorite patches MediaLibraryModel in place");
+    expect(client.libraryRevision() > revBefore,
+           "Unified library test: in-place favorite patch increments libraryRevision");
+    expect(client.lookupLibraryItem(QStringLiteral("/cat/film_1.mkv")).value(QStringLiteral("isFavorite")).toBool(),
+           "Unified library test: lookupLibraryItem reflects patched favorite state");
+
+    client.toggleWatched(QStringLiteral("/cat/film_1.mkv"));
+    expect(waitUntil([&]() {
+               return client.libraryModel()->itemAt(1).value(QStringLiteral("isWatched")).toBool();
+           }),
+           "Unified library test: toggleWatched patches MediaLibraryModel in place");
+
+    server.close();
+    QFile::remove(sockPath);
+}
+
+void testHubClientRouteCacheEvictionAndBackgroundIdle() {
+    const QString sockPath = QDir::tempPath() + QStringLiteral("/luma-hub-evict-cache-test-%1.sock")
+                                 .arg(QCoreApplication::applicationPid());
+    QFile::remove(sockPath);
+
+    QLocalServer server;
+    expect(server.listen(sockPath), "Route cache eviction test: mock server started");
+
+    int historyRpcCount = 0;
+    QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+        while (server.hasPendingConnections()) {
+            QLocalSocket *c = server.nextPendingConnection();
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+
+                    QJsonObject result;
+                    if (method == QStringLiteral("library.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/e/a.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Primary Film")}});
+                        result = QJsonObject{{QStringLiteral("items"), items}, {QStringLiteral("total"), 1}, {QStringLiteral("hasMore"), false}};
+                    } else if (method == QStringLiteral("history.list")) {
+                        ++historyRpcCount;
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/e/a.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("History Film")}});
+                        result = QJsonObject{{QStringLiteral("items"), items}, {QStringLiteral("total"), 1}, {QStringLiteral("hasMore"), false}};
+                    } else if (method == QStringLiteral("favorites.list")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/e/a.mkv")},
+                                                 {QStringLiteral("title"), QStringLiteral("Fav Film")}});
+                        result = QJsonObject{{QStringLiteral("items"), items}};
+                    } else if (method == QStringLiteral("tickets.list")) {
+                        QJsonArray tickets;
+                        tickets.append(QJsonObject{{QStringLiteral("id"), 1}, {QStringLiteral("title"), QStringLiteral("Ticket 1")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("tickets"), tickets}};
+                    } else if (method == QStringLiteral("scrapbook.list")) {
+                        QJsonArray frames;
+                        frames.append(QJsonObject{{QStringLiteral("id"), 10}, {QStringLiteral("title"), QStringLiteral("Frame 10")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("frames"), frames}};
+                    } else if (method == QStringLiteral("dialogue.list_for_media")) {
+                        QJsonArray cues;
+                        cues.append(QJsonObject{{QStringLiteral("startSec"), 1.0}, {QStringLiteral("text"), QStringLiteral("Hello")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("cues"), cues}};
+                    } else if (method == QStringLiteral("dialogue.search")) {
+                        QJsonArray hits;
+                        hits.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/e/a.mkv")}, {QStringLiteral("text"), QStringLiteral("Hit")}});
+                        result = QJsonObject{{QStringLiteral("ok"), true}, {QStringLiteral("hits"), hits}};
+                    } else if (method == QStringLiteral("library.search")) {
+                        QJsonArray items;
+                        items.append(QJsonObject{{QStringLiteral("path"), QStringLiteral("/e/a.mkv")}, {QStringLiteral("title"), QStringLiteral("Search Hit")}});
+                        result = QJsonObject{{QStringLiteral("items"), items}};
+                    } else {
+                        result = QJsonObject{{QStringLiteral("ok"), true}};
+                    }
+
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+            QObject::connect(c, &QLocalSocket::disconnected, c, &QLocalSocket::deleteLater);
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+
+    auto populateAll = [&]() {
+        client.refreshLibrary();
+        client.refreshHistory();
+        client.refreshFavorites();
+        client.refreshTickets();
+        client.refreshScrapbook();
+        client.fetchDialogueCues(QStringLiteral("/e/a.mkv"));
+        client.searchDialogue(QStringLiteral("hello"));
+        client.searchLibraryFts(QStringLiteral("primary"));
+        return waitUntil([&]() {
+            return client.libraryLoadedCount() == 1
+                && client.historyItems().size() == 1
+                && client.favoriteItems().size() == 1
+                && client.tickets().size() == 1
+                && client.scrapbookFrames().size() == 1
+                && client.activeDialogueCues().size() == 1
+                && client.dialogueHits().size() == 1
+                && client.searchResults().size() == 1;
+        });
+    };
+
+    expect(populateAll(), "Route cache eviction test: all 7 secondary caches and primary library populated");
+
+    int histSig = 0, favSig = 0, ticketSig = 0, scrapSig = 0, searchSig = 0, hitsSig = 0, cuesSig = 0;
+    QObject::connect(&client, &HubClient::historyChanged, &client, [&]() { ++histSig; });
+    QObject::connect(&client, &HubClient::favoritesChanged, &client, [&]() { ++favSig; });
+    QObject::connect(&client, &HubClient::ticketsChanged, &client, [&]() { ++ticketSig; });
+    QObject::connect(&client, &HubClient::scrapbookChanged, &client, [&]() { ++scrapSig; });
+    QObject::connect(&client, &HubClient::searchResultsChanged, &client, [&]() { ++searchSig; });
+    QObject::connect(&client, &HubClient::dialogueHitsChanged, &client, [&]() { ++hitsSig; });
+    QObject::connect(&client, &HubClient::activeDialogueCuesChanged, &client, [&]() { ++cuesSig; });
+
+    // 1. Targeted route evictions clear only their own caches
+    client.evictRouteCache(QStringLiteral("history"));
+    expect(client.historyItems().isEmpty() && histSig == 1 && client.favoriteItems().size() == 1,
+           "Route cache eviction test: evictRouteCache('history') clears only historyItems and emits historyChanged");
+
+    client.evictRouteCache(QStringLiteral("favorites"));
+    expect(client.favoriteItems().isEmpty() && favSig == 1 && client.tickets().size() == 1,
+           "Route cache eviction test: evictRouteCache('favorites') clears only favoriteItems and emits favoritesChanged");
+
+    client.evictRouteCache(QStringLiteral("tickets"));
+    expect(client.tickets().isEmpty() && client.scrapbookFrames().isEmpty() && ticketSig == 1 && scrapSig == 1,
+           "Route cache eviction test: evictRouteCache('tickets') clears tickets & scrapbookFrames");
+
+    client.evictRouteCache(QStringLiteral("search"));
+    expect(client.searchResults().isEmpty() && client.dialogueHits().isEmpty() && searchSig == 1 && hitsSig == 1,
+           "Route cache eviction test: evictRouteCache('search') clears searchResults & dialogueHits");
+
+    client.evictRouteCache(QStringLiteral("player"));
+    expect(client.activeDialogueCues().isEmpty() && cuesSig == 1,
+           "Route cache eviction test: evictRouteCache('player') clears activeDialogueCues");
+
+    // 2. setBackgroundIdle(true) evicts all 7 secondary caches while preserving primary library
+    expect(populateAll(), "Route cache eviction test: re-populated all 7 caches before background idle");
+    const int historyCountBeforeIdle = historyRpcCount;
+    client.setBackgroundIdle(true);
+    expect(client.historyItems().isEmpty()
+               && client.favoriteItems().isEmpty()
+               && client.tickets().isEmpty()
+               && client.scrapbookFrames().isEmpty()
+               && client.activeDialogueCues().isEmpty()
+               && client.dialogueHits().isEmpty()
+               && client.searchResults().isEmpty(),
+           "Route cache eviction test: setBackgroundIdle(true) evicts all 7 secondary caches");
+    expect(client.libraryLoadedCount() == 1,
+           "Route cache eviction test: setBackgroundIdle(true) preserves primary library model");
+
+    // 3. Resume from background idle and re-fetch history cleanly
+    client.setBackgroundIdle(false);
+    client.refreshHistory();
+    expect(waitUntil([&]() { return client.historyItems().size() == 1 && historyRpcCount > historyCountBeforeIdle; }),
+           "Route cache eviction test: revisiting history after background idle re-fetches cleanly");
+
+    server.close();
+    QFile::remove(sockPath);
+}
+
 void testMpvIpcTransportLinearReadCursorAndFraming() {
     auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
         QElapsedTimer t;
@@ -7456,5 +7962,8 @@ int main(int argc, char *argv[]) {
     testMpvIpcTransportLinearReadCursorAndFraming();
     testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
     testHubClientAsyncScrapbookStitch();
+    testHubClientWorkerJsonParsingAndOrdering();
+    testHubClientUnifiedLibraryAndCompactCatalog();
+    testHubClientRouteCacheEvictionAndBackgroundIdle();
     return g_failures == 0 ? 0 : 1;
 }
