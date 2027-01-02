@@ -213,6 +213,8 @@ jobs:
               test -s \"\$notice\"
             done
           "
+          flatpak run --system --command=python3 "${APP_ID}" - /app --flatpak \
+            < packaging/ci/verify-package-compliance.py
           flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema "${APP_ID}" --version
           flatpak run --system --env=QT_QPA_PLATFORM=offscreen --command=luma-cinema \
             "${APP_ID}" --self-test --dump-pipeline-json - --self-test-profile probe-only
