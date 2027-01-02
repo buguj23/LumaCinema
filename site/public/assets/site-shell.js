@@ -219,10 +219,10 @@
         filterButtons.forEach(function (b) {
           b.setAttribute("aria-pressed", "false");
           b.classList.remove("bg-primary-container", "text-on-primary-fixed", "border-primary-container");
-          b.classList.add("bg-sunken-chrome", "text-ink-secondary", "border-outline-variant");
+          b.classList.add("bg-sunken-chrome", "text-ink-secondary", "border-outline-control");
         });
         btn.setAttribute("aria-pressed", "true");
-        btn.classList.remove("bg-sunken-chrome", "text-ink-secondary", "border-outline-variant");
+        btn.classList.remove("bg-sunken-chrome", "text-ink-secondary", "border-outline-control");
         btn.classList.add("bg-primary-container", "text-on-primary-fixed", "border-primary-container");
 
         let visibleCount = 0;
