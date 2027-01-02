@@ -158,36 +158,6 @@ def unix_rpc(sock_path: str, method: str, params: dict | None = None, timeout: f
     return json.loads(line)
 
 
-def http_mcp_raw(port: int, host: str, body: dict, token: str | None, origin: str | None = None, extra_headers: list[str] | None = None) -> tuple[int, str, str]:
-    payload = json.dumps(body).encode("utf-8")
-    hdrs = [
-        "POST /mcp HTTP/1.1",
-        f"Host: {host}",
-        "Content-Type: application/json",
-        f"Content-Length: {len(payload)}",
-    ]
-    if token is not None:
-        hdrs.append(f"Authorization: Bearer {token}")
-    if origin is not None:
-        hdrs.append(f"Origin: {origin}")
-    if extra_headers:
-        hdrs.extend(extra_headers)
-    raw = ("\r\n".join(hdrs) + "\r\n\r\n").encode("utf-8") + payload
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as s:
-        s.sendall(raw)
-        resp = b""
-        while True:
-            chunk = s.recv(4096)
-            if not chunk:
-                break
-            resp += chunk
-    head, _, b = resp.partition(b"\r\n\r\n")
-    head_str = head.decode("utf-8", errors="replace")
-    status_line = head_str.split("\r\n", 1)[0]
-    code = int(status_line.split()[1])
-    return code, head_str, b.decode("utf-8", errors="replace")
-
-
 def start_mock_remote_server() -> tuple[http.server.ThreadingHTTPServer, int]:
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt, *args):
@@ -420,10 +390,8 @@ def main() -> int:
         "measurements": {},
     }
 
-    mcp_port = pick_free_port()
     hub_sock = runtime_dir / "lumacinema-hub.sock"
     verify_sock = runtime_dir / "lumacinema-verify.sock"
-    token_file = data_home / "lumacinema" / "mcp.token"
 
     env = os.environ.copy()
     orig_runtime = os.environ.get("XDG_RUNTIME_DIR", "")
@@ -437,7 +405,6 @@ def main() -> int:
     env["XDG_DATA_HOME"] = str(data_home)
     env["XDG_RUNTIME_DIR"] = str(runtime_dir)
     env["LUMA_VERIFY_OUT_DIR"] = str(verify_out)
-    env["LUMA_MCP_PORT"] = str(mcp_port)
     env["LUMA_ENABLE_VERIFY"] = "1"
     if "WAYLAND_DISPLAY" in os.environ and "QT_QPA_PLATFORM" not in env:
         env["QT_QPA_PLATFORM"] = "wayland"
@@ -470,38 +437,16 @@ def main() -> int:
         assert wait_for_file(hub_sock, 8.0, proc=hub_proc, log_path=hub_stderr_path, label="luma-hub"), (
             f"luma-hub Unix socket did not appear.\nstderr tail:\n{tail_log(hub_stderr_path)}"
         )
-        assert wait_for_file(token_file, 5.0, proc=hub_proc, log_path=hub_stderr_path, label="luma-hub"), (
-            f"luma-hub MCP Bearer token file did not appear.\nstderr tail:\n{tail_log(hub_stderr_path)}"
-        )
-        assert (token_file.stat().st_mode & 0o777) == 0o600
-        mcp_token = token_file.read_text(encoding="utf-8").strip()
 
         hub_threads = read_proc_threads(hub_proc.pid)
         evidence["measurements"]["hubIdleThreads"] = hub_threads
         print(f"      luma-hub idle OS threads: {hub_threads} (was 42 in v0.2.1!)")
         assert 1 <= hub_threads <= 12, f"Expected <=12 idle threads in luma-hub, got {hub_threads}"
 
-        print("[3/9] Verifying MCP 2025-11-25 auth, CSRF, DNS-rebinding, header-smuggling, SSRF & tools/list ...")
-        st, hdrs, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, None)
-        assert st == 401 and "mcp-protocol-version: 2025-11-25" in hdrs.lower()
-        st, _, _ = http_mcp_raw(mcp_port, f"localhost.attacker.com:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token)
-        assert st == 403
-        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, origin="https://evil.example")
-        assert st == 403
-        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, origin="")
-        assert st == 403, f"Empty Origin header must be rejected (403), got {st}"
-        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=[f"Host: 127.0.0.1:{mcp_port}"])
-        assert st == 400, f"Duplicate Host header must be rejected (400), got {st}"
-        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=["Content-Type: text/plain"])
-        assert st == 400, f"Duplicate Content-Type header must be rejected (400), got {st}"
-        st, _, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 1, "method": "ping"}, mcp_token, extra_headers=["Transfer-Encoding: chunked"])
-        assert st == 400, f"CL+TE smuggling must be rejected (400), got {st}"
-        st, hdrs, body = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, mcp_token)
-        assert st == 200 and '"set_hdr_tone_mode"' in body and '"dump_process_stats"' in body
-        assert "mcp-protocol-version: 2025-11-25" in hdrs.lower()
-        st, hdrs2, _ = http_mcp_raw(mcp_port, f"127.0.0.1:{mcp_port}", {"jsonrpc": "2.0", "id": 3, "method": "resources/list"}, mcp_token, extra_headers=["MCP-Protocol-Version: 2025-06-18"])
-        assert st == 200 and "mcp-protocol-version: 2025-06-18" in hdrs2.lower()
-        ssrf_iptv = unix_rpc(str(hub_sock), "iptv.import", {"url": f"http://127.0.0.1:{mcp_port}/mcp"})["result"]
+        print("[3/9] Verifying Unix JSON-RPC health, loopback SSRF blocking & cache stats ...")
+        ping_res = unix_rpc(str(hub_sock), "hub.ping", {})["result"]
+        assert ping_res.get("status") == "ok", f"hub.ping failed: {ping_res}"
+        ssrf_iptv = unix_rpc(str(hub_sock), "iptv.import", {"url": f"http://127.0.0.1:{mock_port}/"})["result"]
         assert ssrf_iptv.get("ok") is False, f"iptv.import SSRF to loopback must be blocked, got {ssrf_iptv}"
         ghost_upd = unix_rpc(str(hub_sock), "tickets.update", {"id": 999999, "rating": 3})["result"]
         assert ghost_upd.get("updated") is False, f"Ghost tickets.update must return updated=False, got {ghost_upd}"

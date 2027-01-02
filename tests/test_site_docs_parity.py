@@ -42,7 +42,13 @@ README_MD = REPO_ROOT / "README.md"
 ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
 ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
 NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
+REFERENCES_BOTTOM_MD = REPO_ROOT / "docs/REFERENCES_BOTTOM_LAYER.md"
+CONFIG_EXTENSIONS_MD = REPO_ROOT / "docs/CONFIGURATION_EXTENSIONS.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
+IVIDEO_ENGINE_HPP = REPO_ROOT / "player/src/video/IVideoEngine.hpp"
+HIL_NATIVE_HDR_CHECKS = REPO_ROOT / "tests/hil_native_hdr_checks.py"
+HUB_PROVIDERS_DIR = REPO_ROOT / "hub/src/providers"
+HUB_PROVIDERS_MOD_RS = HUB_PROVIDERS_DIR / "mod.rs"
 
 # Official CMake Presets schema version -> minimum CMake (major, minor) required.
 CMAKE_PRESET_SCHEMA_MIN_CMAKE: dict[int, tuple[int, int]] = {
@@ -156,6 +162,18 @@ FORBIDDEN_DISTRIBUTION_PATTERNS = (
 )
 
 
+PERSONAL_HOME_PATH_RE = re.compile(r"/home/[^/\s`'\"()]+/")
+
+
+def find_personal_home_paths(text: str) -> list[tuple[int, str]]:
+    """Return (1-based line_number, matched_path) for any personal /home/<user>/ path in text."""
+    findings: list[tuple[int, str]] = []
+    for lineno, line in enumerate(text.splitlines(), start=1):
+        for match in PERSONAL_HOME_PATH_RE.finditer(line):
+            findings.append((lineno, match.group(0)))
+    return findings
+
+
 def find_forbidden_distribution_references(text: str) -> list[str]:
     findings: list[str] = []
     for pattern in FORBIDDEN_DISTRIBUTION_PATTERNS:
@@ -208,6 +226,104 @@ def find_stale_commit_badges(html_text: str) -> list[str]:
     for pattern in STALE_COMMIT_BADGE_PATTERNS:
         for match in pattern.finditer(html_text):
             findings.append(match.group(0))
+    return findings
+
+
+def extract_readme_workflow_links(readme_text: str) -> tuple[list[str], list[str]]:
+    """Return sorted unique workflow filenames referenced in README badge images and links."""
+    badge_svgs = sorted(
+        set(
+            re.findall(
+                r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
+                readme_text,
+            )
+        )
+    )
+    badge_targets = sorted(
+        set(
+            re.findall(
+                r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)(?!/)",
+                readme_text,
+            )
+        )
+    )
+    return badge_svgs, badge_targets
+
+
+def extract_native_video_engine_names(header_text: str) -> dict[str, str]:
+    """Derive PlaceboVulkanNative and PlaceboOpenGlNative string IDs from IVideoEngine.hpp."""
+    names: dict[str, str] = {}
+    for enum_key in ("PlaceboVulkanNative", "PlaceboOpenGlNative"):
+        match = re.search(
+            rf'case\s+VideoEngineKind::{enum_key}\s*:\s*return\s+QStringLiteral\("([^"]+)"\)\s*;',
+            header_text,
+        )
+        if not match:
+            raise AssertionError(
+                f"Could not extract VideoEngineKind::{enum_key} string from IVideoEngine.hpp"
+            )
+        names[enum_key] = match.group(1)
+    return names
+
+
+def find_scene_graph_engine_drift(doc_text: str, expected_names: set[str]) -> list[str]:
+    """Detect stale libplacebo_vulkan/libplacebo_opengl values on sceneGraphEngine doc lines."""
+    stale_tokens = ("libplacebo_vulkan", "libplacebo_opengl")
+    findings: list[str] = []
+    for lineno, line in enumerate(doc_text.splitlines(), start=1):
+        if "sceneGraphEngine" not in line:
+            continue
+        for token in stale_tokens:
+            if token not in expected_names and re.search(rf"\b{re.escape(token)}\b", line):
+                findings.append(f"L{lineno}: {token}")
+    return findings
+
+
+def extract_wired_provider_modules(providers_dir: Path, mod_rs_text: str) -> set[str]:
+    """Derive wired provider module names from pub mod declarations in hub/src/providers/mod.rs."""
+    declared = set(re.findall(r"^\s*pub\s+mod\s+([a-z0-9_]+)\s*;", mod_rs_text, re.MULTILINE))
+    wired: set[str] = set()
+    for mod_name in declared:
+        if (providers_dir / f"{mod_name}.rs").is_file():
+            wired.add(mod_name)
+    return wired
+
+
+def find_stale_provider_doc_claims(
+    ref_doc_text: str,
+    cfg_doc_text: str,
+    wired_modules: set[str],
+) -> list[str]:
+    """Verify docs/REFERENCES_BOTTOM_LAYER.md and docs/CONFIGURATION_EXTENSIONS.md match wired providers."""
+    findings: list[str] = []
+    if "plex" in wired_modules:
+        if "providers/plex.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/plex.rs reference")
+        if "no claim of current Plex support" in ref_doc_text or "Future Plex provider" in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks Plex as reserved/unimplemented")
+        if "hub/src/providers/plex.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/plex.rs reference")
+
+    if "subsonic" in wired_modules:
+        if "providers/subsonic.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/subsonic.rs reference")
+        if "Reserved; not implemented by a fake provider" in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks Navidrome as reserved/unimplemented")
+        if re.search(r"^\|\s*\[OpenSubsonic\].*\|\s*Reserved\s*\|$", ref_doc_text, re.MULTILINE):
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks OpenSubsonic row as Reserved")
+        if "hub/src/providers/subsonic.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/subsonic.rs reference")
+        if re.search(r"Navidrome,.*require separate real implementations", cfg_doc_text, re.DOTALL):
+            findings.append("CONFIGURATION_EXTENSIONS.md still lists Navidrome as unimplemented")
+
+    if "subtitles" in wired_modules:
+        if "providers/subtitles.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/subtitles.rs reference")
+        if "hub/src/providers/subtitles.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/subtitles.rs reference")
+        if "remote progress/subtitle synchronization" in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md still marks remote subtitle search/sync as unimplemented")
+
     return findings
 
 
@@ -568,23 +684,34 @@ class TestSiteDocsParity(unittest.TestCase):
         self.assertNotIn("aarch64", licensing_text.lower(), "docs/LICENSING_AND_COMPLIANCE.md must not advertise aarch64")
 
         # 2. Reject leaked /home/ paths in README.md
+        self.assertEqual(
+            find_personal_home_paths(readme_text),
+            [],
+            f"README.md must not contain local /home/<user>/ paths: {find_personal_home_paths(readme_text)}",
+        )
         self.assertNotIn("/home/", readme_text, "README.md must not contain local /home/ paths")
 
-        # 3. Verify all 3 CI badge links in README.md match actual .github/workflows/*.yml filenames
+        # 3. Verify all 3 CI badge images and clickable targets in README.md match .github/workflows/*.yml
         actual_workflows = sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml"))
-        badge_workflows = sorted(
-            set(
-                re.findall(
-                    r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
-                    readme_text,
-                )
-            )
-        )
+        badge_workflows, target_workflows = extract_readme_workflow_links(readme_text)
         self.assertEqual(
             badge_workflows,
             actual_workflows,
-            f"README.md CI badge workflows {badge_workflows} != .github/workflows {actual_workflows}",
+            f"README.md CI badge image workflows {badge_workflows} != .github/workflows {actual_workflows}",
         )
+        self.assertEqual(
+            target_workflows,
+            actual_workflows,
+            f"README.md CI badge link targets {target_workflows} != .github/workflows {actual_workflows}",
+        )
+        # Synthetic negative regression check: missing workflow badges must be detected.
+        synthetic_missing = (
+            "[![Cross-Distro](https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml/badge.svg)]"
+            "(https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml)"
+        )
+        syn_svgs, syn_targets = extract_readme_workflow_links(synthetic_missing)
+        self.assertNotEqual(syn_svgs, actual_workflows)
+        self.assertNotEqual(syn_targets, actual_workflows)
 
         # 4. Zero live backdrop-filter: blur regressions in site/public/
         for asset_path in sorted(SITE_DIR.rglob("*")):
@@ -595,6 +722,23 @@ class TestSiteDocsParity(unittest.TestCase):
                     r"backdrop-filter\s*:\s*[^;]*blur\(",
                     f"{asset_path.relative_to(REPO_ROOT)} must not use live backdrop-filter: blur()",
                 )
+
+    def test_readme_has_no_personal_home_paths(self) -> None:
+        readme_text = README_MD.read_text(encoding="utf-8")
+        leaks = find_personal_home_paths(readme_text)
+        self.assertEqual(
+            leaks,
+            [],
+            "Personal /home/<user>/ path(s) leaked in README.md: "
+            + ", ".join(f"line {ln}: {path!r}" for ln, path in leaks),
+        )
+
+        # Synthetic negative check: injecting /home/user/ into README content must fail with line number.
+        injected = readme_text.rstrip("\n") + "\nSample clip: /home/user/videos/test.mkv\n"
+        injected_leaks = find_personal_home_paths(injected)
+        self.assertEqual(len(injected_leaks), 1)
+        self.assertEqual(injected_leaks[0][0], len(readme_text.splitlines()) + 1)
+        self.assertEqual(injected_leaks[0][1], "/home/user/")
 
     def test_no_reintroduced_dropped_packaging_or_arm64_references(self) -> None:
         for rel_path in DROPPED_PACKAGING_PATHS:
@@ -845,6 +989,91 @@ class TestSiteDocsParity(unittest.TestCase):
             f"RUST &ge; {rust_msrv}",
             downloads_text,
             f"site/public/downloads.html missing declared Rust MSRV 'RUST &ge; {rust_msrv}'",
+        )
+
+    def test_native_engine_telemetry_names_match_header(self) -> None:
+        engine_names = extract_native_video_engine_names(IVIDEO_ENGINE_HPP.read_text(encoding="utf-8"))
+        vulkan_name = engine_names["PlaceboVulkanNative"]
+        opengl_name = engine_names["PlaceboOpenGlNative"]
+        expected_set = {vulkan_name, opengl_name}
+
+        native_doc_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
+        self.assertEqual(
+            find_scene_graph_engine_drift(native_doc_text, expected_set),
+            [],
+            "docs/NATIVE_PLACEBO_ENGINE.md contains stale sceneGraphEngine values",
+        )
+        self.assertIn(
+            f"`{vulkan_name}` / `{opengl_name}`",
+            native_doc_text,
+            f"docs/NATIVE_PLACEBO_ENGINE.md must document sceneGraphEngine as `{vulkan_name}` / `{opengl_name}`",
+        )
+        self.assertIn(
+            f"`sceneGraphEngine == {vulkan_name}`",
+            native_doc_text,
+            f"docs/NATIVE_PLACEBO_ENGINE.md must document `sceneGraphEngine == {vulkan_name}`",
+        )
+
+        # Cross-check HIL checks and architecture site page against IVideoEngine.hpp.
+        hil_text = HIL_NATIVE_HDR_CHECKS.read_text(encoding="utf-8")
+        self.assertIn(f'render_settings.get("sceneGraphEngine") == "{vulkan_name}"', hil_text)
+        arch_html, _ = self.site_pages["architecture.html"]
+        self.assertIn(f'"sceneGraphEngine": "{vulkan_name}"', arch_html)
+
+        # Synthetic negative regression checks must catch reverted legacy names while allowing backend field.
+        self.assertTrue(
+            find_scene_graph_engine_drift(
+                "- `video.nativeEngine.renderSettings.sceneGraphEngine`: (`libplacebo_vulkan` / `libplacebo_opengl`).",
+                expected_set,
+            )
+        )
+        self.assertTrue(
+            find_scene_graph_engine_drift(
+                "stream tags, `sceneGraphEngine == libplacebo_vulkan`, output contract",
+                expected_set,
+            )
+        )
+        self.assertEqual(
+            find_scene_graph_engine_drift(
+                "`engine: libplacebo_native`, `backend: libplacebo_vulkan`",
+                expected_set,
+            ),
+            [],
+        )
+
+    def test_hub_provider_docs_match_wired_modules(self) -> None:
+        wired_modules = extract_wired_provider_modules(
+            HUB_PROVIDERS_DIR,
+            HUB_PROVIDERS_MOD_RS.read_text(encoding="utf-8"),
+        )
+        self.assertTrue(
+            {"plex", "subsonic", "subtitles"}.issubset(wired_modules),
+            f"Expected plex, subsonic, subtitles in hub/src/providers/, found {sorted(wired_modules)}",
+        )
+
+        ref_doc_text = REFERENCES_BOTTOM_MD.read_text(encoding="utf-8")
+        cfg_doc_text = CONFIG_EXTENSIONS_MD.read_text(encoding="utf-8")
+        self.assertEqual(
+            find_stale_provider_doc_claims(ref_doc_text, cfg_doc_text, wired_modules),
+            [],
+            "Provider docs drifted from wired hub/src/providers/ modules",
+        )
+
+        # Synthetic negative regression checks must catch reverting wired providers to reserved.
+        stale_ref = (
+            "| [Plex mpv shim](x) | MIT | 2025 | d | Future Plex provider | Reserved; no claim of current Plex support |\n"
+            "| [Navidrome](x) | GPL | 2026 | d | Future client | Reserved; not implemented by a fake provider |\n"
+            "| [OpenSubsonic](x) | Apache-2.0 | 2026 | d | Provider interface | Reserved |\n"
+        )
+        stale_cfg = (
+            "Native Placebo/subsurface, Navidrome, remote progress/subtitle synchronization, "
+            "lyric rendering and full configuration migrations require separate real implementations."
+        )
+        stale_findings = find_stale_provider_doc_claims(stale_ref, stale_cfg, wired_modules)
+        self.assertGreaterEqual(
+            len(stale_findings),
+            6,
+            f"Synthetic stale provider docs must be flagged, got: {stale_findings}",
         )
 
     def test_site_theme_tokens_match_theme_qml_and_wcag_aa_contrast(self) -> None:

@@ -16,7 +16,7 @@ schema is not a credential store. Malformed writes return real errors.
 `settings.apply` accepts `params: {schemaVersion: 1, values: {key: value, ...}}`.
 All entries validate before storage. `LibraryDb::apply_settings` uses one SQLite
 transaction and prepared statement; a mid-batch database error rolls back every
-change. The MCP read-only atomic updates only after successful persistence.
+change. Settings updates commit atomically before in-memory state is exposed.
 Tests cover malformed batches, a real SQL abort trigger and database reopen.
 
 `settings.apply_profile` accepts `params: {schemaVersion: 1, profile: name}`:
@@ -53,8 +53,10 @@ manifest and its independently licensed `.glsl`/`.hook` files in
 }
 ```
 
-`Player.loadShaderExtension(manifestPath)` validates the manifest then feeds the
-existing ordered custom-shader transport for embedded/external mpv. Only the
+`ShaderChainManager::loadExtension(manifestPath, customShadersDir)` validates
+the manifest against the custom shader directory so its validated shader list
+can be passed to the existing ordered custom-shader transport for
+embedded/external mpv. Only the
 explicit `gpu-shader` permission is accepted; no network/filesystem or process
 execution permission is granted. This is user opt-in GPU code, not a GPU
 time/memory sandbox or signature system. Authors retain license obligations;
@@ -75,7 +77,10 @@ later work.
 ## Remaining contracts
 
 Audio bridges/latency/bypass interfaces remain intact; further audio detail is
-deferred by the latest amendment. Native Placebo/subsurface, Navidrome, remote
-progress/subtitle synchronization, lyric rendering and full configuration
-migrations require separate real implementations and validation. Reserved
+deferred by the latest amendment. Plex (`hub/src/providers/plex.rs`),
+Navidrome/OpenSubsonic (`hub/src/providers/subsonic.rs`), and remote/online
+subtitle search & download (`hub/src/providers/subtitles.rs`) are wired in the
+hub. Protocol-aware SMB/NFS/SFTP delegation, executable/provider add-on
+signing/isolation, lyric rendering, and full configuration migrations remain
+reserved and require separate real implementations and validation. Reserved
 interfaces are not advertised as working backends.

@@ -25,12 +25,38 @@ QtObject {
 
     // Dynamic Oklab/Oklch tonal palette seed (updated alongside ambientSpillColor)
     property color tonalSeedColor: darkMode ? "#263348" : "#d8cfc0"
+    property bool _usingDefaultAmbient: true
+
+    function resetAmbientToDefault() {
+        _usingDefaultAmbient = true
+        const fallback = darkMode ? "#263348" : "#d8cfc0"
+        ambientSpillColor = fallback
+        tonalSeedColor = fallback
+    }
 
     function setAmbientFromHex(hex) {
-        if (hex && /^#[0-9a-fA-F]{6}$/.test(String(hex))) {
-            const normalized = String(hex)
+        const normalized = (hex !== undefined && hex !== null) ? String(hex).trim() : ""
+        if (/^#[0-9a-fA-F]{6}$/.test(normalized)) {
+            _usingDefaultAmbient = false
             ambientSpillColor = normalized
             tonalSeedColor = normalized
+        }
+    }
+
+    function setAmbientOrDefault(hex) {
+        const normalized = (hex !== undefined && hex !== null) ? String(hex).trim() : ""
+        if (/^#[0-9a-fA-F]{6}$/.test(normalized)) {
+            setAmbientFromHex(normalized)
+        } else {
+            resetAmbientToDefault()
+        }
+    }
+
+    onDarkModeChanged: {
+        if (_usingDefaultAmbient) {
+            const fallback = darkMode ? "#263348" : "#d8cfc0"
+            ambientSpillColor = fallback
+            tonalSeedColor = fallback
         }
     }
 

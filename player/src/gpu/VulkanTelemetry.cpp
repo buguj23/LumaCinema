@@ -739,7 +739,6 @@ void VulkanTelemetry::syncActiveSceneGraphDevice(uint32_t vendorId,
     if (vendorId == 0 && deviceName.isEmpty() && !validUuid) return;
     m_preferredVendorId = vendorId;
     m_preferredDeviceId = deviceId;
-    m_preferredDeviceName = deviceName;
     if (validUuid) {
         m_preferredUuid = deviceUuid;
     } else {

@@ -47,7 +47,6 @@ Item {
             Hub.refreshCacheStats()
         }
         if (activeSection === "audio") PipeWire.ensureAudioSubsystemInitialized()
-        if (activeSection === "ai") Hub.refreshMcpInfo()
     }
     onShowPlaybackChanged: {
         if (showPlayback) Player.ensureVapourSynthProbed()
@@ -61,9 +60,6 @@ Item {
             Player.ensureVapourSynthProbed()
             Hub.refreshCacheStats()
         }
-    }
-    onShowAiChanged: {
-        if (showAi) Hub.refreshMcpInfo()
     }
 
     readonly property bool searching: filterText.trim().length > 0
@@ -86,16 +82,15 @@ Item {
 
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 原生 圆角 窗口 边框 theme dark light system home native rounded window frame corners")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
-    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
+    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 motion")
     readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile native libplacebo ffmpeg 实验引擎诊断")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night camilla camilladsp dsp 分频 crossover linkwitz butterworth 抖动 噪声整形 dither lipshitz shibata")
     readonly property bool showHardware: (activeSection === "library" || searching) && matches("硬件 vulkan 显卡 显存 vram gpu 解码 wayland 片库 目录 缓存 清理 符号链接 symlink cache")
-    readonly property bool showAi: (activeSection === "ai" || searching) && matches("ai mcp token 接口 助手 只读 curl")
     readonly property bool showAbout: (activeSection === "about" || searching) && matches("关于 版本 重置 恢复默认 about version reset")
 
     readonly property bool hasAnyMatch: showAppearanceTheme || showAppearanceAccent || showAppearanceMotion
-                                     || showPlayback || showShortcuts || showAudio || showHardware || showAi || showAbout
+                                     || showPlayback || showShortcuts || showAudio || showHardware || showAbout
 
     Column {
         anchors.fill: parent
@@ -107,7 +102,7 @@ Item {
             eyebrow: ""
             title: "影院设置"
             subtitle: (DisplayColor ? ("当前显示：" + DisplayColor.summaryTag + " · ") : "")
-                      + "外观、色彩管理、PipeWire 音频、硬件维护与 MCP 接口"
+                      + "外观、色彩管理、PipeWire 音频与硬件片库维护"
             accentTint: "#3a4152"
             sidePadding: 28
         }
@@ -158,7 +153,7 @@ Item {
 
                     readonly property int activeCatIdx: {
                         if (settingsView.searching) return -1
-                        var ids = ["appearance", "playback", "shortcuts", "audio", "library", "ai", "about"]
+                        var ids = ["appearance", "playback", "shortcuts", "audio", "library", "about"]
                         return ids.indexOf(settingsView.activeSection)
                     }
 
@@ -171,9 +166,9 @@ Item {
                         width: parent.width
                         height: 36
                         radius: Theme.radiusControlLg
-                        color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                        color: Theme.surfaceContainerHighest
                         border.width: 1
-                        border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
+                        border.color: Theme.borderSubtle
                         readonly property real targetY: Math.max(0, parent.activeCatIdx) * 40
                         transform: Translate {
                             y: activeCatPill.targetY
@@ -184,7 +179,7 @@ Item {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                             anchors.leftMargin: 3
                             width: 2.5; height: 16; radius: 1.25
-                            color: Theme.darkMode ? "#e8b44c" : Theme.accent
+                            color: Theme.uiAccent
                         }
                     }
 
@@ -197,7 +192,6 @@ Item {
                                 { id: "shortcuts",  icon: "keyboard",   label: "快捷键速查" },
                                 { id: "audio",      icon: "headphones", label: "音频与 PipeWire" },
                                 { id: "library",    icon: "cpu",        label: "硬件与片库维护" },
-                                { id: "ai",         icon: "bot",        label: "AI MCP 控制台" },
                                 { id: "about",      icon: "info",       label: "关于与重置" }
                             ]
                             Item {
@@ -2121,9 +2115,6 @@ Item {
                             visible: !!WaylandBridge
                             text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
                                   + " · 视频内容标记 " + (WaylandBridge && WaylandBridge.contentTypeAvailable ? "就绪" : "无")
-                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurActive
-                                                        ? "已启用"
-                                                        : (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "协议支持（应用未启用）" : "无"))
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
                         }
                     }
@@ -2208,74 +2199,6 @@ Item {
                     }
                 }
 
-                // ========== AI MCP 可视化控制台 ==========
-                BentoTile {
-                    visible: settingsView.showAi
-                    width: parent.width; height: aiCol.implicitHeight + 32
-                    Column {
-                        id: aiCol
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
-
-                        Item {
-                            width: parent.width; height: 26
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "AI MCP 接入控制台 (2025-11-25)"; color: Theme.ink1; font.pixelSize: 15; font.weight: Font.DemiBold }
-                            Rectangle {
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                height: 22; width: stLbl.implicitWidth + 14; radius: 11
-                                color: Hub.connected ? "#2222c55e" : "#22ef4444"
-                                Text { id: stLbl; anchors.centerIn: parent; text: Hub.connected ? "● MCP 运行中" : "● Hub 离线"; color: Hub.connected ? Theme.badgeOk : Theme.badgeWarn; font.pixelSize: 11; font.weight: Font.DemiBold }
-                            }
-                        }
-
-                        Text {
-                            text: "已开启恒定时间 Bearer Token 鉴权、严格回环 Host 防 DNS Rebinding 与跨站 Origin 阻断。开启只读模式后，外部 AI 助手仅可搜索片库与查询管线遥测，禁止执行播放控制或目录扫描。"
-                            color: Theme.ink2; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width
-                        }
-
-                        Item {
-                            width: parent.width; height: 32
-                            Text { anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter; text: "只读保护模式（禁止 AI 修改播放与扫描）"; color: Theme.ink1; font.pixelSize: 13; font.weight: Font.Medium }
-                            ToggleSwitch {
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: !!(Hub.mcpInfo && Hub.mcpInfo.readOnly)
-                                onToggled: function(v) { Hub.setSetting("mcp_read_only", v ? "1" : "0") }
-                            }
-                        }
-
-                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
-
-                        Text { text: "HTTP Endpoint: " + ((Hub.mcpInfo && Hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"); color: Theme.accent; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
-                        Text { text: "Token Path:    " + ((Hub.mcpInfo && Hub.mcpInfo.tokenPath) || "~/.local/share/lumacinema/mcp.token"); color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; wrapMode: Text.WrapAnywhere; width: parent.width }
-                        Text { text: "Stdio Command: luma-hub --mcp-stdio"; color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 11; width: parent.width }
-
-                        Flow {
-                            width: parent.width; spacing: 8
-                            IconButton {
-                                iconName: "copy"; label: "复制 Bearer Token"; compact: true
-                                onClicked: {
-                                    if (Hub.mcpInfo && Hub.mcpInfo.token) {
-                                        Desktop.copyText(Hub.mcpInfo.token, "MCP Bearer Token 已复制到剪贴板")
-                                    }
-                                }
-                            }
-                            IconButton {
-                                iconName: "copy"; label: "复制 curl 测试命令"; compact: true
-                                onClicked: {
-                                    var ep = (Hub.mcpInfo && Hub.mcpInfo.endpoint) || "http://127.0.0.1:47800/mcp"
-                                    var tok = (Hub.mcpInfo && Hub.mcpInfo.token) || "<TOKEN>"
-                                    Desktop.copyText("curl -s -X POST " + ep + " -H 'Content-Type: application/json' -H 'Authorization: Bearer " + tok + "' -d '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}'", "curl 测试命令已复制到剪贴板")
-                                }
-                            }
-                            IconButton {
-                                iconName: "copy"; label: "复制 MCP 客户端 JSON"; compact: true; accentFilled: true
-                                onClicked: {
-                                    Desktop.copyText("{\"mcpServers\":{\"lumacinema\":{\"command\":\"luma-hub\",\"args\":[\"--mcp-stdio\"]}}}", "MCP 客户端配置 JSON 已复制到剪贴板")
-                                }
-                            }
-                        }
-                    }
-                }
-
                 // ========== 关于与恢复默认 ==========
                 BentoTile {
                     visible: settingsView.showAbout
@@ -2313,7 +2236,7 @@ Item {
                                 }
                             }
                         }
-                        Text { text: "基于 C++23 / Qt 6 Quick、libmpv (gpu-next / libplacebo)、PipeWire (ITU-R BS.1770-4) 与 Rust Tokio (SQLite WAL / FTS5 / MCP 2025-11-25) 构建。"; color: Theme.ink3; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.5 }
+                        Text { text: "基于 C++23 / Qt 6 Quick、libmpv (gpu-next / libplacebo)、PipeWire (ITU-R BS.1770-4) 与 Rust Tokio (SQLite WAL / FTS5) 构建。"; color: Theme.ink3; font.pixelSize: 12; wrapMode: Text.Wrap; width: parent.width; lineHeight: 1.5 }
                         Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
                         Row {
                             spacing: 10

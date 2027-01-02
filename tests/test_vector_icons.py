@@ -15,7 +15,10 @@ class VectorIconTests(unittest.TestCase):
     def test_all_in_tree_icons_compile(self):
         icons_dir = ROOT / "player/icons"
         metadata = json.loads((icons_dir / "icons.json").read_text())
-        self.assertEqual(len(metadata["icons"]), 68)
+        self.assertEqual(len(metadata["icons"]), 66)
+        self.assertEqual(len(metadata["icons"]), len(set(metadata["icons"])))
+        disk_svgs = {p.stem for p in icons_dir.glob("*.svg")}
+        self.assertEqual(disk_svgs, set(metadata["icons"]))
         for name in metadata["icons"]:
             with self.subTest(icon=name):
                 blocks = GEN.compile_svg_paths(icons_dir / f"{name}.svg", name in metadata["filledIcons"])

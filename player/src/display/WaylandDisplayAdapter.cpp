@@ -1242,7 +1242,6 @@ void WaylandDisplayAdapter::attachWindow(QQuickWindow *window) {
 }
 
 bool WaylandDisplayAdapter::setIdleInhibit(bool active) {
-    m_idleInhibitActive = active;
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WL_IDLE_INHIBIT)
     if (!m_connected || !m_impl->display || !m_impl->idleInhibitMgr) {
         return false;
@@ -1262,12 +1261,12 @@ bool WaylandDisplayAdapter::setIdleInhibit(bool active) {
     wl_display_flush(m_impl->display);
     return active ? (m_impl->idleInhibitor != nullptr) : true;
 #else
+    Q_UNUSED(active);
     return false;
 #endif
 }
 
 void WaylandDisplayAdapter::setVideoContentType(bool isVideo) {
-    m_videoContentActive = isVideo;
 #if defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WL_CONTENT_TYPE)
     if (!m_connected || !m_impl->display || !m_impl->contentTypeMgr) return;
     wl_surface *surf = m_impl->currentSurface();
@@ -1286,57 +1285,8 @@ void WaylandDisplayAdapter::setVideoContentType(bool isVideo) {
             isVideo ? WP_CONTENT_TYPE_V1_TYPE_VIDEO : WP_CONTENT_TYPE_V1_TYPE_NONE);
         wl_display_flush(m_impl->display);
     }
-#endif
-}
-
-void WaylandDisplayAdapter::setBlurRegions(const QVariantList &rects) {
-#ifdef LUMA_HAS_WAYLAND_NATIVE
-    if (!m_connected || !m_nativeBlurAvailable || !m_impl->compositor || !m_impl->display) return;
-    wl_surface *surf = m_impl->currentSurface();
-    if (!surf) return;
-    if (surf != m_impl->boundSurface) {
-        m_impl->releaseSurfaceObjects();
-        m_impl->boundSurface = surf;
-    }
-
-    wl_region *region = nullptr;
-    if (!rects.isEmpty()) {
-        region = wl_compositor_create_region(m_impl->compositor);
-        for (const QVariant &v : rects) {
-            const QVariantMap m = v.toMap();
-            const int x = qRound(m.value(QStringLiteral("x")).toDouble());
-            const int y = qRound(m.value(QStringLiteral("y")).toDouble());
-            const int w = qRound(m.value(QStringLiteral("w")).toDouble());
-            const int h = qRound(m.value(QStringLiteral("h")).toDouble());
-            if (w > 0 && h > 0) {
-                wl_region_add(region, x, y, w, h);
-            }
-        }
-    }
-
-    bool applied = false;
-#ifdef LUMA_HAS_WL_BG_EFFECT
-    if (m_impl->bgEffectMgr && m_impl->bgEffectSupportsBlur) {
-        if (!m_impl->bgEffectSurf && region) {
-            m_impl->bgEffectSurf = ext_background_effect_manager_v1_get_background_effect(
-                m_impl->bgEffectMgr, surf);
-        }
-        if (m_impl->bgEffectSurf) {
-            ext_background_effect_surface_v1_set_blur_region(m_impl->bgEffectSurf, region);
-        }
-        applied = true;
-    }
-#endif
-    if (region) wl_region_destroy(region);
-    wl_display_flush(m_impl->display);
-
-    const bool nowActive = applied && !rects.isEmpty();
-    if (m_nativeBlurActive != nowActive) {
-        m_nativeBlurActive = nowActive;
-        emit capabilitiesChanged();
-    }
 #else
-    Q_UNUSED(rects);
+    Q_UNUSED(isVideo);
 #endif
 }
 

@@ -166,6 +166,44 @@ Item {
             Theme.reducedMotion = oldReduced
         }
 
+        function test_ambient_default_reset_and_fallback() {
+            const oldDark = Theme.darkMode
+            const oldReduced = Theme.reducedMotion
+            const oldAmbient = String(Theme.ambientSpillColor)
+            const oldSeed = String(Theme.tonalSeedColor)
+
+            Theme.reducedMotion = true
+            Theme.darkMode = true
+            Theme.setAmbientOrDefault("#3b82f6")
+            compare(Theme.tonalSeedColor, Qt.color("#3b82f6"))
+            compare(Theme.ambientSpillColor, Qt.color("#3b82f6"))
+
+            // Invalid / missing hex resets safely to dark default (#263348)
+            Theme.setAmbientOrDefault("")
+            compare(Theme.tonalSeedColor, Qt.color("#263348"))
+            compare(Theme.ambientSpillColor, Qt.color("#263348"))
+
+            Theme.setAmbientOrDefault("#fff")
+            compare(Theme.tonalSeedColor, Qt.color("#263348"))
+
+            // Switching to light mode while on default updates default seed to #d8cfc0
+            Theme.darkMode = false
+            compare(Theme.tonalSeedColor, Qt.color("#d8cfc0"))
+            compare(Theme.ambientSpillColor, Qt.color("#d8cfc0"))
+
+            Theme.setAmbientOrDefault("#c2410c")
+            compare(Theme.tonalSeedColor, Qt.color("#c2410c"))
+
+            Theme.setAmbientOrDefault(null)
+            compare(Theme.tonalSeedColor, Qt.color("#d8cfc0"))
+            compare(Theme.ambientSpillColor, Qt.color("#d8cfc0"))
+
+            Theme.darkMode = oldDark
+            Theme.ambientSpillColor = Qt.color(oldAmbient)
+            Theme.tonalSeedColor = Qt.color(oldSeed)
+            Theme.reducedMotion = oldReduced
+        }
+
         function test_wcag_aa_contrast_across_modes_and_seeds() {
             const oldDark = Theme.darkMode
             const oldReduced = Theme.reducedMotion
@@ -306,6 +344,44 @@ Item {
             compare(glass.surfaceColor, old ? Theme.theaterGlassSolid : Theme.theaterGlassTint)
         }
 
+        function test_glass_island_motion_active_false_keeps_surface_at_rest() {
+            const oldReduced = Theme.reducedMotion
+            Theme.reducedMotion = false
+
+            const glass = createTemporaryObject(glassComp, host, {
+                motionActive: false,
+                radius: Theme.radiusControlLg
+            })
+            verify(glass !== null)
+            compare(glass.motionActive, false)
+            compare(glass.hasLiveBackdrop, false)
+            compare(glass.radius, Theme.radiusControlLg)
+
+            const surface = findChild(glass, "glassIslandSurface")
+            verify(surface !== null)
+            compare(surface.radius, Theme.radiusControlLg)
+
+            const motionShell = findChild(glass, "glassIslandMotion")
+            verify(motionShell !== null)
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+            compare(motionShell.enterDuration, 0)
+            compare(motionShell.exitDuration, 0)
+
+            // Toggling visibility while motionActive is false must not trigger internal BentoMotion fade/scale
+            glass.visible = false
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+            glass.visible = true
+            compare(motionShell.active, true)
+            compare(motionShell.opacity, 1.0)
+            compare(motionShell.scale, 1.0)
+
+            Theme.reducedMotion = oldReduced
+        }
+
         function test_vector_icon_svgtoqml_bank() {
             const icon = createTemporaryObject(iconComp, host)
             verify(icon !== null)
@@ -313,7 +389,7 @@ Item {
             compare(icon.size, 18)
             compare(icon.width, 18)
             compare(icon.height, 18)
-            compare(icon.vectorCount, 68)
+            compare(icon.vectorCount, 66)
             verify(icon.componentFor("home") !== null)
             verify(icon.componentFor("heart") !== null)
             wait(20)

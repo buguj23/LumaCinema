@@ -234,6 +234,8 @@ QString MpvPlayerController::nativeCompatibilityReason(const PlaybackSession::Re
 
 bool MpvPlayerController::tryNativePlayback(const PlaybackSession::Request &request, bool paused) {
     if (!nativeVideoEngineEnabled()) return false;
+    m_native->pauseAfterFallbackSeek = false;
+    m_native->pauseAfterFallbackSeekGeneration = 0;
     const QString reason = nativeCompatibilityReason(request);
     const auto capability = m_native->bridge->surfaceCapability();
     if (!reason.isEmpty() || (capability.probed && !capability.available)) {
@@ -253,10 +255,10 @@ bool MpvPlayerController::tryNativePlayback(const PlaybackSession::Request &requ
     m_native->suppressMpv = true;
     m_paused = paused;
     m_native->deadline.start();
-    if (!m_native->stopReply) {
+    if (m_mpv && !m_native->stopReply) {
         m_native->stopReply = ++m_native->nextReply;
         const char *command[] = {"stop", nullptr};
-        if (!m_mpv || mpv_command_async(m_mpv, m_native->stopReply, command) < 0) {
+        if (mpv_command_async(m_mpv, m_native->stopReply, command) < 0) {
             m_native->stopReply = 0;
             requestNativeFallback(QStringLiteral("Cannot stop dormant mpv before native playback"));
         }
@@ -283,6 +285,9 @@ void MpvPlayerController::cancelNativePlayback() {
     m_native->actions.clear();
     m_native->startingMpv = false;
     m_native->restoringFallbackTracks = false;
+    m_native->desiredPaused = false;
+    m_native->pauseAfterFallbackSeek = false;
+    m_native->pauseAfterFallbackSeekGeneration = 0;
     m_native->startSeen = false;
     m_native->activeFallbackEntry = -1;
     m_native->fallbackReason.clear();
@@ -326,10 +331,12 @@ void MpvPlayerController::requestNativeFallback(const QString &reason) {
     m_native->generation = m_session.generation();
     m_native->activeFallbackEntry = -1;
     m_native->restoringFallbackTracks = false;
+    m_native->pauseAfterFallbackSeek = false;
+    m_native->pauseAfterFallbackSeekGeneration = 0;
     m_native->suppressMpv = true;
     if (m_native->fallbackReason.isEmpty()) m_native->fallbackReason = reason.left(512);
     m_native->fallbackPosition = request.resumeSec;
-    m_position = request.resumeSec;
+    resetPositionState(request.resumeSec, /*emitSignals=*/false);
     m_paused = m_native->desiredPaused;
     m_hasVideoFrame = false;
     m_firstFrameEmittedForLoad = false;
@@ -504,6 +511,7 @@ void MpvPlayerController::nativeFallbackFileLoaded() {
         }
         if (m_native->desiredPaused) {
             m_native->pauseAfterFallbackSeek = true;
+            m_native->pauseAfterFallbackSeekGeneration = generation;
             const QByteArray start = QByteArray::number(m_native->fallbackPosition, 'f', 6);
             const char *seek[] = {"seek", start.constData(), "absolute+exact", nullptr};
             mpv_command_async(m_mpv, 0, seek);
@@ -582,24 +590,25 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
         connect(m_native->engine.get(), &NativeVideoEngine::tracksChanged, this, &MpvPlayerController::refreshNativeMetadata);
         connect(m_native->engine.get(), &NativeVideoEngine::positionChanged, this, [this](double position) {
             if (!nativePlaybackSelected()) return;
-            m_position = position;
+            applyPositionUpdate(position, /*forceEmitPosition=*/false, /*forceEmitSeconds=*/false);
             updateCurrentLyricIndex();
-            emit positionChanged();
         });
         connect(m_native->engine.get(), &NativeVideoEngine::pausedChanged, this, [this](bool paused) {
             if (!nativePlaybackSelected()) return;
             m_paused = m_native->desiredPaused = paused;
+            if (paused) {
+                flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
+            }
             syncTimers();
             emit playbackStateChanged();
         });
         connect(m_native->engine.get(), &NativeVideoEngine::seekCompleted, this, [this](double position) {
             if (!nativePlaybackSelected()) return;
-            m_position = position;
             m_seekPending = false;
             m_seekTarget = -1.0;
             m_seekPendingGuardTimer->stop();
             emit seekPendingChanged();
-            emit positionChanged();
+            applyPositionUpdate(position, /*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
         });
         connect(m_native->engine.get(), &NativeVideoEngine::frameRequested, this, [this] {
             if (nativePlaybackSelected() && m_viewportItem) m_viewportItem->requestFrameUpdate();
@@ -622,6 +631,7 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
             if (!nativePlaybackSelected()) return;
             m_eofReached = true;
             m_session.setPhase(PlaybackSession::Phase::Ended);
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
             syncTimers();
             emit playbackStateChanged();
             if (!m_eofReported) {
@@ -636,7 +646,7 @@ void MpvPlayerController::startNativePlayback(PlaybackSession::Request request) 
     m_session.request() = request;
     m_session.setEmbeddedLoadedForCurrent(true);
     m_session.setPhase(PlaybackSession::Phase::Loading);
-    m_position = request.resumeSec;
+    resetPositionState(request.resumeSec, /*emitSignals=*/false);
     m_eofReached = m_eofReported = m_firstFrameEmittedForLoad = false;
     m_presentedFrames.store(0, std::memory_order_relaxed);
     m_framePacer.reset();

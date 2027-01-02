@@ -1012,11 +1012,197 @@ void testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle() {
     DirectHdrLauncher::clearMpvProbeCache();
 }
 
+void testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc() {
+    std::cout << "\n[TEST] Lazy libmpv/Vulkan init, consolidated async VS/shader probes, and Route A zero-eager-alloc\n";
+    MpvPlayerController::clearNvofPluginPathCacheForTest();
+    MpvPlayerController::resetVapourSynthFsScanCountForTest();
+    MpvPlayerController::resetCustomShaderScanCountForTest();
+
+    VulkanTelemetry vk(nullptr);
+    PipeWireController pw(nullptr);
+    MpvPlayerController ctrl(&vk, &pw, nullptr, nullptr);
+
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "MpvPlayerController constructor does not eagerly initialize libmpv");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous VapourSynth filesystem scans");
+    expect(MpvPlayerController::customShaderScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous custom shader directory scans");
+
+    VideoViewportItem vp;
+    ctrl.attachViewport(&vp);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "attachViewport() does not eagerly initialize embedded libmpv");
+    expect(vp.bridge() != nullptr && vp.bridge()->mpv.load(std::memory_order_acquire) == nullptr,
+           "attachViewport() leaves VideoViewportItem bridge mpv handle null until embedded playback starts");
+    expect(!vp.renderReady(),
+           "attachViewport() does not eagerly initialize Tier-2 render context or VulkanRingInterop");
+
+    // Consolidated async VapourSynth + custom shader probes run off the constructor path.
+    ctrl.ensureVapourSynthProbed();
+    const bool asyncProbesDone = waitForCondition([&]() {
+        return ctrl.vapourSynthProbeStateForTest() == 2
+               && MpvPlayerController::customShaderScanCountForTest() >= 1;
+    }, 5000);
+    expect(asyncProbesDone,
+           "ensureVapourSynthProbed() completes async VapourSynth and custom shader discovery");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 1,
+           "ensureVapourSynthProbed() consolidates VapourSynth filesystem enumeration into a single scan");
+
+    // Route A WaylandSubsurface launch attempt does not allocate libmpv prior to Tier-2 fallback;
+    // when fallback triggers, libmpv is lazily initialized and attached to the viewport bridge.
+    QTemporaryDir tmp;
+    const QString videoPath = tmp.filePath(QStringLiteral("lazy_route_test.mkv"));
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=green:s=64x64:d=1"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    if (tmp.isValid() && ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath)) {
+        DirectHdrLauncher::clearMpvProbeCache();
+        bool mpvNullAtRouteAProbe = false;
+        DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+            mpvNullAtRouteAProbe = (ctrl.rawHandle() == nullptr);
+            if (diagOut) *diagOut = QStringLiteral("stock mpv unavailable for lazy fallback test");
+            return {};
+        });
+
+        ctrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+        ctrl.setRenderContextReady(true);
+        ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Lazy Route Fallback"));
+
+        const bool lazyFallbackReady = waitForCondition([&]() {
+            return ctrl.rawHandle() != nullptr
+                   && ctrl.engineActive()
+                   && ctrl.hasMedia()
+                   && vp.bridge()->mpv.load(std::memory_order_acquire) == ctrl.rawHandle();
+        }, 4000);
+        expect(mpvNullAtRouteAProbe,
+               "WaylandSubsurface Route A attempt does not allocate embedded libmpv prior to fallback");
+        expect(lazyFallbackReady,
+               "Tier-2 fallback lazily initializes libmpv and attaches handle to VideoViewportItem bridge");
+
+        ctrl.stop();
+        ctrl.setDefaultPlaybackRouteOverrideForTest(std::nullopt);
+        DirectHdrLauncher::setMpvProbeFnForTest({});
+        DirectHdrLauncher::clearMpvProbeCache();
+    }
+
+    ctrl.attachViewport(nullptr);
+}
+
+void testPositionSignalThrottlingAndImmediateFlushes() {
+    std::cout << "\n[TEST] MpvPlayerController positionChanged throttling, positionSeconds, lyric sync, and immediate flushes\n";
+    QTemporaryDir tmp;
+    expect(tmp.isValid(), "Created temporary directory for position throttling test");
+
+    const QString wavPath = tmp.filePath(QStringLiteral("throttle_track.wav"));
+    const QString lrcPath = tmp.filePath(QStringLiteral("throttle_track.lrc"));
+    const QString shortWavPath = tmp.filePath(QStringLiteral("short_eof.wav"));
+    expect(writeSilentWav(wavPath, 3000), "Generated 3s silent WAV fixture for position throttling test");
+    expect(writeSilentWav(shortWavPath, 250), "Generated 250ms silent WAV fixture for EOF flush test");
+    {
+        QFile lrc(lrcPath);
+        const bool lrcOk = lrc.open(QIODevice::WriteOnly | QIODevice::Truncate)
+                           && lrc.write("[00:00.00]Intro line\n[00:00.11]Mid line\n[00:00.13]Sub50ms line\n") > 0;
+        expect(lrcOk, "Generated sidecar .lrc fixture for full-resolution lyric sync verification");
+    }
+
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    ctrl.ensureInitialized();
+    mpv_set_property_string(ctrl.rawHandle(), "vo", "null");
+    mpv_set_property_string(ctrl.rawHandle(), "ao", "null");
+    ctrl.setRenderContextReady(true);
+
+    int posChangedCount = 0;
+    int posSecChangedCount = 0;
+    QObject::connect(&ctrl, &MpvPlayerController::positionChanged, &ctrl, [&]() { ++posChangedCount; });
+    QObject::connect(&ctrl, &MpvPlayerController::positionSecondsChanged, &ctrl, [&]() { ++posSecChangedCount; });
+
+    // 1. File load flushes position signals and loads sidecar lyrics
+    ctrl.loadMedia(wavPath, 0.0, QStringLiteral("Throttle Track"));
+    expect(waitForCondition([&]() { return ctrl.hasMedia() && ctrl.hasLyrics(); }, 4000),
+           "Loaded WAV track and sidecar lyrics for throttling test");
+    ctrl.setPaused(true);
+    expect(waitForCondition([&]() { return ctrl.paused(); }, 2000),
+           "Paused playback before deterministic 60Hz/120Hz position stream");
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+    // 2. Steady 60 Hz stream (600 ticks over 10.0s) -> <= 20 Hz positionChanged, exactly 10 positionSecondsChanged
+    ctrl.feedTimePosForTest(0.0);
+    ctrl.flushPositionForTest(/*forceEmitSeconds=*/false);
+    posChangedCount = 0;
+    posSecChangedCount = 0;
+    for (int i = 1; i <= 600; ++i) {
+        ctrl.feedTimePosForTest(static_cast<double>(i) / 60.0);
+    }
+    expect(posChangedCount <= 200 && posChangedCount >= 150,
+           "60 Hz steady time-pos stream throttles positionChanged() to at most 20 Hz (<= 200 emits in 10s)");
+    expect(posSecChangedCount == 10 && ctrl.positionSeconds() == 10,
+           "60 Hz steady time-pos stream emits positionSecondsChanged() exactly once per integer second");
+
+    // 3. Steady 120 Hz stream (1200 ticks over 10.0s) -> <= 20 Hz positionChanged, exactly 10 positionSecondsChanged
+    posChangedCount = 0;
+    posSecChangedCount = 0;
+    for (int i = 1; i <= 1200; ++i) {
+        ctrl.feedTimePosForTest(10.0 + static_cast<double>(i) / 120.0);
+    }
+    expect(posChangedCount <= 200 && posChangedCount >= 150,
+           "120 Hz steady time-pos stream throttles positionChanged() to at most 20 Hz (<= 200 emits in 10s)");
+    expect(posSecChangedCount == 10 && ctrl.positionSeconds() == 20,
+           "120 Hz steady time-pos stream emits positionSecondsChanged() exactly once per integer second");
+
+    // 4. Exact internal m_position and full-resolution lyric sync on a sub-50ms suppressed tick
+    ctrl.feedTimePosForTest(0.0);
+    ctrl.flushPositionForTest(/*forceEmitSeconds=*/false);
+    ctrl.feedTimePosForTest(0.04); // +0.04s -> suppressed, lyric at 0.04+0.08=0.12 -> index 1 ("Mid line")
+    expect(ctrl.currentLyricIndex() == 1,
+           "Lyric sync updates at full resolution even before 50ms positionChanged threshold");
+    posChangedCount = 0;
+    ctrl.feedTimePosForTest(0.045); // +0.045s from 0.0 -> still suppressed
+    expect(posChangedCount == 0 && std::abs(ctrl.position() - 0.045) < 1e-6,
+           "Sub-50ms tick keeps internal position() exact while suppressing positionChanged()");
+    // Advance to 0.055 -> crosses 0.05s from 0.0 (emits once), then 0.065 (+0.01s, suppressed) hits lyric line 2 (0.065+0.08=0.145 >= 0.13)
+    ctrl.feedTimePosForTest(0.055);
+    posChangedCount = 0;
+    ctrl.feedTimePosForTest(0.065);
+    expect(posChangedCount == 0 && ctrl.currentLyricIndex() == 2,
+           "Sub-50ms tick advances currentLyricIndex immediately without waiting for throttled positionChanged()");
+
+    // 5. Immediate flush on pause transition
+    ctrl.setPaused(false);
+    expect(waitForCondition([&]() { return !ctrl.paused(); }, 2000),
+           "Unpaused playback before pause-flush check");
+    ctrl.feedTimePosForTest(ctrl.position() + 0.015);
+    posChangedCount = 0;
+    ctrl.setPaused(true);
+    expect(waitForCondition([&]() { return ctrl.paused() && posChangedCount >= 1; }, 2000),
+           "Pause transition immediately flushes positionChanged()");
+
+    // 6. Immediate flush on seek
+    posChangedCount = 0;
+    posSecChangedCount = 0;
+    ctrl.seekAbsolute(1.5);
+    expect(waitForCondition([&]() { return !ctrl.seekPending() && posChangedCount >= 1 && posSecChangedCount >= 1; }, 3000),
+           "Seek immediately flushes positionChanged() and positionSecondsChanged()");
+
+    // 7. Immediate flush on EOF
+    posChangedCount = 0;
+    ctrl.loadMedia(shortWavPath, 0.0, QStringLiteral("Short EOF Track"));
+    expect(waitForCondition([&]() { return ctrl.eofReached(); }, 4000),
+           "Short WAV track reaches EOF cleanly");
+    expect(posChangedCount >= 1,
+           "EOF transition flushes positionChanged()");
+
+    ctrl.stop();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
+    testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc();
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();
@@ -1029,6 +1215,7 @@ int main(int argc, char **argv) {
     testHwdecCommaChainWhitelistValidation();
     testVideoHoleViewportAndControllerTransportUnification();
     testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle();
+    testPositionSignalThrottlingAndImmediateFlushes();
 
     if (g_failures > 0) {
         std::cerr << "\n[SUMMARY] " << g_failures << " test(s) FAILED.\n";

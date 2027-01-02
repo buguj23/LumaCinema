@@ -1,4 +1,5 @@
 #include "audio/dsp/CamillaPipeWireRoute.hpp"
+#include "audio/PipeWireInit.hpp"
 
 #include <QCoreApplication>
 #include <QJsonDocument>
@@ -284,7 +285,7 @@ bool CamillaPipeWireRoute::start(uint32_t channels, uint32_t sampleRate, const Q
         .arg(QUuid::createUuid().toString(QUuid::Id128));
     self.state.sinkName = prefix + QStringLiteral("-sink");
     self.state.sourceName = prefix + QStringLiteral("-source");
-    pw_init(nullptr, nullptr);
+    ensurePipeWireInitialized();
     self.loop = pw_thread_loop_new("luma-dsp-route", nullptr);
     if (!self.loop) return false;
     self.context = pw_context_new(pw_thread_loop_get_loop(self.loop), nullptr, 0);
