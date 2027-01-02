@@ -137,9 +137,6 @@ public:
     MpvIpcTransport *ipcTransport() const { return m_ipc; }
     QString activeVideoOutput() const { return m_activeVideoOutput; }
     uint64_t estimatedFrameNumber() const { return m_estimatedFrameNumber; }
-    uint64_t decodedFrameCount() const {
-        return m_playbackRestartedOnce ? std::max<uint64_t>(1ULL, m_estimatedFrameNumber) : m_estimatedFrameNumber;
-    }
     uint64_t droppedFrames() const { return m_droppedFrames; }
     QString lastHwdecReason() const { return m_hwdecReason; }
 
@@ -608,14 +605,6 @@ public:
     static void setNegativeMpvProbeTtlMsForTest(qint64 ttlMs);
     static QString findWorkingMpvBinaryForTest(QString *diagOut = nullptr, MpvVersion *versionOut = nullptr);
     void attachProcessForTest(QProcess *proc);
-    void setActiveForTest(bool active) {
-        m_active = active;
-        if (!active) {
-            m_playbackRestartedOnce = false;
-            m_estimatedFrameNumber = 0;
-        }
-        emit activeChanged(active);
-    }
 
 signals:
     void activeChanged(bool active);
@@ -656,7 +645,6 @@ private:
     DirectEmbedMode m_embedMode = DirectEmbedMode::ExternalWindow;
     bool m_active = false;
     bool m_ipcConnectedOnce = false;
-    bool m_playbackRestartedOnce = false;
     bool m_paused = false;
     bool m_embeddedWaylandSubsurface = false;
     QRectF m_lastViewportRect;
