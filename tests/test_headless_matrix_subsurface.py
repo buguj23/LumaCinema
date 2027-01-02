@@ -196,6 +196,35 @@ class HeadlessMatrixSubsurfaceTests(unittest.TestCase):
         self.assertIn("`forwarded`", md)
         self.assertIn("`wayland_subsurface`", md)
 
+    def test_upscale_shader_regression_pins_embedded_mode(self) -> None:
+        import tempfile
+        from unittest import mock
+        import upscale_shader_regression as usr
+
+        captured_env: dict[str, str] = {}
+
+        class _BoomPopen:
+            def __init__(self, _cmd, env=None, **_kwargs):
+                if isinstance(env, dict):
+                    captured_env.update(env)
+                raise RuntimeError("sentinel-stop-after-env-capture")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            media = tmp / "fixture.mkv"
+            media.write_bytes(b"stub")
+            with mock.patch.object(usr.subprocess, "Popen", side_effect=_BoomPopen):
+                res = usr.run_upscale_shader_regression(
+                    player_bin=tmp / "luma-cinema",
+                    base_env={"XDG_SESSION_TYPE": "wayland"},
+                    out_dir=tmp / "out",
+                    media_path=media,
+                    compositor="labwc",
+                    renderer="auto",
+                )
+        self.assertEqual(captured_env.get("LUMA_DIRECT_EMBED_MODE"), "embedded")
+        self.assertFalse(res.get("passed"))
+
 
 if __name__ == "__main__":
     unittest.main()

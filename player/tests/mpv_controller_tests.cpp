@@ -12,6 +12,11 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <QThread>
@@ -1091,12 +1096,223 @@ void testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc() {
     ctrl.attachViewport(nullptr);
 }
 
+void testDirectHdrWaylandDecodedFramesAndFirstFrameTiming() {
+    std::cout << "\n[TEST] DirectHDR / Wayland Route A decodedFrameCount, HDR10 video-params race guard, and firstFrameRendered on playback-restart\n";
+    MpvPlayerController ctrl(nullptr, nullptr, nullptr);
+    VideoViewportItem vp;
+    ctrl.attachViewport(&vp);
+
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Controller starts with zero eager embedded libmpv allocation");
+
+    int firstFrameSignals = 0;
+    QString hdrFormatAtFirstFrame;
+    QString primariesAtFirstFrame;
+    int bitDepthAtFirstFrame = 0;
+    uint64_t decodedAtFirstFrame = 0;
+    QObject::connect(&ctrl, &MpvPlayerController::firstFrameRendered, &ctrl, [&]() {
+        ++firstFrameSignals;
+        hdrFormatAtFirstFrame = ctrl.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString();
+        primariesAtFirstFrame = ctrl.mediaInfo().value(QStringLiteral("primaries")).toString();
+        bitDepthAtFirstFrame = ctrl.mediaInfo().value(QStringLiteral("bitDepth")).toInt();
+        decodedAtFirstFrame = ctrl.decodedFrameCount();
+    });
+
+    DirectHdrLauncher *launcher = ctrl.directLauncherForTest();
+    expect(launcher != nullptr && launcher->ipcTransport() != nullptr,
+           "DirectHdrLauncher and MpvIpcTransport are available");
+    if (!launcher || !launcher->ipcTransport()) {
+        ctrl.attachViewport(nullptr);
+        return;
+    }
+
+    // Part 1: Direct IPC line dispatch when video-params/gamma arrives before playback-restart.
+    launcher->setActiveForTest(true);
+    expect(ctrl.directHdrActive(), "Controller enters DirectHDR active state");
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "Activating DirectHDR / Wayland Route A keeps embedded libmpv unallocated");
+    expect(ctrl.decodedFrameCount() == 0,
+           "DirectHDR decodedFrameCount starts at 0 before playback-restart");
+
+    MpvIpcTransport *ipc = launcher->ipcTransport();
+    ipc->processIncomingLine(R"({"event":"property-change","id":14,"name":"video-params/w","data":1920})");
+    ipc->processIncomingLine(R"({"event":"property-change","id":15,"name":"video-params/h","data":1080})");
+    expect(ctrl.hasVideoFrame(),
+           "DirectHDR video-params/w+h marks hasVideoFrame=true");
+    expect(firstFrameSignals == 0,
+           "DirectHDR video-params/w+h does not emit firstFrameRendered before playback-restart");
+
+    ipc->processIncomingLine(R"({"event":"property-change","id":16,"name":"video-params/gamma","data":"pq"})");
+    expect(ctrl.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString() == QStringLiteral("HDR10"),
+           "DirectHDR video-params/gamma=pq populates HDR10 hdrFormatTag before firstFrameRendered");
+    expect(firstFrameSignals == 0,
+           "DirectHDR gamma update alone does not emit firstFrameRendered");
+
+    ipc->processIncomingLine(R"({"event":"playback-restart"})");
+    expect(firstFrameSignals == 1,
+           "DirectHDR playback-restart emits firstFrameRendered");
+    expect(ctrl.decodedFrameCount() == 1,
+           "DirectHDR decodedFrameCount reports >= 1 after playback-restart even when 0-indexed estimated-frame-number is 0");
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "DirectHDR playback-restart preserves lazy embedded libmpv invariant (rawHandle stays null)");
+
+    ipc->processIncomingLine(R"({"event":"property-change","id":24,"name":"estimated-frame-number","data":7})");
+    expect(ctrl.decodedFrameCount() == 7,
+           "DirectHDR decodedFrameCount tracks estimated-frame-number once > 0");
+
+    ipc->processIncomingLine(R"({"event":"playback-restart"})");
+    expect(firstFrameSignals == 1,
+           "Repeated playback-restart does not duplicate firstFrameRendered within the same load");
+
+    launcher->setActiveForTest(false);
+    expect(!ctrl.directHdrActive() && ctrl.decodedFrameCount() == 0,
+           "Deactivating DirectHDR resets decodedFrameCount to 0");
+
+    // Part 2: IPC race over a real local socket where playback-restart arrives BEFORE video-params/gamma.
+    {
+        auto pumpUntil = [](const std::function<bool()> &pred, int timeoutMs) -> bool {
+            QElapsedTimer t;
+            t.start();
+            while (t.elapsed() < timeoutMs) {
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+                if (pred()) return true;
+                QThread::msleep(5);
+            }
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            return pred();
+        };
+        QTemporaryDir sockDir;
+        const QString sockPath = sockDir.path() + QStringLiteral("/direct_hdr_race.sock");
+        QLocalServer server;
+        QLocalServer::removeServer(sockPath);
+        expect(server.listen(sockPath), "Mock mpv IPC server listens for HDR10 race test");
+
+        QLocalSocket *serverConn = nullptr;
+        QByteArray serverBuf;
+        qint64 videoParamsReqId = 0;
+        qint64 frameNumReqId = 0;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            serverConn = server.nextPendingConnection();
+            QObject::connect(serverConn, &QLocalSocket::readyRead, serverConn, [&]() {
+                serverBuf.append(serverConn->readAll());
+                while (true) {
+                    const int nl = serverBuf.indexOf('\n');
+                    if (nl < 0) break;
+                    const QByteArray line = serverBuf.left(nl).trimmed();
+                    serverBuf.remove(0, nl + 1);
+                    const QJsonObject req = QJsonDocument::fromJson(line).object();
+                    const QJsonArray cmd = req.value(QStringLiteral("command")).toArray();
+                    if (cmd.size() >= 2 && cmd.at(0).toString() == QLatin1String("get_property")) {
+                        const QString prop = cmd.at(1).toString();
+                        const qint64 reqId = req.value(QStringLiteral("request_id")).toInteger(0);
+                        if (prop == QLatin1String("video-params")) {
+                            videoParamsReqId = reqId;
+                        } else if (prop == QLatin1String("estimated-frame-number")) {
+                            frameNumReqId = reqId;
+                        }
+                    }
+                }
+            });
+        });
+
+        MpvPlayerController raceCtrl(nullptr, nullptr, nullptr);
+        VideoViewportItem raceVp;
+        raceCtrl.attachViewport(&raceVp);
+        int raceFirstFrames = 0;
+        QString raceHdrAtFirstFrame;
+        QString racePrimariesAtFirstFrame;
+        int raceBitDepthAtFirstFrame = 0;
+        uint64_t raceDecodedAtFirstFrame = 0;
+        QObject::connect(&raceCtrl, &MpvPlayerController::firstFrameRendered, &raceCtrl, [&]() {
+            ++raceFirstFrames;
+            raceHdrAtFirstFrame = raceCtrl.mediaInfo().value(QStringLiteral("hdrFormatTag")).toString();
+            racePrimariesAtFirstFrame = raceCtrl.mediaInfo().value(QStringLiteral("primaries")).toString();
+            raceBitDepthAtFirstFrame = raceCtrl.mediaInfo().value(QStringLiteral("bitDepth")).toInt();
+            raceDecodedAtFirstFrame = raceCtrl.decodedFrameCount();
+        });
+
+        DirectHdrLauncher *raceLauncher = raceCtrl.directLauncherForTest();
+        raceLauncher->setActiveForTest(true);
+        raceLauncher->ipcTransport()->connectToSocket(sockPath);
+
+        const bool connected = pumpUntil([&]() {
+            return serverConn != nullptr && raceLauncher->ipcTransport()->isConnected();
+        }, 2000);
+        expect(connected, "MpvIpcTransport connects to mock mpv IPC server");
+
+        if (connected) {
+            // Emit playback-restart BEFORE any video-params/gamma property-change.
+            serverConn->write("{\"event\":\"playback-restart\"}\n");
+            serverConn->flush();
+
+            const bool queriedVideoParams = pumpUntil([&]() {
+                return videoParamsReqId > 0 && frameNumReqId > 0;
+            }, 2000);
+            expect(queriedVideoParams,
+                   "playback-restart with empty gamma queries video-params and estimated-frame-number");
+            expect(raceFirstFrames == 0,
+                   "firstFrameRendered is deferred until video-params reply returns");
+
+            // Reply with HDR10 video-params and 0-indexed frame number.
+            const QByteArray frameReply =
+                QStringLiteral("{\"request_id\":%1,\"error\":\"success\",\"data\":0}\n").arg(frameNumReqId).toUtf8();
+            const QByteArray vpReply =
+                QStringLiteral("{\"request_id\":%1,\"error\":\"success\",\"data\":{\"gamma\":\"pq\",\"primaries\":\"bt.2020\",\"pixelformat\":\"yuv420p10\",\"w\":1920,\"h\":1080}}\n")
+                    .arg(videoParamsReqId)
+                    .toUtf8();
+            serverConn->write(frameReply);
+            serverConn->write(vpReply);
+            serverConn->flush();
+
+            const bool gotFirstFrame = pumpUntil([&]() { return raceFirstFrames == 1; }, 2000);
+            expect(gotFirstFrame, "firstFrameRendered fires once after video-params reply");
+            expect(raceHdrAtFirstFrame == QStringLiteral("HDR10"),
+                   "hdrFormatTag is HDR10 at the exact moment firstFrameRendered fires");
+            expect(racePrimariesAtFirstFrame == QStringLiteral("bt.2020") && raceBitDepthAtFirstFrame == 10,
+                   "primaries (bt.2020) and bitDepth (10) are synced before firstFrameRendered");
+            expect(raceDecodedAtFirstFrame == 1,
+                   "decodedFrameCount is >= 1 at firstFrameRendered even when estimated-frame-number=0");
+            expect(raceCtrl.rawHandle() == nullptr && !raceCtrl.engineActive(),
+                   "HDR10 IPC race guard preserves lazy embedded libmpv invariant");
+
+            // Part 3: Audio-only / unavailable video-params fallback must still emit playbackRestarted.
+            raceLauncher->setActiveForTest(false);
+            raceLauncher->setActiveForTest(true);
+            int launcherRestartCount = 0;
+            QObject::connect(raceLauncher, &DirectHdrLauncher::playbackRestarted, raceLauncher, [&]() {
+                ++launcherRestartCount;
+            });
+            videoParamsReqId = 0;
+            serverConn->write("{\"event\":\"playback-restart\"}\n");
+            serverConn->flush();
+            const bool queriedAgain = pumpUntil([&]() { return videoParamsReqId > 0; }, 2000);
+            expect(queriedAgain, "Audio-only playback-restart with empty gamma queries video-params");
+            const QByteArray unavailableReply =
+                QStringLiteral("{\"request_id\":%1,\"error\":\"property unavailable\",\"data\":null}\n")
+                    .arg(videoParamsReqId)
+                    .toUtf8();
+            serverConn->write(unavailableReply);
+            serverConn->flush();
+            const bool fallbackEmitted = pumpUntil([&]() { return launcherRestartCount == 1; }, 2000);
+            expect(fallbackEmitted,
+                   "Unavailable/null video-params reply falls back cleanly and emits playbackRestarted");
+        }
+
+        raceLauncher->ipcTransport()->disconnectSocket(true);
+        raceLauncher->setActiveForTest(false);
+        raceCtrl.attachViewport(nullptr);
+    }
+
+    ctrl.attachViewport(nullptr);
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
     testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc();
+    testDirectHdrWaylandDecodedFramesAndFirstFrameTiming();
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();

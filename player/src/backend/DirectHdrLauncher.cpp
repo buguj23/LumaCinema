@@ -150,7 +150,64 @@ DirectHdrLauncher::DirectHdrLauncher(QObject *parent)
     connect(m_ipc, &MpvIpcTransport::fileLoaded, this, &DirectHdrLauncher::fileLoaded);
     connect(m_ipc, &MpvIpcTransport::endFile, this, &DirectHdrLauncher::endFile);
     connect(m_ipc, &MpvIpcTransport::seekStarted, this, &DirectHdrLauncher::seekStarted);
-    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, &DirectHdrLauncher::playbackRestarted);
+    connect(m_ipc, &MpvIpcTransport::playbackRestarted, this, [this]() {
+        if (!m_active) return;
+        m_playbackRestartedOnce = true;
+        if (m_ipc && m_ipc->isConnected()) {
+            const uint64_t gen = m_launchGen;
+            m_ipc->getPropertyAsync(QStringLiteral("estimated-frame-number"),
+                                    [this, gen](const QJsonValue &val, const QString &err) {
+                                        if (!m_active || m_launchGen != gen) return;
+                                        if (err == QLatin1String("success") && val.isDouble()) {
+                                            const uint64_t n =
+                                                static_cast<uint64_t>(std::max<qint64>(0, val.toInteger()));
+                                            if (n > m_estimatedFrameNumber) {
+                                                m_estimatedFrameNumber = n;
+                                            }
+                                        }
+                                    });
+            if (m_videoParamsGamma.isEmpty()) {
+                m_ipc->getPropertyAsync(
+                    QStringLiteral("video-params"),
+                    [this, gen](const QJsonValue &val, const QString &err) {
+                        if (!m_active || m_launchGen != gen) return;
+                        if (err == QLatin1String("success") && val.isObject()) {
+                            const QJsonObject vp = val.toObject();
+                            QVariantMap telemetry;
+                            const QString gamma = vp.value(QStringLiteral("gamma")).toString();
+                            if (!gamma.isEmpty()) {
+                                m_videoParamsGamma = gamma;
+                                telemetry[QStringLiteral("gamma")] = gamma;
+                            }
+                            const QString primaries = vp.value(QStringLiteral("primaries")).toString();
+                            if (!primaries.isEmpty()) {
+                                telemetry[QStringLiteral("primaries")] = primaries;
+                            }
+                            const QString hwPf = vp.value(QStringLiteral("hw-pixelformat")).toString();
+                            if (!hwPf.isEmpty()) {
+                                telemetry[QStringLiteral("hwPixelFormat")] = hwPf;
+                            }
+                            const QString pf = vp.value(QStringLiteral("pixelformat")).toString();
+                            if (!pf.isEmpty()) {
+                                telemetry[QStringLiteral("pixelFormat")] = pf;
+                            }
+                            if (vp.value(QStringLiteral("w")).isDouble() && vp.value(QStringLiteral("w")).toInt() > 0) {
+                                telemetry[QStringLiteral("width")] = vp.value(QStringLiteral("w")).toInt();
+                            }
+                            if (vp.value(QStringLiteral("h")).isDouble() && vp.value(QStringLiteral("h")).toInt() > 0) {
+                                telemetry[QStringLiteral("height")] = vp.value(QStringLiteral("h")).toInt();
+                            }
+                            if (!telemetry.isEmpty()) {
+                                emit telemetrySynced(telemetry);
+                            }
+                        }
+                        emit playbackRestarted();
+                    });
+                return;
+            }
+        }
+        emit playbackRestarted();
+    });
 }
 
 DirectHdrLauncher::~DirectHdrLauncher() {
@@ -266,6 +323,14 @@ QString DirectHdrLauncher::findWorkingMpvBinary(QString *diagOut, MpvVersion *ve
         *versionOut = ver;
     }
     return found;
+}
+
+void DirectHdrLauncher::resetPlaybackTelemetryState() {
+    m_activeVideoOutput.clear();
+    m_videoParamsGamma.clear();
+    m_estimatedFrameNumber = 0;
+    m_playbackRestartedOnce = false;
+    m_droppedFrames = 0;
 }
 
 void DirectHdrLauncher::cleanupTempFiles() {
@@ -449,17 +514,13 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     m_lastSyncedPos = p.startPosition;
     m_ipcConnectedOnce = false;
     m_paused = false;
-    m_activeVideoOutput.clear();
-    m_estimatedFrameNumber = 0;
-    m_droppedFrames = 0;
+    resetPlaybackTelemetryState();
     m_proc = new QProcess(this);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
         m_ipc->disconnectSocket(true);
-        m_activeVideoOutput.clear();
-        m_estimatedFrameNumber = 0;
-        m_droppedFrames = 0;
+        resetPlaybackTelemetryState();
         if (m_subsurfaceHost) {
             m_subsurfaceHost->teardown();
         }
@@ -512,9 +573,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
         if (err == QProcess::FailedToStart) {
             clearMpvProbeCache();
             m_ipc->disconnectSocket(true);
-            m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetPlaybackTelemetryState();
             if (m_subsurfaceHost) {
                 m_subsurfaceHost->teardown();
             }
@@ -653,7 +712,13 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         if (data.isDouble()) telemetry[QStringLiteral("height")] = data.toInt();
         break;
     case 16:
-        if (data.isString()) telemetry[QStringLiteral("gamma")] = data.toString();
+        if (data.isString()) {
+            const QString gamma = data.toString();
+            if (!gamma.isEmpty()) {
+                m_videoParamsGamma = gamma;
+            }
+            telemetry[QStringLiteral("gamma")] = gamma;
+        }
         break;
     case 17:
         if (data.isString()) telemetry[QStringLiteral("primaries")] = data.toString();
@@ -749,9 +814,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
                 m_ipc->sendRawCommandNoReply("{\"command\":[\"quit\"]}\n");
             }
             m_ipc->disconnectSocket(true);
-            m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetPlaybackTelemetryState();
             m_proc->disconnect(this);
             m_proc->terminate();
             const qint64 remainingTerminateMs = std::max<qint64>(1, kSyncTerminateBudgetMs - deadline.elapsed());
@@ -767,9 +830,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
                 m_ipc->sendRawCommandNoReply("{\"command\":[\"quit\"]}\n");
             }
             m_ipc->disconnectSocket(true);
-            m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetPlaybackTelemetryState();
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;
@@ -792,9 +853,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
         }
     } else {
         if (m_ipc) m_ipc->disconnectSocket(true);
-        m_activeVideoOutput.clear();
-        m_estimatedFrameNumber = 0;
-        m_droppedFrames = 0;
+        resetPlaybackTelemetryState();
         cleanupTempFiles();
     }
 

@@ -712,7 +712,7 @@ int runSelfTestMode(QGuiApplication &app,
                 (*finishSelfTestFn)(forcedExitCode);
             };
             *conn = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, resume);
-            QTimer::singleShot(3000, &app, resume);
+            QTimer::singleShot(8000, &app, resume);
             return;
         }
         if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {
