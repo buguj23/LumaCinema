@@ -65,6 +65,12 @@ public:
     // (used by in-process mock-compositor CTest suites without requiring an external display server).
     bool connectExternalDisplay(wl_display *display, wl_surface *parentSurface = nullptr);
 
+    // True once the non-blocking chained wl_display_sync initialization state machine has completed.
+    bool isInitialSyncComplete() const;
+
+    // True when bound via connectExternalDisplay() rather than Qt's shared Wayland QPA display.
+    bool isExternalDisplay() const;
+
 private:
     void recomputeCapabilities(bool emitSignal = true);
     void syncOutputMetricsFromActiveScreen();

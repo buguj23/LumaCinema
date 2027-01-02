@@ -3,8 +3,10 @@
 #include <cstdint>
 #include <functional>
 
+struct wl_callback;
 struct wl_compositor;
 struct wl_display;
+struct wl_event_queue;
 struct wl_interface;
 struct wl_proxy;
 struct wl_registry;
@@ -19,16 +21,35 @@ namespace luma::wl_host {
 struct RegistryCallbacks {
     std::function<void(uint32_t name, const char *interface, uint32_t version)> onGlobal;
     std::function<void(uint32_t name)> onGlobalRemove;
+    std::function<void()> onInitialGlobalsDone;
 };
 
 struct HostRegistry {
+    wl_display *display = nullptr;
+    wl_display *wrappedDisplay = nullptr;
+    wl_event_queue *queue = nullptr;
+    bool ownsQueue = false;
     wl_registry *registry = nullptr;
+    wl_callback *initialSyncCallback = nullptr;
+    bool initialSyncDone = false;
     RegistryCallbacks callbacks;
 };
 
-// Creates a wl_registry on the shared host wl_display and performs one roundtrip to enumerate globals.
-HostRegistry *createHostRegistry(wl_display *display, RegistryCallbacks callbacks);
+// Creates a wl_registry on an isolated wl_event_queue (using queue if non-null, otherwise
+// creating a dedicated queue) and issues an asynchronous wl_display_sync barrier that invokes
+// callbacks.onInitialGlobalsDone once initial globals have been enumerated.
+HostRegistry *createHostRegistry(wl_display *display, wl_event_queue *queue, RegistryCallbacks callbacks);
 void destroyHostRegistry(HostRegistry *hr);
+
+struct HostSyncBarrier {
+    wl_callback *callback = nullptr;
+    std::function<void()> onDone;
+};
+
+// Issues an asynchronous wl_display_sync on hr's isolated wl_event_queue and invokes onDone when
+// all preceding host compositor replies have been delivered on that queue.
+HostSyncBarrier *createHostSyncBarrier(HostRegistry *hr, std::function<void()> onDone);
+void destroyHostSyncBarrier(HostSyncBarrier *barrier);
 
 // Binds a global on the host registry.
 wl_proxy *bindHostGlobal(HostRegistry *hr, uint32_t name, const wl_interface *interface, uint32_t version);

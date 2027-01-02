@@ -27,14 +27,69 @@ void onHostGlobalRemove(void *data, wl_registry *, uint32_t name) {
     }
 }
 
+void onHostInitialSyncDone(void *data, wl_callback *cb, uint32_t) {
+    auto *hr = static_cast<HostRegistry *>(data);
+    wl_callback_destroy(cb);
+    if (!hr) return;
+    if (hr->initialSyncCallback == cb) {
+        hr->initialSyncCallback = nullptr;
+    }
+    hr->initialSyncDone = true;
+    auto doneCb = hr->callbacks.onInitialGlobalsDone;
+    if (doneCb) {
+        doneCb();
+    }
+}
+
+void onHostSyncBarrierDone(void *data, wl_callback *cb, uint32_t) {
+    auto *barrier = static_cast<HostSyncBarrier *>(data);
+    wl_callback_destroy(cb);
+    if (!barrier) return;
+    if (barrier->callback == cb) {
+        barrier->callback = nullptr;
+    }
+    auto doneCb = std::move(barrier->onDone);
+    if (doneCb) {
+        doneCb();
+    }
+}
+
 } // namespace
 
-HostRegistry *createHostRegistry(wl_display *display, RegistryCallbacks callbacks) {
+HostRegistry *createHostRegistry(wl_display *display, wl_event_queue *queue, RegistryCallbacks callbacks) {
     if (!display) return nullptr;
-    wl_registry *reg = wl_display_get_registry(display);
-    if (!reg) return nullptr;
+
+    bool ownsQueue = false;
+    wl_event_queue *targetQueue = queue;
+    if (!targetQueue) {
+        targetQueue = wl_display_create_queue(display);
+        if (!targetQueue) return nullptr;
+        ownsQueue = true;
+    }
+
+    auto *wrapped = static_cast<wl_display *>(wl_proxy_create_wrapper(display));
+    if (!wrapped) {
+        if (ownsQueue) {
+            wl_event_queue_destroy(targetQueue);
+        }
+        return nullptr;
+    }
+    wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(wrapped), targetQueue);
+
+    wl_registry *reg = wl_display_get_registry(wrapped);
+    if (!reg) {
+        wl_proxy_wrapper_destroy(wrapped);
+        if (ownsQueue) {
+            wl_event_queue_destroy(targetQueue);
+        }
+        return nullptr;
+    }
 
     auto *hr = new HostRegistry();
+    hr->display = display;
+    hr->wrappedDisplay = wrapped;
+    hr->queue = targetQueue;
+    hr->ownsQueue = ownsQueue;
     hr->registry = reg;
     hr->callbacks = std::move(callbacks);
 
@@ -43,17 +98,69 @@ HostRegistry *createHostRegistry(wl_display *display, RegistryCallbacks callback
         &onHostGlobalRemove,
     };
     wl_registry_add_listener(reg, &kListener, hr);
-    wl_display_roundtrip(display);
+
+    wl_callback *syncCb = wl_display_sync(wrapped);
+    if (syncCb) {
+        hr->initialSyncCallback = syncCb;
+        static const wl_callback_listener kSyncListener = {
+            &onHostInitialSyncDone,
+        };
+        wl_callback_add_listener(syncCb, &kSyncListener, hr);
+    } else {
+        hr->initialSyncDone = true;
+    }
+
+    wl_display_flush(display);
     return hr;
 }
 
 void destroyHostRegistry(HostRegistry *hr) {
     if (!hr) return;
+    if (hr->initialSyncCallback) {
+        wl_callback_destroy(hr->initialSyncCallback);
+        hr->initialSyncCallback = nullptr;
+    }
     if (hr->registry) {
         wl_registry_destroy(hr->registry);
         hr->registry = nullptr;
     }
+    if (hr->wrappedDisplay) {
+        wl_proxy_wrapper_destroy(hr->wrappedDisplay);
+        hr->wrappedDisplay = nullptr;
+    }
+    if (hr->ownsQueue && hr->queue) {
+        wl_event_queue_destroy(hr->queue);
+        hr->queue = nullptr;
+    }
+    hr->display = nullptr;
     delete hr;
+}
+
+HostSyncBarrier *createHostSyncBarrier(HostRegistry *hr, std::function<void()> onDone) {
+    if (!hr || !hr->wrappedDisplay || !hr->display) return nullptr;
+    wl_callback *cb = wl_display_sync(hr->wrappedDisplay);
+    if (!cb) return nullptr;
+
+    auto *barrier = new HostSyncBarrier();
+    barrier->callback = cb;
+    barrier->onDone = std::move(onDone);
+
+    static const wl_callback_listener kBarrierListener = {
+        &onHostSyncBarrierDone,
+    };
+    wl_callback_add_listener(cb, &kBarrierListener, barrier);
+    wl_display_flush(hr->display);
+    return barrier;
+}
+
+void destroyHostSyncBarrier(HostSyncBarrier *barrier) {
+    if (!barrier) return;
+    barrier->onDone = nullptr;
+    if (barrier->callback) {
+        wl_callback_destroy(barrier->callback);
+        barrier->callback = nullptr;
+    }
+    delete barrier;
 }
 
 wl_proxy *bindHostGlobal(HostRegistry *hr, uint32_t name, const wl_interface *interface, uint32_t version) {
@@ -147,8 +254,10 @@ void destroyHostViewport(wp_viewport *viewport) {
 
 #else
 
-HostRegistry *createHostRegistry(wl_display *, RegistryCallbacks) { return nullptr; }
+HostRegistry *createHostRegistry(wl_display *, wl_event_queue *, RegistryCallbacks) { return nullptr; }
 void destroyHostRegistry(HostRegistry *) {}
+HostSyncBarrier *createHostSyncBarrier(HostRegistry *, std::function<void()>) { return nullptr; }
+void destroyHostSyncBarrier(HostSyncBarrier *) {}
 wl_proxy *bindHostGlobal(HostRegistry *, uint32_t, const wl_interface *, uint32_t) { return nullptr; }
 wl_subsurface *createHostSubsurface(wl_subcompositor *, wl_surface *, wl_surface *) { return nullptr; }
 void placeSubsurfaceBelow(wl_subsurface *, wl_surface *) {}

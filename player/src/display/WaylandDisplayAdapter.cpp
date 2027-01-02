@@ -1,8 +1,12 @@
 #include "display/WaylandDisplayAdapter.hpp"
 
+#include <QAbstractEventDispatcher>
+#include <QCoreApplication>
 #include <QGuiApplication>
 #include <QQuickWindow>
 #include <QScreen>
+#include <QSocketNotifier>
+#include <QTimer>
 #include <QVariantMap>
 
 #include <algorithm>
@@ -12,6 +16,7 @@
 #include <vector>
 
 #ifdef Q_OS_UNIX
+#include <poll.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -92,8 +97,27 @@ struct WaylandDisplayAdapter::Impl {
     QPointer<QQuickWindow> window;
 
 #ifdef LUMA_HAS_WAYLAND_NATIVE
+    enum class InitSyncStage {
+        Idle,
+        GlobalsSync,
+        InitialEventsSync,
+        ColorInfoSync,
+        Complete,
+    };
+
     wl_display *display = nullptr;
+    wl_display *wrappedDisplay = nullptr;
+    wl_event_queue *eventQueue = nullptr;
     wl_registry *registry = nullptr;
+    wl_callback *initSyncCallback = nullptr;
+    InitSyncStage initSyncStage = InitSyncStage::Idle;
+    bool externalDisplay = false;
+    bool destroying = false;
+    QSocketNotifier *externalSocketNotifier = nullptr;
+    QTimer *syncPumpTimer = nullptr;
+    QMetaObject::Connection awakeConn;
+    QMetaObject::Connection aboutToBlockConn;
+
     wl_compositor *compositor = nullptr;
     uint32_t compositorName = 0;
     wl_subcompositor *subcompositor = nullptr;
@@ -816,7 +840,7 @@ struct WaylandDisplayAdapter::Impl {
         }
 #endif
 
-        if (changed && impl->owner->m_connected) {
+        if (changed && impl->owner->m_connected && impl->initSyncStage == InitSyncStage::Complete) {
             impl->owner->recomputeCapabilities(true);
         }
     }
@@ -959,7 +983,182 @@ struct WaylandDisplayAdapter::Impl {
         impl->owner->recomputeCapabilities(true);
     }
 
+    void pumpEventQueue(bool allowSocketRead) {
+        if (destroying || !display || !eventQueue) return;
+        wl_display_dispatch_queue_pending(display, eventQueue);
+        if (destroying || !display || !eventQueue) return;
+#ifdef Q_OS_UNIX
+        if (allowSocketRead && externalDisplay) {
+            if (wl_display_prepare_read_queue(display, eventQueue) == 0) {
+                struct pollfd pfd{};
+                pfd.fd = wl_display_get_fd(display);
+                pfd.events = POLLIN;
+                if (::poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN)) {
+                    wl_display_read_events(display);
+                } else {
+                    wl_display_cancel_read(display);
+                }
+                if (!destroying && display && eventQueue) {
+                    wl_display_dispatch_queue_pending(display, eventQueue);
+                }
+            }
+        }
+#else
+        Q_UNUSED(allowSocketRead);
+#endif
+    }
+
+    static void onInitSyncDone(void *data, wl_callback *cb, uint32_t) {
+        auto *impl = static_cast<Impl *>(data);
+        wl_callback_destroy(cb);
+        if (!impl || impl->destroying || impl->initSyncCallback != cb) return;
+        impl->initSyncCallback = nullptr;
+
+        switch (impl->initSyncStage) {
+        case InitSyncStage::GlobalsSync:
+            if (impl->owner) {
+                impl->owner->recomputeCapabilities(true);
+            }
+            impl->scheduleInitSync(InitSyncStage::InitialEventsSync);
+            break;
+        case InitSyncStage::InitialEventsSync:
+            if (impl->owner) {
+                impl->owner->recomputeCapabilities(true);
+                impl->owner->syncOutputMetricsFromActiveScreen();
+            }
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+            if (impl->colorMgr) {
+                impl->scheduleInitSync(InitSyncStage::ColorInfoSync);
+                break;
+            }
+#endif
+            impl->initSyncStage = InitSyncStage::Complete;
+            if (impl->syncPumpTimer) {
+                impl->syncPumpTimer->stop();
+            }
+            break;
+        case InitSyncStage::ColorInfoSync:
+            if (impl->owner) {
+                impl->owner->recomputeCapabilities(true);
+                impl->owner->syncOutputMetricsFromActiveScreen();
+            }
+            impl->initSyncStage = InitSyncStage::Complete;
+            if (impl->syncPumpTimer) {
+                impl->syncPumpTimer->stop();
+            }
+            break;
+        case InitSyncStage::Idle:
+        case InitSyncStage::Complete:
+            break;
+        }
+    }
+
+    void scheduleInitSync(InitSyncStage stage) {
+        if (destroying || !wrappedDisplay || !display) return;
+        if (initSyncCallback) {
+            wl_callback_destroy(initSyncCallback);
+            initSyncCallback = nullptr;
+        }
+        initSyncStage = stage;
+        initSyncCallback = wl_display_sync(wrappedDisplay);
+        if (!initSyncCallback) {
+            initSyncStage = InitSyncStage::Complete;
+            if (syncPumpTimer) {
+                syncPumpTimer->stop();
+            }
+            return;
+        }
+        static const wl_callback_listener kSyncListener = {
+            &Impl::onInitSyncDone,
+        };
+        wl_callback_add_listener(initSyncCallback, &kSyncListener, this);
+        wl_display_flush(display);
+    }
+
+    bool startAsyncConnection(wl_display *dpy, wl_surface *extParent, bool isExternal) {
+        if (!dpy || registry) return false;
+
+        wl_event_queue *q = wl_display_create_queue(dpy);
+        if (!q) return false;
+
+        auto *wrapped = static_cast<wl_display *>(wl_proxy_create_wrapper(dpy));
+        if (!wrapped) {
+            wl_event_queue_destroy(q);
+            return false;
+        }
+        wl_proxy_set_queue(reinterpret_cast<wl_proxy *>(wrapped), q);
+
+        wl_registry *reg = wl_display_get_registry(wrapped);
+        if (!reg) {
+            wl_proxy_wrapper_destroy(wrapped);
+            wl_event_queue_destroy(q);
+            return false;
+        }
+
+        display = dpy;
+        wrappedDisplay = wrapped;
+        eventQueue = q;
+        registry = reg;
+        externalParentSurface = extParent;
+        externalDisplay = isExternal;
+
+        static const wl_registry_listener kRegListener = {
+            &Impl::onRegistryGlobal,
+            &Impl::onRegistryGlobalRemove,
+        };
+        wl_registry_add_listener(registry, &kRegListener, this);
+
+        if (auto *disp = QCoreApplication::eventDispatcher(); disp && owner) {
+            awakeConn = QObject::connect(disp, &QAbstractEventDispatcher::awake, owner, [this]() {
+                pumpEventQueue(externalDisplay);
+            });
+            aboutToBlockConn = QObject::connect(disp, &QAbstractEventDispatcher::aboutToBlock, owner, [this]() {
+                pumpEventQueue(externalDisplay);
+            });
+        }
+
+        if (externalDisplay && owner) {
+            const int fd = wl_display_get_fd(display);
+            if (fd >= 0) {
+                externalSocketNotifier = new QSocketNotifier(fd, QSocketNotifier::Read, owner);
+                QObject::connect(externalSocketNotifier, &QSocketNotifier::activated, owner, [this]() {
+                    pumpEventQueue(true);
+                });
+            }
+        } else if (owner) {
+            syncPumpTimer = new QTimer(owner);
+            syncPumpTimer->setInterval(2);
+            QObject::connect(syncPumpTimer, &QTimer::timeout, owner, [this]() {
+                pumpEventQueue(false);
+                if (initSyncStage == InitSyncStage::Complete && syncPumpTimer) {
+                    syncPumpTimer->stop();
+                }
+            });
+            syncPumpTimer->start();
+        }
+
+        scheduleInitSync(InitSyncStage::GlobalsSync);
+        return true;
+    }
+
     ~Impl() {
+        destroying = true;
+        QObject::disconnect(awakeConn);
+        QObject::disconnect(aboutToBlockConn);
+        if (syncPumpTimer) {
+            syncPumpTimer->stop();
+            delete syncPumpTimer;
+            syncPumpTimer = nullptr;
+        }
+        if (externalSocketNotifier) {
+            externalSocketNotifier->setEnabled(false);
+            delete externalSocketNotifier;
+            externalSocketNotifier = nullptr;
+        }
+        if (initSyncCallback) {
+            wl_callback_destroy(initSyncCallback);
+            initSyncCallback = nullptr;
+        }
         releaseSurfaceObjects();
         outputs.clear();
 #ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
@@ -993,6 +1192,17 @@ struct WaylandDisplayAdapter::Impl {
         if (subcompositor) wl_subcompositor_destroy(subcompositor);
         if (compositor) wl_compositor_destroy(compositor);
         if (registry) wl_registry_destroy(registry);
+        if (wrappedDisplay) {
+            wl_proxy_wrapper_destroy(wrappedDisplay);
+            wrappedDisplay = nullptr;
+        }
+        if (eventQueue) {
+            wl_event_queue_destroy(eventQueue);
+            eventQueue = nullptr;
+        }
+        if (display) {
+            wl_display_flush(display);
+        }
     }
 #endif
 };
@@ -1007,29 +1217,13 @@ WaylandDisplayAdapter::WaylandDisplayAdapter(QObject *parent)
     }
     auto *pni = QGuiApplication::platformNativeInterface();
     if (!pni) return;
-    m_impl->display = static_cast<wl_display *>(
+    auto *dpy = static_cast<wl_display *>(
         pni->nativeResourceForIntegration(QByteArrayLiteral("wl_display")));
-    if (!m_impl->display) return;
+    if (!dpy) return;
 
-    m_impl->registry = wl_display_get_registry(m_impl->display);
-    if (!m_impl->registry) return;
-
-    static const wl_registry_listener kRegListener = {
-        &Impl::onRegistryGlobal,
-        &Impl::onRegistryGlobalRemove,
-    };
-    wl_registry_add_listener(m_impl->registry, &kRegListener, m_impl.get());
-
-    // Roundtrip 1: enumerate all globals + bind managers & outputs
-    wl_display_roundtrip(m_impl->display);
-    // Roundtrip 2: receive output names, dmabuf feedback, bg-effect caps, and CM ready events
-    wl_display_roundtrip(m_impl->display);
-#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
-    // Roundtrip 3 (only if CM manager bound): receive wp_image_description_info_v1 events
-    if (m_impl->colorMgr) {
-        wl_display_roundtrip(m_impl->display);
+    if (!m_impl->startAsyncConnection(dpy, nullptr, /*isExternal=*/false)) {
+        return;
     }
-#endif
 
     m_connected = true;
     m_caps.connected = true;
@@ -1095,31 +1289,9 @@ QQuickWindow *WaylandDisplayAdapter::attachedWindow() const {
 bool WaylandDisplayAdapter::connectExternalDisplay(wl_display *display, wl_surface *parentSurface) {
 #ifdef LUMA_HAS_WAYLAND_NATIVE
     if (!m_impl || !display) return false;
-    if (m_impl->registry) {
+    if (!m_impl->startAsyncConnection(display, parentSurface, /*isExternal=*/true)) {
         return false;
     }
-    m_impl->display = display;
-    m_impl->externalParentSurface = parentSurface;
-    m_impl->registry = wl_display_get_registry(m_impl->display);
-    if (!m_impl->registry) {
-        m_impl->display = nullptr;
-        m_impl->externalParentSurface = nullptr;
-        return false;
-    }
-
-    static const wl_registry_listener kRegListener = {
-        &Impl::onRegistryGlobal,
-        &Impl::onRegistryGlobalRemove,
-    };
-    wl_registry_add_listener(m_impl->registry, &kRegListener, m_impl.get());
-
-    wl_display_roundtrip(m_impl->display);
-    wl_display_roundtrip(m_impl->display);
-#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
-    if (m_impl->colorMgr) {
-        wl_display_roundtrip(m_impl->display);
-    }
-#endif
 
     m_connected = true;
     m_caps.connected = true;
@@ -1128,6 +1300,22 @@ bool WaylandDisplayAdapter::connectExternalDisplay(wl_display *display, wl_surfa
 #else
     Q_UNUSED(display);
     Q_UNUSED(parentSurface);
+    return false;
+#endif
+}
+
+bool WaylandDisplayAdapter::isInitialSyncComplete() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl && m_impl->initSyncStage == Impl::InitSyncStage::Complete;
+#else
+    return true;
+#endif
+}
+
+bool WaylandDisplayAdapter::isExternalDisplay() const {
+#ifdef LUMA_HAS_WAYLAND_NATIVE
+    return m_impl && m_impl->externalDisplay;
+#else
     return false;
 #endif
 }

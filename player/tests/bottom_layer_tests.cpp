@@ -11,6 +11,7 @@
 #include "core/PipelineDiagnostics.hpp"
 #include "core/WaylandNativeBridge.hpp"
 #include "display/HeadlessDisplayAdapter.hpp"
+#include "display/WaylandDisplayAdapter.hpp"
 #include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "gpu/GpuDeviceIdentity.hpp"
@@ -31,6 +32,7 @@
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QThread>
+#include <QTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -48,12 +50,31 @@
 
 #ifdef Q_OS_UNIX
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
 #include <unistd.h>
 #endif
 
 #if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
 #include <wayland-client.h>
+#include <wayland-server.h>
 #include "wayland-xdg-shell-client-protocol.h"
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+#include "wayland-linux-dmabuf-v1-client-protocol.h"
+#include "wayland-linux-dmabuf-v1-server-protocol.h"
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+#include "wayland-color-management-v1-client-protocol.h"
+#include "wayland-color-management-v1-server-protocol.h"
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+#include "wayland-color-representation-v1-client-protocol.h"
+#include "wayland-color-representation-v1-server-protocol.h"
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+#include "wayland-presentation-time-client-protocol.h"
+#include "wayland-presentation-time-server-protocol.h"
+#endif
 #endif
 
 static_assert(std::is_base_of_v<luma::IVideoEngine, luma::MpvPlayerController>);
@@ -1425,6 +1446,732 @@ void testWaylandSubsurfaceMpvHost() {
 #endif
 }
 
+#if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
+class DelayedWaylandServer {
+public:
+    explicit DelayedWaylandServer(int delayMs) : m_delayMs(delayMs) {}
+    ~DelayedWaylandServer() { stop(); }
+
+    int start() {
+        int fds[2] = {-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds) != 0) return -1;
+        if (::pipe2(m_wakePipe, O_CLOEXEC | O_NONBLOCK) != 0) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            return -1;
+        }
+        m_display = wl_display_create();
+        if (!m_display) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            closeWakePipe();
+            return -1;
+        }
+        wl_global_create(m_display, &wl_compositor_interface, 4, this, &onCompBind);
+        wl_global_create(m_display, &wl_subcompositor_interface, 1, this, &onSubcompBind);
+        wl_global_create(m_display, &wl_shm_interface, 1, this, &onShmBind);
+        wl_global_create(m_display, &wl_output_interface, 4, this, &onOutputBind);
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+        wl_global_create(m_display, &zwp_linux_dmabuf_v1_interface, 4, this, &onDmabufBind);
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+        wl_global_create(m_display, &wp_color_manager_v1_interface, 1, this, &onCmBind);
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+        wl_global_create(m_display, &wp_color_representation_manager_v1_interface, 1, this, &onCrBind);
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+        wl_global_create(m_display, &wp_presentation_interface, 1, this, &onPresBind);
+#endif
+        if (!wl_client_create(m_display, fds[0])) {
+            ::close(fds[0]);
+            ::close(fds[1]);
+            stop();
+            return -1;
+        }
+        m_running.store(true, std::memory_order_release);
+        m_thread = std::thread([this]() {
+            wl_event_loop *loop = wl_display_get_event_loop(m_display);
+            const int loopFd = wl_event_loop_get_fd(loop);
+            while (m_running.load(std::memory_order_acquire)) {
+                wl_display_flush_clients(m_display);
+                struct pollfd pfds[2] = {{loopFd, POLLIN, 0}, {m_wakePipe[0], POLLIN, 0}};
+                if (::poll(pfds, 2, 10) > 0 && (pfds[0].revents & POLLIN)) {
+                    if (m_delayMs > 0) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(m_delayMs));
+                    }
+                    if (!m_running.load(std::memory_order_acquire)) break;
+                    wl_event_loop_dispatch(loop, 0);
+                    wl_display_flush_clients(m_display);
+                }
+            }
+        });
+        return fds[1];
+    }
+
+    void stop() {
+        m_running.store(false, std::memory_order_release);
+        if (m_wakePipe[1] >= 0) {
+            const char b = 'q';
+            const ssize_t n = ::write(m_wakePipe[1], &b, 1);
+            (void)n;
+        }
+        if (m_thread.joinable()) m_thread.join();
+        if (m_display) {
+            wl_display_destroy_clients(m_display);
+            wl_display_destroy(m_display);
+            m_display = nullptr;
+        }
+        closeWakePipe();
+    }
+
+private:
+    void closeWakePipe() {
+        for (int &fd : m_wakePipe) {
+            if (fd >= 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
+    }
+
+    static int genericDestroy(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (msg && msg->name
+            && (std::strcmp(msg->name, "destroy") == 0 || std::strcmp(msg->name, "release") == 0)) {
+            wl_resource_destroy(res);
+        }
+        return 0;
+    }
+
+    static int compReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "create_surface") == 0) {
+            auto *s = wl_resource_create(wl_resource_get_client(res), &wl_surface_interface, 4, args[0].n);
+            if (s) wl_resource_set_dispatcher(s, &genericDestroy, nullptr, nullptr, nullptr);
+        } else if (std::strcmp(msg->name, "create_region") == 0) {
+            auto *r = wl_resource_create(wl_resource_get_client(res), &wl_region_interface, 1, args[0].n);
+            if (r) wl_resource_set_dispatcher(r, &genericDestroy, nullptr, nullptr, nullptr);
+        }
+        return 0;
+    }
+
+    static void onCompBind(wl_client *c, void *d, uint32_t v, uint32_t id) {
+        auto *r = wl_resource_create(c, &wl_compositor_interface, static_cast<int>(std::min<uint32_t>(v, 4)), id);
+        if (r) wl_resource_set_dispatcher(r, &compReq, nullptr, d, nullptr);
+    }
+    static void onSubcompBind(wl_client *c, void *d, uint32_t, uint32_t id) {
+        auto *r = wl_resource_create(c, &wl_subcompositor_interface, 1, id);
+        if (r) wl_resource_set_dispatcher(r, &genericDestroy, nullptr, d, nullptr);
+    }
+    static void onShmBind(wl_client *c, void *d, uint32_t, uint32_t id) {
+        auto *r = wl_resource_create(c, &wl_shm_interface, 1, id);
+        if (!r) return;
+        wl_resource_set_dispatcher(r, &genericDestroy, nullptr, d, nullptr);
+        wl_shm_send_format(r, WL_SHM_FORMAT_ARGB8888);
+        wl_shm_send_format(r, WL_SHM_FORMAT_XRGB8888);
+    }
+    static void onOutputBind(wl_client *c, void *d, uint32_t v, uint32_t id) {
+        auto *r = wl_resource_create(c, &wl_output_interface, static_cast<int>(std::min<uint32_t>(v, 4)), id);
+        if (!r) return;
+        wl_resource_set_dispatcher(r, &genericDestroy, nullptr, d, nullptr);
+        wl_output_send_mode(r, WL_OUTPUT_MODE_CURRENT, 2560, 1440, 120000);
+#ifdef WL_OUTPUT_NAME_SINCE_VERSION
+        if (v >= WL_OUTPUT_NAME_SINCE_VERSION) {
+            wl_output_send_name(r, "DP-1");
+        }
+#endif
+        wl_output_send_done(r);
+    }
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+    static int dmabufReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "destroy") == 0) {
+            wl_resource_destroy(res);
+        } else if (std::strcmp(msg->name, "get_default_feedback") == 0
+                   || std::strcmp(msg->name, "get_surface_feedback") == 0) {
+            auto *fb = wl_resource_create(
+                wl_resource_get_client(res), &zwp_linux_dmabuf_feedback_v1_interface, 4, args[0].n);
+            if (fb) {
+                wl_resource_set_dispatcher(fb, &genericDestroy, nullptr, nullptr, nullptr);
+                wl_array devArr;
+                wl_array_init(&devArr);
+                dev_t devId = 0xE280u;
+                if (auto *p = static_cast<dev_t *>(wl_array_add(&devArr, sizeof(dev_t)))) {
+                    *p = devId;
+                }
+                zwp_linux_dmabuf_feedback_v1_send_main_device(fb, &devArr);
+                wl_array_release(&devArr);
+                zwp_linux_dmabuf_feedback_v1_send_tranche_flags(
+                    fb, ZWP_LINUX_DMABUF_FEEDBACK_V1_TRANCHE_FLAGS_SCANOUT);
+                zwp_linux_dmabuf_feedback_v1_send_tranche_done(fb);
+                zwp_linux_dmabuf_feedback_v1_send_done(fb);
+            }
+        }
+        return 0;
+    }
+    static void onDmabufBind(wl_client *c, void *d, uint32_t v, uint32_t id) {
+        auto *r = wl_resource_create(c, &zwp_linux_dmabuf_v1_interface, static_cast<int>(std::min<uint32_t>(v, 4)), id);
+        if (r) wl_resource_set_dispatcher(r, &dmabufReq, nullptr, d, nullptr);
+    }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+    static int imgDescReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "destroy") == 0) {
+            wl_resource_destroy(res);
+        } else if (std::strcmp(msg->name, "get_information") == 0) {
+            auto *info = wl_resource_create(
+                wl_resource_get_client(res), &wp_image_description_info_v1_interface, 1, args[0].n);
+            if (info) {
+                wp_image_description_info_v1_send_primaries_named(info, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+                wp_image_description_info_v1_send_tf_named(info, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+                wp_image_description_info_v1_send_luminances(info, 50, 1000, 203);
+                wp_image_description_info_v1_send_done(info);
+                wl_resource_destroy(info);
+            }
+        }
+        return 0;
+    }
+    static int cmFeedbackReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "destroy") == 0) {
+            wl_resource_destroy(res);
+        } else if (std::strcmp(msg->name, "get_preferred") == 0) {
+            auto *desc = wl_resource_create(
+                wl_resource_get_client(res), &wp_image_description_v1_interface, 1, args[0].n);
+            if (desc) {
+                wl_resource_set_dispatcher(desc, &imgDescReq, nullptr, nullptr, nullptr);
+                wp_image_description_v1_send_ready(desc, 42);
+            }
+        }
+        return 0;
+    }
+    static int cmOutputReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "destroy") == 0) {
+            wl_resource_destroy(res);
+        } else if (std::strcmp(msg->name, "get_image_description") == 0) {
+            auto *desc = wl_resource_create(
+                wl_resource_get_client(res), &wp_image_description_v1_interface, 1, args[0].n);
+            if (desc) {
+                wl_resource_set_dispatcher(desc, &imgDescReq, nullptr, nullptr, nullptr);
+                wp_image_description_v1_send_ready(desc, 7);
+            }
+        }
+        return 0;
+    }
+    static int cmReq(const void *, void *target, uint32_t, const wl_message *msg, wl_argument *args) {
+        auto *res = static_cast<wl_resource *>(target);
+        if (!msg || !msg->name) return 0;
+        if (std::strcmp(msg->name, "destroy") == 0) {
+            wl_resource_destroy(res);
+        } else if (std::strcmp(msg->name, "get_output") == 0) {
+            auto *out = wl_resource_create(
+                wl_resource_get_client(res), &wp_color_management_output_v1_interface, 1, args[0].n);
+            if (out) wl_resource_set_dispatcher(out, &cmOutputReq, nullptr, nullptr, nullptr);
+        } else if (std::strcmp(msg->name, "get_surface_feedback") == 0) {
+            auto *fb = wl_resource_create(
+                wl_resource_get_client(res), &wp_color_management_surface_feedback_v1_interface, 1, args[0].n);
+            if (fb) wl_resource_set_dispatcher(fb, &cmFeedbackReq, nullptr, nullptr, nullptr);
+        }
+        return 0;
+    }
+    static void onCmBind(wl_client *c, void *d, uint32_t, uint32_t id) {
+        auto *r = wl_resource_create(c, &wp_color_manager_v1_interface, 1, id);
+        if (!r) return;
+        wl_resource_set_dispatcher(r, &cmReq, nullptr, d, nullptr);
+        wp_color_manager_v1_send_supported_intent(r, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+        wp_color_manager_v1_send_supported_feature(r, WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
+        wp_color_manager_v1_send_supported_tf_named(r, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+        wp_color_manager_v1_send_supported_primaries_named(r, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+        wp_color_manager_v1_send_done(r);
+    }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+    static void onCrBind(wl_client *c, void *d, uint32_t, uint32_t id) {
+        auto *r = wl_resource_create(c, &wp_color_representation_manager_v1_interface, 1, id);
+        if (!r) return;
+        wl_resource_set_dispatcher(r, &genericDestroy, nullptr, d, nullptr);
+        wp_color_representation_manager_v1_send_done(r);
+    }
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+    static void onPresBind(wl_client *c, void *d, uint32_t, uint32_t id) {
+        auto *r = wl_resource_create(c, &wp_presentation_interface, 1, id);
+        if (!r) return;
+        wl_resource_set_dispatcher(r, &genericDestroy, nullptr, d, nullptr);
+        wp_presentation_send_clock_id(r, 1);
+    }
+#endif
+
+    int m_delayMs = 15;
+    wl_display *m_display = nullptr;
+    int m_wakePipe[2] = {-1, -1};
+    std::atomic<bool> m_running{false};
+    std::thread m_thread;
+};
+
+void testAsyncWaylandSyncBarriersAndOrdering() {
+    using Clock = std::chrono::steady_clock;
+    constexpr int kDelayMs = 15;
+    DelayedWaylandServer server(kDelayMs);
+    const int hostFd = server.start();
+    expect(hostFd >= 0, "DelayedWaylandServer starts for async sync barrier ordering test");
+    if (hostFd < 0) return;
+
+    wl_display *hostDpy = wl_display_connect_to_fd(hostFd);
+    expect(hostDpy != nullptr, "Host wl_display connects to DelayedWaylandServer");
+    if (!hostDpy) {
+        ::close(hostFd);
+        server.stop();
+        return;
+    }
+
+    {
+        WaylandDisplayAdapter adapter;
+        int capSignals = 0;
+        int metricSignals = 0;
+        QObject::connect(&adapter, &WaylandDisplayAdapter::capabilitiesChanged, &adapter, [&]() { ++capSignals; });
+        QObject::connect(&adapter, &WaylandDisplayAdapter::outputMetricsChanged, &adapter, [&]() { ++metricSignals; });
+
+        const auto tAdapter0 = Clock::now();
+        expect(adapter.connectExternalDisplay(hostDpy, nullptr),
+               "WaylandDisplayAdapter::connectExternalDisplay succeeds asynchronously");
+        const double adapterInitCallMs = std::chrono::duration<double, std::milli>(Clock::now() - tAdapter0).count();
+        expect(adapterInitCallMs < 4.0,
+               "WaylandDisplayAdapter::connectExternalDisplay returns without blocking GUI thread (< 4 ms)");
+
+        int heartbeatTicks = 0;
+        QTimer heartbeat;
+        heartbeat.setInterval(2);
+        QObject::connect(&heartbeat, &QTimer::timeout, &heartbeat, [&]() { ++heartbeatTicks; });
+        heartbeat.start();
+
+        double maxEventLoopStallMs = 0.0;
+        const auto adapterDeadline = Clock::now() + std::chrono::milliseconds(2000);
+        while (!adapter.isInitialSyncComplete() && Clock::now() < adapterDeadline) {
+            const auto s0 = Clock::now();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+            const double dt = std::chrono::duration<double, std::milli>(Clock::now() - s0).count();
+            maxEventLoopStallMs = std::max(maxEventLoopStallMs, dt);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        expect(adapter.isInitialSyncComplete(),
+               "WaylandDisplayAdapter completes chained wl_display_sync state machine");
+        expect(capSignals >= 2 && metricSignals >= 1,
+               "WaylandDisplayAdapter emits capabilitiesChanged and outputMetricsChanged upon async sync stages");
+        expect(heartbeatTicks >= 3,
+               "Qt event loop stays unblocked (heartbeat QTimer ticks) during WaylandDisplayAdapter async init");
+        expect(adapter.waylandCapabilities().hasLinuxDmabuf
+                   && adapter.waylandCapabilities().hasColorManagement
+                   && adapter.waylandCapabilities().hasColorRepresentation
+                   && adapter.waylandCapabilities().hasPresentationTime,
+               "WaylandDisplayAdapter populates all capability flags via isolated event queue");
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+        expect(adapter.outputMetrics().waylandColor.valid
+                   && adapter.outputMetrics().waylandColor.hdrCapable
+                   && adapter.outputMetrics().waylandColor.transferName == QLatin1String("pq"),
+               "WaylandDisplayAdapter receives wp_image_description_info_v1 via 3rd chained async sync");
+#endif
+
+        WaylandSubsurfaceMpvHost host(&adapter);
+        const auto tHost0 = Clock::now();
+        expect(host.start() && host.isServerRunning(),
+               "WaylandSubsurfaceMpvHost::start succeeds asynchronously");
+        const double hostStartCallMs = std::chrono::duration<double, std::milli>(Clock::now() - tHost0).count();
+        expect(hostStartCallMs < 4.0,
+               "WaylandSubsurfaceMpvHost::start returns without blocking GUI thread (< 4 ms)");
+
+        const int clientFd = host.takeClientSocketFd();
+        expect(clientFd >= 0, "WaylandSubsurfaceMpvHost provides client socket FD immediately");
+
+        struct ClientResults {
+            std::atomic<int> shmFormatsBeforeSync{0};
+            std::atomic<int> outputDoneBeforeSync{0};
+            std::atomic<int> cmDoneBeforeSync{0};
+            std::atomic<int> crDoneBeforeSync{0};
+            std::atomic<int> presClockBeforeSync{0};
+            std::atomic<int> dmabufFeedbackDoneBeforeSync{0};
+            std::atomic<int> imgDescInfoDoneBeforeSync{0};
+            std::atomic<bool> finished{false};
+        } results;
+
+        std::thread clientThread([clientFd, &results]() {
+            wl_display *dpy = wl_display_connect_to_fd(clientFd);
+            if (!dpy) {
+                ::close(clientFd);
+                results.finished.store(true);
+                return;
+            }
+            struct Ctx {
+                ClientResults *res = nullptr;
+                wl_compositor *comp = nullptr;
+                wl_shm *shm = nullptr;
+                wl_output *out = nullptr;
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+                zwp_linux_dmabuf_v1 *dmabuf = nullptr;
+                zwp_linux_dmabuf_feedback_v1 *dmabufFb = nullptr;
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+                wp_color_manager_v1 *cm = nullptr;
+                wp_color_management_surface_feedback_v1 *cmFb = nullptr;
+                wp_image_description_v1 *imgDesc = nullptr;
+                wp_image_description_info_v1 *imgInfo = nullptr;
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+                wp_color_representation_manager_v1 *cr = nullptr;
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+                wp_presentation *pres = nullptr;
+#endif
+            } ctx;
+            ctx.res = &results;
+
+            wl_registry *reg = wl_display_get_registry(dpy);
+            static const wl_registry_listener kReg = {
+                [](void *d, wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+                    auto *c = static_cast<Ctx *>(d);
+                    if (std::strcmp(iface, "wl_compositor") == 0 && !c->comp) {
+                        c->comp = static_cast<wl_compositor *>(
+                            wl_registry_bind(r, name, &wl_compositor_interface, std::min<uint32_t>(ver, 4)));
+                    } else if (std::strcmp(iface, "wl_shm") == 0 && !c->shm) {
+                        c->shm = static_cast<wl_shm *>(wl_registry_bind(r, name, &wl_shm_interface, 1));
+                        static const wl_shm_listener kShm = {
+                            [](void *ud, wl_shm *, uint32_t) {
+                                static_cast<Ctx *>(ud)->res->shmFormatsBeforeSync.fetch_add(1);
+                            },
+                        };
+                        wl_shm_add_listener(c->shm, &kShm, c);
+                    } else if (std::strcmp(iface, "wl_output") == 0 && !c->out) {
+                        c->out = static_cast<wl_output *>(
+                            wl_registry_bind(r, name, &wl_output_interface, std::min<uint32_t>(ver, 4)));
+                        static const wl_output_listener kOut = {
+                            [](void *, wl_output *, int32_t, int32_t, int32_t, int32_t, int32_t, const char *, const char *, int32_t) {},
+                            [](void *, wl_output *, uint32_t, int32_t, int32_t, int32_t) {},
+                            [](void *ud, wl_output *) {
+                                static_cast<Ctx *>(ud)->res->outputDoneBeforeSync.fetch_add(1);
+                            },
+                            [](void *, wl_output *, int32_t) {},
+#ifdef WL_OUTPUT_NAME_SINCE_VERSION
+                            [](void *, wl_output *, const char *) {},
+                            [](void *, wl_output *, const char *) {},
+#endif
+                        };
+                        wl_output_add_listener(c->out, &kOut, c);
+                    }
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+                    else if (std::strcmp(iface, "zwp_linux_dmabuf_v1") == 0 && !c->dmabuf) {
+                        c->dmabuf = static_cast<zwp_linux_dmabuf_v1 *>(
+                            wl_registry_bind(r, name, &zwp_linux_dmabuf_v1_interface, std::min<uint32_t>(ver, 4)));
+                    }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+                    else if (std::strcmp(iface, "wp_color_manager_v1") == 0 && !c->cm) {
+                        c->cm = static_cast<wp_color_manager_v1 *>(
+                            wl_registry_bind(r, name, &wp_color_manager_v1_interface, 1));
+                        static const wp_color_manager_v1_listener kCm = {
+                            [](void *, wp_color_manager_v1 *, uint32_t) {},
+                            [](void *, wp_color_manager_v1 *, uint32_t) {},
+                            [](void *, wp_color_manager_v1 *, uint32_t) {},
+                            [](void *, wp_color_manager_v1 *, uint32_t) {},
+                            [](void *ud, wp_color_manager_v1 *) {
+                                static_cast<Ctx *>(ud)->res->cmDoneBeforeSync.fetch_add(1);
+                            },
+                        };
+                        wp_color_manager_v1_add_listener(c->cm, &kCm, c);
+                    }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+                    else if (std::strcmp(iface, "wp_color_representation_manager_v1") == 0 && !c->cr) {
+                        c->cr = static_cast<wp_color_representation_manager_v1 *>(
+                            wl_registry_bind(r, name, &wp_color_representation_manager_v1_interface, 1));
+                        static const wp_color_representation_manager_v1_listener kCr = {
+                            [](void *, wp_color_representation_manager_v1 *, uint32_t) {},
+                            [](void *, wp_color_representation_manager_v1 *, uint32_t, uint32_t) {},
+                            [](void *ud, wp_color_representation_manager_v1 *) {
+                                static_cast<Ctx *>(ud)->res->crDoneBeforeSync.fetch_add(1);
+                            },
+                        };
+                        wp_color_representation_manager_v1_add_listener(c->cr, &kCr, c);
+                    }
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+                    else if (std::strcmp(iface, "wp_presentation") == 0 && !c->pres) {
+                        c->pres = static_cast<wp_presentation *>(
+                            wl_registry_bind(r, name, &wp_presentation_interface, 1));
+                        static const wp_presentation_listener kPres = {
+                            [](void *ud, wp_presentation *, uint32_t) {
+                                static_cast<Ctx *>(ud)->res->presClockBeforeSync.fetch_add(1);
+                            },
+                        };
+                        wp_presentation_add_listener(c->pres, &kPres, c);
+                    }
+#endif
+                },
+                [](void *, wl_registry *, uint32_t) {},
+            };
+            wl_registry_add_listener(reg, &kReg, &ctx);
+
+            // Roundtrip 1: deferred by server until initial host globals sync finishes.
+            wl_display_roundtrip(dpy);
+            // Roundtrip 2: deferred by server until all 6 bound globals finish initial host bursts!
+            wl_display_roundtrip(dpy);
+
+            // Now exercise dmabuf feedback + color-management surface feedback & image description info queries
+            wl_surface *surf = ctx.comp ? wl_compositor_create_surface(ctx.comp) : nullptr;
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+            if (ctx.dmabuf) {
+                ctx.dmabufFb = zwp_linux_dmabuf_v1_get_default_feedback(ctx.dmabuf);
+                static const zwp_linux_dmabuf_feedback_v1_listener kFb = {
+                    [](void *ud, zwp_linux_dmabuf_feedback_v1 *) {
+                        static_cast<Ctx *>(ud)->res->dmabufFeedbackDoneBeforeSync.fetch_add(1);
+                    },
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *, int32_t fd, uint32_t) {
+                        if (fd >= 0) ::close(fd);
+                    },
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *, wl_array *) {},
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *) {},
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *, wl_array *) {},
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *, wl_array *) {},
+                    [](void *, zwp_linux_dmabuf_feedback_v1 *, uint32_t) {},
+                };
+                if (ctx.dmabufFb) zwp_linux_dmabuf_feedback_v1_add_listener(ctx.dmabufFb, &kFb, &ctx);
+            }
+#endif
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+            if (ctx.cm && surf) {
+                ctx.cmFb = wp_color_manager_v1_get_surface_feedback(ctx.cm, surf);
+                if (ctx.cmFb) {
+                    ctx.imgDesc = wp_color_management_surface_feedback_v1_get_preferred(ctx.cmFb);
+                    if (ctx.imgDesc) {
+                        static const wp_image_description_v1_listener kDesc = {
+                            [](void *, wp_image_description_v1 *, uint32_t, const char *) {},
+                            [](void *ud, wp_image_description_v1 *desc, uint32_t) {
+                                auto *c = static_cast<Ctx *>(ud);
+                                c->imgInfo = wp_image_description_v1_get_information(desc);
+                                if (c->imgInfo) {
+                                    static const wp_image_description_info_v1_listener kInfo = {
+                                        [](void *iud, wp_image_description_info_v1 *) {
+                                            static_cast<Ctx *>(iud)->res->imgDescInfoDoneBeforeSync.fetch_add(1);
+                                        },
+                                        [](void *, wp_image_description_info_v1 *, int32_t fd, uint32_t) {
+                                            if (fd >= 0) ::close(fd);
+                                        },
+                                        [](void *, wp_image_description_info_v1 *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t, uint32_t, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t) {},
+                                        [](void *, wp_image_description_info_v1 *, uint32_t) {},
+                                    };
+                                    wp_image_description_info_v1_add_listener(c->imgInfo, &kInfo, c);
+                                }
+                            },
+#ifdef WP_IMAGE_DESCRIPTION_V1_READY2_SINCE_VERSION
+                            [](void *, wp_image_description_v1 *, uint32_t, uint32_t) {},
+#endif
+                        };
+                        wp_image_description_v1_add_listener(ctx.imgDesc, &kDesc, &ctx);
+                    }
+                }
+            }
+#endif
+            // Roundtrip 3: dmabuf feedback + imgDesc.ready (triggers get_information)
+            wl_display_roundtrip(dpy);
+            // Roundtrip 4: imgDescInfo.done
+            wl_display_roundtrip(dpy);
+
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+            if (ctx.imgInfo) wp_image_description_info_v1_destroy(ctx.imgInfo);
+            if (ctx.imgDesc) wp_image_description_v1_destroy(ctx.imgDesc);
+            if (ctx.cmFb) wp_color_management_surface_feedback_v1_destroy(ctx.cmFb);
+            if (ctx.cm) wp_color_manager_v1_destroy(ctx.cm);
+#endif
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+            if (ctx.dmabufFb) zwp_linux_dmabuf_feedback_v1_destroy(ctx.dmabufFb);
+            if (ctx.dmabuf) zwp_linux_dmabuf_v1_destroy(ctx.dmabuf);
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+            if (ctx.cr) wp_color_representation_manager_v1_destroy(ctx.cr);
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+            if (ctx.pres) wp_presentation_destroy(ctx.pres);
+#endif
+            if (surf) wl_surface_destroy(surf);
+            if (ctx.out) wl_output_destroy(ctx.out);
+            if (ctx.shm) wl_shm_destroy(ctx.shm);
+            if (ctx.comp) wl_compositor_destroy(ctx.comp);
+            wl_registry_destroy(reg);
+            wl_display_flush(dpy);
+            wl_display_disconnect(dpy);
+            results.finished.store(true);
+        });
+
+        const int ticksBeforeClient = heartbeatTicks;
+        const auto clientDeadline = Clock::now() + std::chrono::milliseconds(3000);
+        while (!results.finished.load() && Clock::now() < clientDeadline) {
+            const auto s0 = Clock::now();
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+            const double dt = std::chrono::duration<double, std::milli>(Clock::now() - s0).count();
+            maxEventLoopStallMs = std::max(maxEventLoopStallMs, dt);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        clientThread.join();
+        heartbeat.stop();
+
+        expect(results.finished.load(),
+               "Mock Wayland client completed all forwarded global binds and feedback queries");
+        expect(results.shmFormatsBeforeSync.load() >= 2,
+               "wl_shm format burst arrived strictly before client wl_display.sync completion");
+        expect(results.outputDoneBeforeSync.load() >= 1,
+               "wl_output done burst arrived strictly before client wl_display.sync completion");
+#ifdef LUMA_HAS_WL_COLOR_MANAGEMENT
+        expect(results.cmDoneBeforeSync.load() >= 1,
+               "wp_color_manager_v1 capability burst arrived strictly before client wl_display.sync completion");
+        expect(results.imgDescInfoDoneBeforeSync.load() >= 1,
+               "wp_image_description_v1.get_information burst arrived strictly before client wl_display.sync completion");
+#endif
+#ifdef LUMA_HAS_WL_COLOR_REPRESENTATION
+        expect(results.crDoneBeforeSync.load() >= 1,
+               "wp_color_representation_manager_v1 done arrived strictly before client wl_display.sync completion");
+#endif
+#ifdef LUMA_HAS_WL_PRESENTATION_TIME
+        expect(results.presClockBeforeSync.load() >= 1,
+               "wp_presentation clock_id arrived strictly before client wl_display.sync completion");
+#endif
+#ifdef LUMA_HAS_WL_LINUX_DMABUF
+        expect(results.dmabufFeedbackDoneBeforeSync.load() >= 1,
+               "zwp_linux_dmabuf_v1.get_default_feedback burst arrived strictly before client wl_display.sync completion");
+#endif
+        expect(heartbeatTicks - ticksBeforeClient >= 3,
+               "Qt event loop stayed unblocked (heartbeat ticks fired) while host global binds and feedback queries waited on delayed compositor");
+        expect(maxEventLoopStallMs < 4.0,
+               "Peak Qt GUI-thread event-loop stall remained below 4 ms under simulated 15 ms compositor latency");
+
+        host.teardown();
+    }
+
+    wl_display_disconnect(hostDpy);
+    server.stop();
+}
+
+void testPendingWaylandSyncTeardownStress() {
+    auto countOpenFds = []() -> int {
+        return static_cast<int>(
+            QDir(QStringLiteral("/proc/self/fd")).entryList(QDir::NoDotAndDotDot | QDir::AllEntries).size());
+    };
+
+    DelayedWaylandServer server(/*delayMs=*/25);
+    const int hostFd = server.start();
+    expect(hostFd >= 0, "DelayedWaylandServer starts for pending-sync teardown stress test");
+    if (hostFd < 0) return;
+
+    wl_display *hostDpy = wl_display_connect_to_fd(hostFd);
+    expect(hostDpy != nullptr, "Host wl_display connects for pending-sync teardown stress test");
+    if (!hostDpy) {
+        ::close(hostFd);
+        server.stop();
+        return;
+    }
+
+    // Warm up one cycle so lazy allocator FDs settle before checking FD invariance
+    {
+        WaylandDisplayAdapter warmAdapter;
+        warmAdapter.connectExternalDisplay(hostDpy, nullptr);
+    }
+    const int baselineFds = countOpenFds();
+
+    // 1. Repeatedly destroy WaylandDisplayAdapter while initial wl_display_sync chain is still pending
+    for (int i = 0; i < 8; ++i) {
+        auto adapter = std::make_unique<WaylandDisplayAdapter>();
+        expect(adapter->connectExternalDisplay(hostDpy, nullptr),
+               "WaylandDisplayAdapter starts async sync before immediate teardown");
+        // Destroy immediately before the 25 ms delayed compositor can answer!
+        adapter.reset();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+    }
+
+    // 2. Repeatedly destroy WaylandSubsurfaceMpvHost while initial registry sync and bind/feedback
+    //    host sync barriers + deferred client syncs are all in flight
+    {
+        WaylandDisplayAdapter adapter;
+        adapter.connectExternalDisplay(hostDpy, nullptr);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(2000);
+        while (!adapter.isInitialSyncComplete() && std::chrono::steady_clock::now() < deadline) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        expect(adapter.isInitialSyncComplete(),
+               "WaylandDisplayAdapter completes init before host pending-sync teardown stress");
+
+        for (int i = 0; i < 8; ++i) {
+            auto host = std::make_unique<WaylandSubsurfaceMpvHost>(&adapter);
+            expect(host->start(), "WaylandSubsurfaceMpvHost starts before pending-sync teardown");
+            const int clientFd = host->takeClientSocketFd();
+            if (i % 2 == 0) {
+                // Case A: destroy host immediately while initial hostRegistry wl_display_sync is in flight
+                if (clientFd >= 0) ::close(clientFd);
+                host->teardown();
+                host.reset();
+            } else {
+                // Case B: connect a client that pipelines binds + sync, pump briefly to enqueue
+                // pending host barriers + deferred client sync, then destroy host mid-flight!
+                std::thread cli([clientFd]() {
+                    wl_display *dpy = wl_display_connect_to_fd(clientFd);
+                    if (!dpy) {
+                        ::close(clientFd);
+                        return;
+                    }
+                    wl_registry *reg = wl_display_get_registry(dpy);
+                    static const wl_registry_listener kReg = {
+                        [](void *, wl_registry *r, uint32_t name, const char *iface, uint32_t ver) {
+                            if (std::strcmp(iface, "wl_shm") == 0) {
+                                auto *p = wl_registry_bind(r, name, &wl_shm_interface, 1);
+                                if (p) wl_shm_destroy(static_cast<wl_shm *>(p));
+                            } else if (std::strcmp(iface, "wl_output") == 0) {
+                                auto *p = wl_registry_bind(r, name, &wl_output_interface, std::min<uint32_t>(ver, 4));
+                                if (p) wl_output_destroy(static_cast<wl_output *>(p));
+                            }
+                        },
+                        [](void *, wl_registry *, uint32_t) {},
+                    };
+                    wl_registry_add_listener(reg, &kReg, nullptr);
+                    wl_display_roundtrip(dpy);
+                    wl_registry_destroy(reg);
+                    wl_display_disconnect(dpy);
+                });
+                QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+                host->teardown();
+                host.reset();
+                cli.join();
+            }
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 2);
+        }
+    }
+
+    // Drain any late compositor replies to verify cancelled wl_callbacks are safely ignored
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+
+    const int afterFds = countOpenFds();
+    expect(afterFds <= baselineFds,
+           "Pending-sync teardown stress test leaks zero file descriptors");
+
+    wl_display_disconnect(hostDpy);
+    server.stop();
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1440,6 +2187,10 @@ int main(int argc, char **argv) {
     testShaderExtensionManifests();
     testPipelineDiagnosticsSchemaV1();
     testWaylandSubsurfaceMpvHost();
+#if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
+    testAsyncWaylandSyncBarriersAndOrdering();
+    testPendingWaylandSyncTeardownStress();
+#endif
 
     std::cout << "[luma_bottom_layer_tests] passed=" << g_passed
               << " failed=" << g_failed << std::endl;

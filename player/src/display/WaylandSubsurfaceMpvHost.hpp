@@ -68,6 +68,7 @@ public:
 
     // Introspection & diagnostics
     bool isServerRunning() const;
+    bool isHostGlobalsReady() const;
     bool isSubsurfaceAttached() const;
     bool isPlacedBelowParent() const;
     bool hasEmptyInputRegion() const;
