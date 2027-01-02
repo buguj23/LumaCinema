@@ -410,7 +410,7 @@ engine.
   - `video.nativeEngine.playback.sourceColor`: stream-level primaries/transfer/matrix/range read by FFmpeg.
   - `video.nativeEngine.playback.videoDecoder`: opened FFmpeg decoder name, configured software mode, and advertised hardware configs (advertised configs do not claim active hardware decode).
   - `video.nativeEngine.renderSettings.sceneGraphFrameColor`: exact FFmpeg frame color tags for the texture confirmed by Qt's scene graph (preserved across Vulkan backpressure reuse, cleared on failure/invalidation/generation change).
-  - `video.nativeEngine.renderSettings.sceneGraphEngine`: confirmed scene-graph engine identity (`libplacebo_vulkan` / `libplacebo_opengl`).
+  - `video.nativeEngine.renderSettings.sceneGraphEngine`: confirmed scene-graph engine identity (`libplacebo_native` / `libplacebo_native_opengl`).
   - General color diagnostics report `Rec.709 / BT.1886` rendering target when native runs without ICC, preserving probed panel gamut; `SettingsView.qml` displays distinct source (PQ/HLG) vs composed SDR output lines and hides them on mpv fallback.
 - **Dolby Vision frame-level fallback (`04d259c`)**: `NativeMediaDecoder` checks
   FFmpeg frame-level Dolby Vision RPU / parsed metadata before publishing frames
@@ -418,7 +418,7 @@ engine.
 - **Hardware Vulkan HDR10 HIL probe (`65a017d`..`de403b8`)**:
   `scripts/luma-hil-check.sh --check-native-hdr [--native-hdr-media <file>]`
   verifies hardware discrete/integrated Vulkan GPU (recording device UUID),
-  >=10-bit BT.2020/PQ stream + presented frame tags, `sceneGraphEngine == libplacebo_vulkan`,
+  >=10-bit BT.2020/PQ stream + presented frame tags, `sceneGraphEngine == libplacebo_native`,
   and the Rec.709/BT.1886/100 nits SDR output contract. Real RTX 4060 Laptop
   execution passed (`passed: true`, UUID `ef48281f8574a841ff7733d604211ce5`,
   `51` presented frames, `shared_vulkan_queue`, 10-bit HEVC `bt2020`/`smpte2084`
