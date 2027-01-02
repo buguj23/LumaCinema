@@ -947,6 +947,7 @@ bool DirectHdrLauncher::captureWindowScreenshotSync(const QString &outputPath, i
     }
     struct CaptureState {
         bool ok = false;
+        bool timedOut = false;
         QPointer<QEventLoop> loop;
     };
     auto state = std::make_shared<CaptureState>();
@@ -955,13 +956,20 @@ bool DirectHdrLauncher::captureWindowScreenshotSync(const QString &outputPath, i
 
     QTimer timer;
     timer.setSingleShot(true);
-    QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+    QObject::connect(&timer, &QTimer::timeout, &loop, [state, &loop]() {
+        state->timedOut = true;
+        loop.quit();
+    });
 
     m_screenshotInFlight = true;
     const QPointer<DirectHdrLauncher> self(this);
     const uint64_t reqId = sendCommandAsync(
         QJsonArray{QStringLiteral("screenshot-to-file"), outputPath, QStringLiteral("window")},
         [self, state, outputPath](const QJsonValue &, const QString &err) {
+            if (state->timedOut) {
+                QFile::remove(outputPath);
+                return;
+            }
             if (self) {
                 self->m_screenshotInFlight = false;
             }
@@ -979,6 +987,7 @@ bool DirectHdrLauncher::captureWindowScreenshotSync(const QString &outputPath, i
     timer.start(std::max(100, timeoutMs));
     loop.exec();
     state->loop.clear();
+    m_screenshotInFlight = false;
     return state->ok;
 }
 

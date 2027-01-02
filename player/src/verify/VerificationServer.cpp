@@ -162,10 +162,12 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
 
     QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
     if (m_player && m_player->videoHoleActive()) {
-        const QString directTmp = m_sandboxDir + QStringLiteral("/.direct_frame_%1.png")
-                                      .arg(QCoreApplication::applicationPid());
+        static uint64_t directCapSeq = 0;
+        const QString directTmp = m_sandboxDir + QStringLiteral("/.direct_frame_%1_%2.png")
+                                      .arg(QCoreApplication::applicationPid())
+                                      .arg(++directCapSeq);
         QFile::remove(directTmp);
-        if (m_player->captureDirectVideoFrame(directTmp, 5000)) {
+        if (m_player->captureDirectVideoFrame(directTmp, 25000)) {
             const QImage videoImg(directTmp);
             QFile::remove(directTmp);
             if (!videoImg.isNull()) {
