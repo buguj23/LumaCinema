@@ -58,7 +58,7 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
     req.originalTarget = target;
     req.safePath = trimmedLogical.isEmpty() ? UrlSanitizer::redact(target)
                                             : UrlSanitizer::redact(trimmedLogical);
-    req.httpHeaders = httpHeaders;
+    req.httpHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(httpHeaders);
     req.sourceId = sourceId;
     req.resumeSec = (std::isfinite(resumeSec) && resumeSec > 0.0) ? resumeSec : 0.0;
     const double cleanStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
@@ -192,13 +192,7 @@ void MpvPlayerController::loadLiveChannel(const QString &url,
                                           const QString &channelName,
                                           const QString &userAgent,
                                           const QString &referrer) {
-    QStringList hdrs;
-    if (!userAgent.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("User-Agent: %1").arg(userAgent.trimmed());
-    }
-    if (!referrer.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("Referer: %1").arg(referrer.trimmed());
-    }
+    const QStringList hdrs = MpvAsyncHelpers::buildLiveChannelHeaders(userAgent, referrer);
     loadMedia(url, 0.0, channelName, hdrs, 0, true);
 }
 
@@ -400,12 +394,8 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
     mpvSetStringAsync("demuxer-max-back-bytes",
                       QStringLiteral("%1MiB").arg(cacheDec.demuxerMaxBackBytesMB));
 
-    if (!req.httpHeaders.isEmpty()) {
-        const QByteArray joined = req.httpHeaders.join(QLatin1Char(',')).toUtf8();
-        mpvSetStringAsync("http-header-fields", joined);
-    } else {
-        mpvSetStringAsync("http-header-fields", "");
-    }
+    const QStringList cleanHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(req.httpHeaders);
+    mpvSetStringListAsync("http-header-fields", cleanHeaders);
 
     const double clipStart = (!m_isLiveStream && std::isfinite(req.clipStartSec) && req.clipStartSec > 0.0)
                                  ? req.clipStartSec

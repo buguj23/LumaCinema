@@ -364,11 +364,17 @@ mod tests {
     async fn fetch_epg_xml_rejects_ssrf_targets() {
         for blocked in [
             "http://127.0.0.1:8080/epg.xml",
+            "http://[::1]:8080/epg.xml",
             "http://localhost/epg.xml.gz",
             "http://192.168.1.10/guide.xml",
             "http://10.0.0.5/guide.xml",
+            "http://100.64.0.1/guide.xml",
+            "http://169.254.169.254/latest/meta-data",
+            "http://nas.local/epg.xml",
+            "http://router.lan/epg.xml",
             "http://media.lan/guide.xml",
-            "http://intranet/guide.xml",
+            "http://intranet/epg.xml",
+            "http://[64:ff9b::127.0.0.1]/epg.xml",
             "file:///etc/passwd",
         ] {
             let err = fetch_epg_xml(blocked)
