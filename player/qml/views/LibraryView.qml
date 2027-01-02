@@ -69,16 +69,16 @@ Item {
         heroIndex = (safeHeroIdx + delta + heroPool.length) % heroPool.length
     }
 
-    function scrollToLibrary() {
+    function scrollToLibrary(instant) {
         if (Theme.homeStyle === "welcome") return
         var maxScroll = Math.max(0, posterGrid.contentHeight - posterGrid.height)
         var target = posterGrid.originY + Math.min(libraryRevealY, maxScroll)
         wheelGlideAnim.stop()
         wheelAnimating = false
-        if (Theme.reducedMotion) {
+        heroScrollAnim.stop()
+        if (instant || Theme.reducedMotion) {
             posterGrid.contentY = target
         } else {
-            heroScrollAnim.stop()
             heroScrollAnim.from = posterGrid.contentY
             heroScrollAnim.to = target
             heroScrollAnim.start()
@@ -139,8 +139,8 @@ Item {
         id: wheelGlideAnim
         target: posterGrid
         property: "contentY"
-        duration: 120
-        easing.type: Easing.OutExpo
+        duration: Theme.durFast
+        easing.type: Theme.easeOutEmphasized
         onStopped: libView.wheelAnimating = false
     }
 
@@ -148,8 +148,8 @@ Item {
         id: heroScrollAnim
         target: posterGrid
         property: "contentY"
-        duration: 240
-        easing.type: Easing.OutExpo
+        duration: Theme.durDrawerExit
+        easing.type: Theme.easeOutEmphasized
     }
 
     readonly property bool textInputFocused: {
@@ -178,7 +178,7 @@ Item {
         enabled: libView.routeActive && !libView.detailOpen && !libView.showcaseOpen && !libView.popoversOpen
                  && Theme.homeStyle !== "welcome" && libView.currentScrollY < 16
                  && !libView.textInputFocused
-        onActivated: libView.scrollToLibrary()
+        onActivated: libView.scrollToLibrary(true)
     }
     property bool scanBarOpen: false
     property bool sortMenuOpen: false
@@ -1601,10 +1601,16 @@ Item {
                     }
 
                     // Expandable Clean Scan Bar
-                    Rectangle {
-                        visible: libView.scanBarOpen
-                        width: parent.width; height: 46; radius: 10
-                        color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
+                    BentoMotion {
+                        id: scanBarMotion
+                        active: libView.scanBarOpen
+                        manageVisible: true
+                        enterOffsetY: -6
+                        width: parent.width; height: 46
+
+                        Rectangle {
+                            anchors.fill: parent; radius: 10
+                            color: Theme.bgRaised; border.width: 1; border.color: Theme.borderStrong
 
                         Row {
                             anchors.fill: parent; anchors.leftMargin: 12; anchors.rightMargin: 12
@@ -1664,6 +1670,7 @@ Item {
                                 anchors.verticalCenter: parent.verticalCenter
                                 onClicked: libView.scanBarOpen = false
                             }
+                        }
                         }
                     }
                 }
