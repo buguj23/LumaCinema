@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Shapes
 import LumaCinema
 
 // LumaCinema v0.7 — 1:1 Animated & Interactive Dual-Stage Collector Ticket Vault
@@ -12,7 +13,7 @@ import LumaCinema
 //       * Exact ArchiveDrag 2x2 inverse-projection free-plane drag + ArchivePlaneMomentum coast/snap
 //       * Exact DecryptionController diagonal scanline + corner L-brackets + top-to-bottom frost reveal
 //       * GPU-transformed homography ticket letterpress strictly clipped inside the lifted slab
-//       * Direction-aware 460ms RhineRollingText for counters, file code, title, category & live clock
+//       * Animated counters, file code, title, category & live clock
 //     - Clicking any slab / ACCESS FILE / Enter lifts, decrypts & spreads TicketPokerFanOverlay
 //   Stage 1 ("folia"):   1:1 faithful port of chthollyphile/folia-major (FoliaStoryboardWall)
 //     - Dedicated strictly to Storyboard Frame Exhibition (12x8 templates, 0px sharp square corners)
@@ -677,33 +678,42 @@ Item {
                 }
             }
 
-            // Soft optical lens vignette around the 3D stage (warm cocoa in light, deep charcoal in dark)
-            Canvas {
+            // Soft optical lens vignette around the 3D stage (native QtQuick.Shapes radial gradient)
+            Shape {
                 id: stageVignette
                 anchors.fill: parent
-                onWidthChanged: requestPaint()
-                onHeightChanged: requestPaint()
-                Connections {
-                    target: Theme
-                    function onDarkModeChanged() { stageVignette.requestPaint() }
-                }
-                onPaint: {
-                    var ctx = getContext("2d")
-                    ctx.clearRect(0, 0, width, height)
-                    var cx = width * 0.5, cy = height * 0.52
-                    var rOuter = Math.sqrt(cx * cx + cy * cy)
-                    var g = ctx.createRadialGradient(cx, cy, rOuter * 0.36, cx, cy, rOuter)
-                    if (Theme.darkMode) {
-                        g.addColorStop(0.0, "rgba(0,0,0,0)")
-                        g.addColorStop(0.65, "rgba(0,0,0,0.10)")
-                        g.addColorStop(1.0, "rgba(0,0,0,0.34)")
-                    } else {
-                        g.addColorStop(0.0, "rgba(110,95,78,0)")
-                        g.addColorStop(0.65, "rgba(110,95,78,0.035)")
-                        g.addColorStop(1.0, "rgba(110,95,78,0.12)")
+                readonly property real cx: width * 0.5
+                readonly property real cy: height * 0.52
+                readonly property real rOuter: Math.max(1, Math.sqrt(cx * cx + cy * cy))
+
+                ShapePath {
+                    strokeColor: "transparent"
+                    strokeWidth: 0
+                    fillGradient: RadialGradient {
+                        centerX: stageVignette.cx
+                        centerY: stageVignette.cy
+                        centerRadius: stageVignette.rOuter
+                        focalX: stageVignette.cx
+                        focalY: stageVignette.cy
+                        focalRadius: stageVignette.rOuter * 0.36
+                        GradientStop {
+                            position: 0.0
+                            color: Theme.darkMode ? Qt.rgba(0, 0, 0, 0) : Qt.rgba(110 / 255, 95 / 255, 78 / 255, 0)
+                        }
+                        GradientStop {
+                            position: 0.65
+                            color: Theme.darkMode ? Qt.rgba(0, 0, 0, 0.10) : Qt.rgba(110 / 255, 95 / 255, 78 / 255, 0.035)
+                        }
+                        GradientStop {
+                            position: 1.0
+                            color: Theme.darkMode ? Qt.rgba(0, 0, 0, 0.34) : Qt.rgba(110 / 255, 95 / 255, 78 / 255, 0.12)
+                        }
                     }
-                    ctx.fillStyle = g
-                    ctx.fillRect(0, 0, width, height)
+                    startX: 0; startY: 0
+                    PathLine { x: stageVignette.width; y: 0 }
+                    PathLine { x: stageVignette.width; y: stageVignette.height }
+                    PathLine { x: 0; y: stageVignette.height }
+                    PathLine { x: 0; y: 0 }
                 }
             }
 

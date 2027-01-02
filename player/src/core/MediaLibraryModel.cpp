@@ -1084,10 +1084,6 @@ QVariantMap MediaLibraryModel::itemAt(int row) const {
     return m_displayItems[row].toMap();
 }
 
-QVariantList MediaLibraryModel::allDisplayItems() const {
-    return m_displayItems;
-}
-
 QVariantList MediaLibraryModel::displayItems(int offset, int limit) const {
     if (offset < 0) offset = 0;
     if (offset >= m_displayItems.size()) return {};

@@ -565,12 +565,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6dbf3de79e51f3d586ab4cb9d5c3e2c14aa28ed23d180cf89b4df0454a69cc87"
 
 [[package]]
-name = "httpdate"
-version = "1.0.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "62d75c6c4b2ce8385bdbe2bd2355b3df6a50f75d42b18d460d05c6e094c025b3"
-
-[[package]]
 name = "hyper"
 version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -584,7 +578,6 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
- "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -860,16 +853,11 @@ name = "luma-hub"
 version = "0.7.0"
 dependencies = [
  "base64 0.22.1",
- "bytes",
  "cc",
  "chacha20poly1305",
  "chrono",
  "flate2",
  "getrandom 0.4.4",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
  "landlock",
  "libc",
  "reqwest",

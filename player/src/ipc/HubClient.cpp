@@ -31,8 +31,16 @@ constexpr int kHistoryPageSize = 200;
 HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
+      m_iptvModel(new IptvChannelModel(this)),
+      m_playerIptvModel(new IptvChannelModel(this)),
       m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
     m_libraryModel->setServerOrdered(true);
+    m_iptvModel->setFetchCallbacks(
+        [this]() { return m_iptvPager.hasMore && !m_iptvPager.loading; },
+        [this]() { loadMoreIptv(); });
+    m_playerIptvModel->setFetchCallbacks(
+        [this]() { return m_playerIptvPager.hasMore && !m_playerIptvPager.loading; },
+        [this]() { loadMorePlayerIptv(); });
     const QString envSock = qEnvironmentVariable("LUMA_HUB_SOCKET").trimmed();
     m_socketPath = !envSock.isEmpty()
                        ? envSock
@@ -62,6 +70,15 @@ HubClient::HubClient(QObject *parent)
     connect(m_sortRefreshTimer, &QTimer::timeout, this, [this]() {
         if (!m_connected) return;
         refreshCurrentLibrary();
+    });
+
+    m_iptvImportEpgTimer = new QTimer(this);
+    m_iptvImportEpgTimer->setSingleShot(true);
+    m_iptvImportEpgTimer->setInterval(3000);
+    connect(m_iptvImportEpgTimer, &QTimer::timeout, this, [this]() {
+        if (m_iptvRequest.isCurrent(m_iptvImportEpgSeq)) {
+            refreshIptv(m_iptvPager.group, m_iptvPager.query);
+        }
     });
 
     m_reconnectTimer = new QTimer(this);
@@ -104,6 +121,7 @@ HubClient::~HubClient() {
     if (m_progressRetryTimer) m_progressRetryTimer->stop();
     if (m_thumbPollTimer) m_thumbPollTimer->stop();
     if (m_sortRefreshTimer) m_sortRefreshTimer->stop();
+    if (m_iptvImportEpgTimer) m_iptvImportEpgTimer->stop();
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -761,7 +779,7 @@ void HubClient::sendPing(bool isWatchdog) {
 
 void HubClient::refreshAll() {
     // Startup lazy loading (P1-11): fetch only what the initial home view needs.
-    // Favorites, scrapbook, remote sources, IPTV, MCP info, cache stats, and folder
+    // Favorites, scrapbook, remote sources, IPTV, cache stats, and folder
     // browser load on demand when the user navigates to those routes via syncRouteData().
     refreshSettings();
     refreshCurrentLibrary();

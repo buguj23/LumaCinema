@@ -115,6 +115,7 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString hdrFormatTag READ hdrFormatTag NOTIFY mediaInfoChanged)
     Q_PROPERTY(double resumedFromSec READ resumedFromSec NOTIFY resumeHintChanged)
     Q_PROPERTY(double position READ position NOTIFY positionChanged)
+    Q_PROPERTY(int positionSeconds READ positionSeconds NOTIFY positionSecondsChanged)
     Q_PROPERTY(double duration READ duration NOTIFY mediaStateChanged)
     Q_PROPERTY(double volume READ volume WRITE setVolume NOTIFY audioStateChanged)
     Q_PROPERTY(bool muted READ muted WRITE setMuted NOTIFY audioStateChanged)
@@ -221,7 +222,6 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString customShadersDir READ customShadersDir CONSTANT)
     Q_PROPERTY(QStringList availableCustomShaders READ availableCustomShaders NOTIFY customShadersChanged)
     Q_PROPERTY(QStringList activeCustomShaders READ activeCustomShaders NOTIFY customShadersChanged)
-    Q_PROPERTY(QString selectedShaderExtension READ selectedShaderExtension NOTIFY customShadersChanged)
     Q_PROPERTY(double abLoopA READ abLoopA NOTIFY abLoopChanged)
     Q_PROPERTY(double abLoopB READ abLoopB NOTIFY abLoopChanged)
     Q_PROPERTY(bool abLoopActive READ abLoopActive NOTIFY abLoopChanged)
@@ -274,6 +274,7 @@ public:
     QString hdrFormatTag() const { return m_hdrFormatTag; }
     double resumedFromSec() const { return m_session.resumedFromSec(); }
     double position() const { return m_position; }
+    int positionSeconds() const { return m_positionSeconds; }
     double duration() const { return m_duration; }
     double volume() const { return m_volume; }
     bool muted() const { return m_muted; }
@@ -415,8 +416,6 @@ public:
     QString nextQueueTitle() const;
     void setQueueShuffleRng(QueueTraversalPolicy::BoundedRng rng);
     QString customShadersDir() const;
-    QString selectedShaderExtension() const { return m_selectedShaderExtension; }
-    Q_INVOKABLE bool loadShaderExtension(const QString &manifestPath);
     QStringList availableCustomShaders() const { return m_availableCustomShaders; }
     QStringList activeCustomShaders() const { return m_activeCustomShaders; }
     double abLoopA() const { return m_abLoopA; }
@@ -635,7 +634,6 @@ public:
                                                       int64_t startupMs = 0,
                                                       int64_t firstFrameMs = -1,
                                                       int qmlErrorCount = 0) const;
-    Q_INVOKABLE QVariantMap inspectPipeline() const;
 
     // Custom GLSL Shader Manager & A-B Loop
     Q_INVOKABLE void refreshCustomShaders();
@@ -655,6 +653,8 @@ public:
     static int nvofResolveScanCountForTest();
     static void clearNvofPluginPathCacheForTest();
     int vapourSynthProbeStateForTest() const { return m_vsProbeState ? m_vsProbeState->load(std::memory_order_acquire) : 0; }
+    void feedTimePosForTest(double rawPos);
+    void flushPositionForTest(bool forceEmitSeconds = false) { flushPositionSignals(true, forceEmitSeconds); }
 
     // Instrumentation
     void setRenderContextReady(bool ready);
@@ -671,6 +671,7 @@ signals:
     void videoFrameChanged();
     void playbackStateChanged();
     void positionChanged();
+    void positionSecondsChanged();
     void seekPendingChanged();
     void audioStateChanged();
     void backendChanged();
@@ -776,6 +777,9 @@ private:
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
     void updateCurrentLyricIndex();
+    void applyPositionUpdate(double newPos, bool forceEmitPosition = false, bool forceEmitSeconds = false);
+    void flushPositionSignals(bool forceEmitPosition = true, bool forceEmitSeconds = false);
+    void resetPositionState(double pos, bool emitSignals);
     QStringList resolveActiveCustomShaderPaths() const;
     void resetAbLoopSilent();
     void refreshMediaInfo();
@@ -895,6 +899,10 @@ private:
     bool m_hasVideoFrame = false;
     QString m_hdrFormatTag;
     double m_position = 0.0;
+    double m_lastEmittedPosition = -1.0;
+    QElapsedTimer m_lastPositionEmitTimer;
+    int m_positionSeconds = 0;
+    bool m_forceNextPositionEmit = true;
     double m_duration = 0.0;
     double m_rawDuration = 0.0;
     double m_volume = 100.0;
@@ -1013,7 +1021,6 @@ private:
     bool m_preQueuedTransitionPending = false;
     QStringList m_availableCustomShaders;
     QStringList m_activeCustomShaders;
-    QString m_selectedShaderExtension;
     double m_abLoopA = -1.0;
     double m_abLoopB = -1.0;
     QVariantList m_lyricsLines;
