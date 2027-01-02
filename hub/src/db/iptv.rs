@@ -303,44 +303,116 @@ impl LibraryDb {
             return Ok(());
         }
 
-        let mut now_stmt = conn.prepare_cached(
-            "SELECT title, start_utc, end_utc FROM iptv_epg_programs \
-             WHERE tvg_id = ?1 AND start_utc <= ?2 AND end_utc > ?2 \
-             ORDER BY start_utc DESC LIMIT 1",
-        )?;
-        let mut next_stmt = conn.prepare_cached(
-            "SELECT title, start_utc FROM iptv_epg_programs \
-             WHERE tvg_id = ?1 AND start_utc >= ?2 AND end_utc > ?2 \
-             ORDER BY start_utc ASC LIMIT 1",
-        )?;
+        // Keep bind variable counts well below SQLite's 999 default parameter limit
+        // (Query 2 binds 2 variables per tvg_id: 250 * 2 = 500 <= 999).
+        const EPG_BATCH_CHUNK_SIZE: usize = 250;
 
+        type NowRow = (String, i64, i64);
+        type NextRow = (String, i64);
         type NowNextMeta = (String, String, String, String, String);
+
+        let mut now_map: HashMap<String, NowRow> = HashMap::with_capacity(distinct_ids.len());
+        let mut next_map: HashMap<String, NextRow> = HashMap::with_capacity(distinct_ids.len());
+
+        for chunk in distinct_ids.chunks(EPG_BATCH_CHUNK_SIZE) {
+            // Query 1: Batch fetch the latest currently-airing program per tvg_id.
+            let mut now_placeholders = String::with_capacity(chunk.len() * 2);
+            for i in 0..chunk.len() {
+                if i > 0 {
+                    now_placeholders.push(',');
+                }
+                now_placeholders.push('?');
+            }
+            let now_sql = format!(
+                "SELECT tvg_id, title, start_utc, end_utc FROM ( \
+                    SELECT tvg_id, title, start_utc, end_utc, \
+                           ROW_NUMBER() OVER (PARTITION BY tvg_id ORDER BY start_utc DESC) AS rn \
+                    FROM iptv_epg_programs \
+                    WHERE tvg_id IN ({now_placeholders}) \
+                      AND start_utc <= ? AND end_utc > ? \
+                 ) WHERE rn = 1"
+            );
+            let mut now_binds: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            for tvg_id in chunk {
+                now_binds.push(rusqlite::types::Value::Text(tvg_id.clone()));
+            }
+            now_binds.push(rusqlite::types::Value::Integer(now_utc));
+            now_binds.push(rusqlite::types::Value::Integer(now_utc));
+            let now_refs: Vec<&dyn rusqlite::ToSql> = now_binds
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            {
+                let mut stmt = conn.prepare(&now_sql)?;
+                let rows = stmt.query_map(now_refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (tvg_id, title, start_utc, end_utc) = row?;
+                    now_map.insert(tvg_id, (title, start_utc, end_utc));
+                }
+            }
+
+            // Query 2: Batch fetch the earliest upcoming program per tvg_id using each
+            // channel's exact next_floor (now.end_utc if airing, else now_utc + 1).
+            let mut values_clause = String::with_capacity(chunk.len() * 6);
+            let mut next_binds: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() * 2);
+            for (i, tvg_id) in chunk.iter().enumerate() {
+                if i > 0 {
+                    values_clause.push(',');
+                }
+                values_clause.push_str("(?,?)");
+                let next_floor = now_map
+                    .get(tvg_id)
+                    .map(|(_, _, end)| *end)
+                    .unwrap_or_else(|| now_utc.saturating_add(1));
+                next_binds.push(rusqlite::types::Value::Text(tvg_id.clone()));
+                next_binds.push(rusqlite::types::Value::Integer(next_floor));
+            }
+            let next_sql = format!(
+                "WITH floors(tvg_id, floor_utc) AS (VALUES {values_clause}) \
+                 SELECT tvg_id, title, start_utc FROM ( \
+                    SELECT p.tvg_id, p.title, p.start_utc, \
+                           ROW_NUMBER() OVER (PARTITION BY p.tvg_id ORDER BY p.start_utc ASC) AS rn \
+                    FROM floors f \
+                    JOIN iptv_epg_programs p \
+                      ON p.tvg_id = f.tvg_id \
+                     AND p.start_utc >= f.floor_utc \
+                     AND p.end_utc > f.floor_utc \
+                 ) WHERE rn = 1"
+            );
+            let next_refs: Vec<&dyn rusqlite::ToSql> = next_binds
+                .iter()
+                .map(|v| v as &dyn rusqlite::ToSql)
+                .collect();
+            {
+                let mut stmt = conn.prepare(&next_sql)?;
+                let rows = stmt.query_map(next_refs.as_slice(), |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (tvg_id, title, start_utc) = row?;
+                    next_map.insert(tvg_id, (title, start_utc));
+                }
+            }
+        }
+
         let mut lookup: HashMap<String, NowNextMeta> = HashMap::with_capacity(distinct_ids.len());
         for tvg_id in distinct_ids {
-            let now_row: Option<(String, i64, i64)> = match now_stmt
-                .query_row(params![&tvg_id, now_utc], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                }) {
-                Ok(v) => Some(v),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e),
-            };
-            let next_floor = now_row
-                .as_ref()
-                .map(|(_, _, end)| *end)
-                .unwrap_or_else(|| now_utc.saturating_add(1));
-            let next_row: Option<(String, i64)> = match next_stmt
-                .query_row(params![&tvg_id, next_floor], |r| Ok((r.get(0)?, r.get(1)?)))
-            {
-                Ok(v) => Some(v),
-                Err(rusqlite::Error::QueryReturnedNoRows) => None,
-                Err(e) => return Err(e),
-            };
-            let (now_title, now_start, now_end) = match now_row {
+            let (now_title, now_start, now_end) = match now_map.remove(&tvg_id) {
                 Some((t, s, e)) => (t, Self::format_utc_rfc3339(s), Self::format_utc_rfc3339(e)),
                 None => (String::new(), String::new(), String::new()),
             };
-            let (next_title, next_start) = match next_row {
+            let (next_title, next_start) = match next_map.remove(&tvg_id) {
                 Some((t, s)) => (t, Self::format_utc_rfc3339(s)),
                 None => (String::new(), String::new()),
             };

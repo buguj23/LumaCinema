@@ -1089,14 +1089,10 @@ Item {
                                 var pos = Math.max(0, Player.position)
                                 Player.clearError()
                                 if (live) {
-                                    let ua = "", ref = ""
-                                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                                        if (Hub.iptvChannels[i].url === p) {
-                                            ua = Hub.iptvChannels[i].userAgent || ""
-                                            ref = Hub.iptvChannels[i].referrer || ""
-                                            break
-                                        }
-                                    }
+                                    let ch = Hub.iptvModel.findByUrl(p)
+                                    if (!ch || !ch.url) ch = Hub.playerIptvModel.findByUrl(p)
+                                    let ua = (ch && ch.userAgent) ? ch.userAgent : ""
+                                    let ref = (ch && ch.referrer) ? ch.referrer : ""
                                     Player.loadLiveChannel(p, t, ua, ref)
                                 } else {
                                     Player.loadMedia(p, pos, t, [], sid, false)
