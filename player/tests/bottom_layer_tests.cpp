@@ -1097,9 +1097,9 @@ void testPipelineDiagnosticsSchemaV1() {
     }
     const QJsonObject inv = root.value(QStringLiteral("invariants")).toObject();
     const QJsonObject levels = root.value(QStringLiteral("capabilities")).toObject();
-    expect(!levels.value(QStringLiteral("nativePlaceboEngine")).toObject().value(QStringLiteral("available")).toBool()
+    expect(!levels.contains(QStringLiteral("nativePlaceboEngine"))
                && !levels.value(QStringLiteral("waylandExplicitSync")).toObject().value(QStringLiteral("active")).toBool(),
-           "Capability grading distinguishes reserved interfaces and advertised protocols from active features");
+           "Capability grading omits removed nativePlaceboEngine and distinguishes advertised protocols from active features");
     PipelineDiagnosticReport sharing = rep;
     sharing.system.gpu.dmabufZeroCopy = true;
     sharing.system.gpu.rhiBackend = QStringLiteral("vulkan");

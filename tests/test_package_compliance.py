@@ -65,7 +65,7 @@ def write_executable_script(path: Path, body: str) -> None:
 def populate_valid_tree(
     root: Path,
     *,
-    include_helper: bool = True,
+    include_helper: bool = False,
     helper_rel: str = "usr/lib/lumacinema/libluma-placebo-libav.so.1",
     camilladsp_rel: str = "usr/lib/lumacinema/luma-camilladsp",
     notice_dir_rel: str = "usr/share/licenses/lumacinema/camilladsp",
@@ -116,7 +116,7 @@ def populate_valid_tree(
 
 
 class PackageComplianceTests(unittest.TestCase):
-    def test_default_frozen_layout_without_helper_passes(self) -> None:
+    def test_default_layout_without_helper_passes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             populate_valid_tree(root, include_helper=False)
@@ -131,54 +131,11 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
             self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
 
-    def test_arch_layout_with_opt_in_helper_passes(self) -> None:
+    def test_unexpected_removed_native_helper_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             populate_valid_tree(root, include_helper=True)
-            result = MODULE.verify_package_tree(
-                root,
-                camilladsp_version=TEST_VERSION,
-                camilladsp_commit=TEST_COMMIT,
-                require_native_helper=True,
-            )
-            self.assertIn(TEST_VERSION, result["camilladsp_version"])
-            self.assertTrue(result["helper_lib"].endswith("libluma-placebo-libav.so.1"))
-            self.assertIn("usr/lib/lumacinema/luma-camilladsp", result["camilladsp_bin"])
-            self.assertIn("usr/share/licenses/lumacinema/camilladsp", result["camilladsp_notice_dir"])
-            self.assertTrue(result["rust_notices"].endswith("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
-
-    def test_missing_helper_lib_fails_when_required(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(root, include_helper=False)
-            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing native engine helper"):
-                MODULE.verify_package_tree(
-                    root,
-                    camilladsp_version=TEST_VERSION,
-                    camilladsp_commit=TEST_COMMIT,
-                    require_native_helper=True,
-                )
-
-    def test_non_elf_helper_lib_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(root)
-            (root / "usr/lib/lumacinema/libluma-placebo-libav.so.1.0.0").write_text(
-                "not an elf", encoding="utf-8"
-            )
-            with self.assertRaisesRegex(MODULE.ComplianceError, "not a valid ELF binary"):
-                MODULE.verify_package_tree(
-                    root,
-                    camilladsp_version=TEST_VERSION,
-                    camilladsp_commit=TEST_COMMIT,
-                )
-
-    def test_broken_helper_symlink_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            populate_valid_tree(root)
-            (root / "usr/lib/lumacinema/libluma-placebo-libav.so.1.0.0").unlink()
-            with self.assertRaisesRegex(MODULE.ComplianceError, "broken symlink"):
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected removed native engine helper"):
                 MODULE.verify_package_tree(
                     root,
                     camilladsp_version=TEST_VERSION,
@@ -378,27 +335,6 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertIn("[OK] Package compliance verified", ok.stdout)
             self.assertIn("helper=absent", ok.stdout)
 
-            strict_missing = subprocess.run(
-                [sys.executable, str(SCRIPT_PATH), str(root), "--require-native-helper"],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-            self.assertNotEqual(strict_missing.returncode, 0)
-            self.assertIn("Missing native engine helper", strict_missing.stderr)
-
-            populate_valid_tree(root, include_helper=True)
-            strict_ok = subprocess.run(
-                [sys.executable, str(SCRIPT_PATH), str(root), "--require-native-helper"],
-                capture_output=True,
-                text=True,
-                check=False,
-                env=env,
-            )
-            self.assertEqual(strict_ok.returncode, 0, strict_ok.stderr)
-            self.assertIn("libluma-placebo-libav.so.1", strict_ok.stdout)
-
             (root / "usr/share/licenses/lumacinema/camilladsp/LICENSE_MPL2.0.txt").unlink()
             bad = subprocess.run(
                 [sys.executable, str(SCRIPT_PATH), str(root)],
@@ -474,20 +410,10 @@ class PackageComplianceTests(unittest.TestCase):
             self.assertTrue(result["license_dir"].endswith("share/licenses/lumacinema"))
             self.assertTrue(result["metainfo"].endswith("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
 
-            # Requiring helper fails when absent, passes when present and ELF-valid.
-            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing native engine helper"):
-                MODULE.verify_package_tree(app_root, flatpak=True, require_native_helper=True)
-
-            populate_flatpak_tree(app_root, include_helper=True)
-            result_with_helper = MODULE.verify_package_tree(
-                app_root, flatpak=True, require_native_helper=True
-            )
-            self.assertTrue(result_with_helper["helper_lib"].endswith("lib/lumacinema/libluma-placebo-libav.so.1"))
-
             # CLI invocation via stdin matches ci-release.yml Flatpak smoke-test step.
             script_source = SCRIPT_PATH.read_text(encoding="utf-8")
             proc = subprocess.run(
-                [sys.executable, "-", str(app_root), "--flatpak", "--require-native-helper"],
+                [sys.executable, "-", str(app_root), "--flatpak"],
                 input=script_source,
                 capture_output=True,
                 text=True,
@@ -495,16 +421,26 @@ class PackageComplianceTests(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertIn("[OK] Package compliance verified", proc.stdout)
+            self.assertIn("helper=absent", proc.stdout)
             self.assertIn("camilladsp=absent", proc.stdout)
             self.assertIn("license_dir=", proc.stdout)
+
+            # Unexpected removed native helper fails in Flatpak mode.
+            populate_flatpak_tree(app_root, include_helper=True)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected removed native engine helper"):
+                MODULE.verify_package_tree(app_root, flatpak=True)
 
         # 2. Root filesystem layout containing app/ subdirectory (e.g. root=/ with /app).
         with tempfile.TemporaryDirectory() as tmp:
             fs_root = Path(tmp)
-            populate_flatpak_tree(fs_root / "app", include_helper=True)
-            result = MODULE.verify_package_tree(fs_root, flatpak=True, require_native_helper=True)
-            self.assertTrue(result["helper_lib"].endswith("app/lib/lumacinema/libluma-placebo-libav.so.1"))
+            populate_flatpak_tree(fs_root / "app", include_helper=False)
+            result = MODULE.verify_package_tree(fs_root, flatpak=True)
+            self.assertEqual(result["helper_lib"], "absent")
             self.assertTrue(result["metainfo"].endswith("app/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
+
+            populate_flatpak_tree(fs_root / "app", include_helper=True)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Unexpected removed native engine helper"):
+                MODULE.verify_package_tree(fs_root, flatpak=True)
 
         # 3. Missing each mandatory Flatpak notice file fails with an exact error.
         for missing_rel, expected_err in (

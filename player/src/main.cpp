@@ -2,9 +2,6 @@
 #include "audio/PipeWireController.hpp"
 #include "audio/TicketAudioPlayer.hpp"
 #include "backend/MpvPlayerController.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVulkanContext.hpp"
-#endif
 #include "core/AppFonts.hpp"
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
@@ -191,7 +188,6 @@ int main(int argc, char *argv[]) {
     qInfo().noquote() << "[LumaCinema] Bounded pixmap cache limit:" << pixmapCacheLimitKiB
                       << "KiB (DPR=" << app.devicePixelRatio()
                       << ", QML_PIXMAP_CACHE_SIZE=" << qEnvironmentVariable("QML_PIXMAP_CACHE_SIZE") << ")";
-    std::shared_ptr<luma::NativeVulkanContext> nativeVulkanContext;
 #ifdef Q_OS_UNIX
     luma::UnixSignalGuard unixSignalGuard(app);
 #endif
@@ -207,11 +203,6 @@ int main(int argc, char *argv[]) {
     QQuickStyle::setStyle(QStringLiteral("Basic"));
 
     const luma::StartupCliOptions cli = luma::parseStartupCli(app);
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (cli.nativeVideoRequested && rhiPlan.choice == luma::RhiChoice::Vulkan) {
-        nativeVulkanContext = std::make_shared<luma::NativeVulkanContext>();
-    }
-#endif
 
     // Single-instance desktop handoff (always bypassed in --self-test, --enable-verify, --new-instance)
     luma::SingleInstanceGuard instanceGuard;
@@ -259,12 +250,6 @@ int main(int argc, char *argv[]) {
     player.setHubClient(&hub);
     player.setWaylandBridge(&waylandBridge);
     player.setEnvironmentCapabilities(envCaps);
-    player.setNativeVideoVulkanContext(nativeVulkanContext);
-    if (cli.nativeVideoRequested) {
-        player.setNativeVideoEngineCliOverride(true);
-    } else {
-        player.setNativeVideoEngineEnabled(false);
-    }
 
     // Single-owner IdleInhibitCoordinator (enforces ADR-001 noDoubleInhibit invariant!)
     luma::IdleInhibitCoordinator idleInhibit(&app);
@@ -448,10 +433,9 @@ int main(int argc, char *argv[]) {
     if (!engine.rootObjects().isEmpty()) {
         if (auto *win = qobject_cast<QQuickWindow *>(engine.rootObjects().first())) {
             mainWindow = win;
-            luma::configureMainWindowGraphics(win, rhiPlan, nativeVulkanContext, player, vulkan);
+            luma::configureMainWindowGraphics(win, rhiPlan, vulkan);
 
             displayColor.attachWindow(win);
-            player.setNativeVideoWindow(win);
             waylandBridge.attachWindow(win);
             if (fallbackDisplayAdapter) {
                 fallbackDisplayAdapter->attachWindow(win);
