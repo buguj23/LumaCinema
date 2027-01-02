@@ -457,9 +457,6 @@ void HubClient::setSetting(const QString &key, const QString &value) {
     callRpcAsync(QStringLiteral("settings.set"), {{QStringLiteral("key"), key}, {QStringLiteral("value"), value}}, 5000,
                  [this, key, value, hadPrevious, previous](bool ok, const QVariantMap &res) {
                      if (ok) {
-                         if (key == QStringLiteral("mcp_read_only")) {
-                             refreshMcpInfo();
-                         }
                          return;
                      }
                      // Only roll back if this failed write is still the current optimistic value.
@@ -496,7 +493,6 @@ void HubClient::resetSettings() {
             m_settings.clear();
             emit settingsChanged();
             emit settingsLoaded();
-            refreshMcpInfo();
             emit toastMessage(QStringLiteral("所有设置已恢复默认值"), false);
         } else {
             const QString err = res.value(QStringLiteral("error")).toString().trimmed();
@@ -510,16 +506,6 @@ void HubClient::resetSettings() {
 
 QString HubClient::getSetting(const QString &key, const QString &fallback) const {
     return m_settings.contains(key) ? m_settings.value(key).toString() : fallback;
-}
-
-void HubClient::refreshMcpInfo() {
-    const uint64_t seq = m_mcpInfoRequest.begin();
-    callRpcAsync(QStringLiteral("hub.mcp_info"), {}, 4000, [this, seq](bool ok, const QVariantMap &res) {
-        if (ok && m_mcpInfoRequest.isCurrent(seq)) {
-            m_mcpInfo = res;
-            emit mcpInfoChanged();
-        }
-    });
 }
 
 void HubClient::requestFramePreview(const QString &path, double timestampSec) {

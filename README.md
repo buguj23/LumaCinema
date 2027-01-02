@@ -3,7 +3,7 @@
 **Linux-First Darkroom HDR Cinema Player & Personal Film Archive**  
 C++23 · Qt 6 Quick (Vulkan-first RHI) · `libmpv` (embedded OpenGL / Vulkan interop; external `gpu-next`/`libplacebo`) · Pure Standard Wayland · PipeWire · VapourSynth · CamillaDSP · Rust Tokio (`luma-hub`)
 
-LumaCinema pairs a matte Bento darkroom and ivory gallery interface (**Cinema Atelier**) with Linux x86_64 Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, managed CamillaDSP audio routing, and a hardened local SQLite WAL / MCP media hub. Canonical application ID: `io.github.buguj23.LumaCinema`.
+LumaCinema pairs a matte Bento darkroom and ivory gallery interface (**Cinema Atelier**) with Linux x86_64 Wayland HDR playback, Oklab perceptual color processing, neural GLSL upscaling, optical-flow interpolation, managed CamillaDSP audio routing, and a hardened local SQLite WAL media hub. Canonical application ID: `io.github.buguj23.LumaCinema`.
 
 [![CI Build (x86_64)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-build.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-build.yml)
 [![CI Wayland Headless (x86_64)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-wayland-headless.yml/badge.svg?branch=main)](https://github.com/buguj23/LumaCinema/actions/workflows/ci-wayland-headless.yml)
@@ -34,7 +34,7 @@ The `main` branch targets `x86_64` Linux with Vulkan-first rendering, pure stand
 - **Bounded Caches & Low-VRAM Degradation**: Startup DPR-scaled `QPixmapCache` limit (`32–64 MiB`, trimmed on route change), discrete DPR-aware `ArtImage` / `RoundedImage` buckets, `RoundedImageProvider` 960px ceiling with `setScaledClipRect` (guarding EXIF orientation), non-blocking async `DesktopBridge::fileRevision`, `VramBudgetPolicy` low-VRAM headroom degradation, and background timer gating based on playback and window visibility.
 
 ### 3. Hardened Rust Media Hub (`luma-hub v0.7.0`) & Ecosystem
-- **MCP 2025-11-25 & OS Sandboxing**: Defaults to MCP `2025-11-25` (negotiating `2025-06-18` / `2025-03-26`); Landlock LSM enforcement with cached static paths, OS CSPRNG (`getrandom`) Bearer tokens (`0600`), constant-time auth checks, RFC 9112 §6.3 smuggling rejection, strict chunked transfer limits, bounded Unix RPC/stdio framing, and separate query vs. write budgets.
+- **Local Hub & OS Sandboxing**: Private `0700` Unix JSON-RPC socket (`luma-hub`), Landlock LSM enforcement with cached static paths for FFmpeg/ffprobe child processes, OS CSPRNG (`getrandom`) stream proxy tokens, constant-time auth checks, bounded Unix RPC framing, SSRF redirect guards, and separate query vs. write budgets.
 - **Media Providers & Online Subtitles**: Native **Jellyfin, Emby, Plex, and OpenSubsonic** providers with cached user IDs, bounded concurrent pagination, async playback sync, SSRF-safe connect-time DNS/redirect checks, and Hub-managed **online & remote subtitle search/download**.
 - **Database, Indexing & Memory Tuning**: Dual `FTS5` (`unicode61` + `trigram`) with 1–2 char CJK recall, composite sort & IPTV indexes, keyset pagination, narrowed top-K Oklab similar-color lookup, targeted row removals & in-place RPC cache patching, fingerprinted batch subtitle indexing, `max_depth(8)` `depthLimited`/`incomplete` scan truncation reporting, async filesystem I/O off the SQLite writer lock, right-sized SQLite pools with idle memory reclamation, Kodi Combination NFO support, and 96-slice Movie Barcode extraction.
 - **Data Safety**: Unmounted-drive anti-wipe guard, `(size, mtime)` replacement invalidation, lock-free orphan thumbnail GC (60s grace window), and true shuffle queue traversal policy.
@@ -97,7 +97,7 @@ Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver
 | Neural Upscaling & Shaders | Built-in presets & GUI switching (`ArtCNN`, `ArtCNN-Lite`, `CuNNy`, `FSRCNNX`, `CfL`, `SSimDownscaler`), OpenGL `glcompat` translation, A/B split comparison, `VramBudgetPolicy` low-VRAM degradation | Manual `--glsl-shaders=...` CLI/config wiring (no built-in presets or VRAM degradation) |
 | Frame Interpolation | Built-in GUI toggles & VapourSynth scripts (`MVTools`, `RIFE`, NVIDIA `VK_NV_optical_flow` `libluma_nvof.so`), H.273 metadata propagation, and **automatic DV/HDR10+ safe bypass** | No built-in interpolation or NVOF plugin (requires manual `.vpy` + `--vf=vapoursynth`) |
 | Audio DSP & Routing | PipeWire routing, managed **CamillaDSP** companion (bundled in Arch AUR), ReplayGain / Night Mode / Voice Clarity, gapless queue, background Hi-Res audio mini-bar | Basic PipeWire/ALSA output, `lavfi` filters, ReplayGain, gapless playback |
-| Media Library & Ecosystem | Rust `luma-hub` (SQLite WAL + dual FTS5 CJK search + Landlock sandbox + MCP `2025-11-25`), **Jellyfin / Emby / Plex / OpenSubsonic**, online/remote subtitle search & download, Movie Barcodes, NFO scraping, Ticket Wallet / Scrapbook / Dialogue Jump | No media library, poster wall, remote media servers, or online subtitle search |
+| Media Library & Ecosystem | Rust `luma-hub` (SQLite WAL + dual FTS5 CJK search + Landlock sandbox), **Jellyfin / Emby / Plex / OpenSubsonic**, online/remote subtitle search & download, Movie Barcodes, NFO scraping, Ticket Wallet / Scrapbook / Dialogue Jump | No media library, poster wall, remote media servers, or online subtitle search |
 | GUI, Accessibility & Diagnostics | Matte Bento darkroom/gallery themes (zero live frosted blur), `BentoMotion` + `reducedMotion`, keyboard navigation, structured `--self-test --dump-pipeline-json` (`schemaVersion: 1`) | Minimal OSC overlay; no full media GUI or structured self-test JSON contract |
 | Distribution (`x86_64`) | **Flatpak** (`io.github.buguj23.LumaCinema`), **Arch AUR** (`.pkg.tar.zst`), **NixOS Flake** (`flake.nix`) | Official distribution repositories |
 
@@ -106,7 +106,7 @@ Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver
 | Path | Description |
 |---|---|
 | `player/` | C++23 / Qt 6 Quick application, `libmpv` & frozen default-off `NativeVideoEngine` (`FFmpeg`/`libplacebo`), `VideoViewportItem`, pure standard Wayland adapters, QML views, and unit/QML/surface tests |
-| `hub/` | Rust Tokio `luma-hub` daemon (SQLite WAL, Landlock, MCP, providers, subtitles, IPTV, barcode/accent extraction) |
+| `hub/` | Rust Tokio `luma-hub` daemon (SQLite WAL, Landlock, providers, subtitles, IPTV, barcode/accent extraction) |
 | `shaders/` | GLSL pipelines, third-party neural presets (`shaders/presets/`), and VapourSynth scripts (`*.vpy`) |
 | `packaging/` | `x86_64` packaging (Flatpak `io.github.buguj23.LumaCinema`, Arch AUR `PKGBUILD`, NixOS `flake.nix`), AppStream metainfo, and compliance/notice generators |
 | `site/` | Public showcase site (`site/public/`) with WCAG 2.2 AA & CDN/offline audit policy ([`site/README.md`](site/README.md)) |

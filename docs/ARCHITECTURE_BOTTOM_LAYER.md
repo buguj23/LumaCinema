@@ -4,7 +4,7 @@
 - **Current implementation amendment**: **Section 11 (2027-01-01, Route A Amendment)** supersedes historical `PlaceboCinemaEngine` / active HDR-01 flagship framing in Sections 2, 9, and 10, formally freezes `NativeVideoEngine`, and separates currently shipped `main` (`v0.7.0`) baseline behavior from planned Route A `WaylandSubsurfaceMpvHost` milestones.
 - **Active Branch**: `main` (`v0.7.0`; historical ADR-001/002 baseline `28601fc`)
 - **Scope**: Video decode & zero-copy presentation, Wayland/X11/Headless display adaptation, runtime capability probing, audiophile audio & DSP, deterministic A/V sync, Linux platform integration (Portals / MPRIS2 / Idle-Inhibit), Rust `luma-hub` Media-IO / Range proxy / native keyring / Landlock sandbox, canonical `--self-test --dump-pipeline-json` contract, and GitHub Cloud headless verification & cross-distro packaging.
-- **Explicit Non-Goals (Scope Boundary)**: Preserve existing QML visual redesign / Figma Home shell (`LibraryHomeView`, `views/home/*`, `LibraryView`, `TicketWalletView`, `RhineArchiveItem`, `Theme.qml`, `svgtoqml` icons), `hub/src/db/*`, `hub/src/scanner/*`, `hub/src/mcp/*`, `MediaLibraryModel`, `TicketAudioPlayer`, `shaders/presets/*`, and optional `player/src/nvof/*`.
+- **Explicit Non-Goals (Scope Boundary)**: Preserve existing QML visual redesign / Figma Home shell (`LibraryHomeView`, `views/home/*`, `LibraryView`, `TicketWalletView`, `RhineArchiveItem`, `Theme.qml`, `svgtoqml` icons), `hub/src/db/*`, `hub/src/scanner/*`, `MediaLibraryModel`, `TicketAudioPlayer`, `shaders/presets/*`, and optional `player/src/nvof/*`.
 
 ---
 

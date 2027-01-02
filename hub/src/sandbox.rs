@@ -50,7 +50,7 @@ fn send_notify_to_socket(addr_str: &str, payload: &str) -> std::io::Result<()> {
 }
 
 /// Adaptively raises `RLIMIT_NOFILE` soft limit up to `min(hard_limit, 65536)` on Unix
-/// to prevent FD exhaustion under concurrent media scans / RPC / MCP workloads.
+/// to prevent FD exhaustion under concurrent media scans / RPC workloads.
 pub fn raise_nofile_limit() {
     #[cfg(unix)]
     {
