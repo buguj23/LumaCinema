@@ -12,7 +12,7 @@ import LumaCinema
 //       * Exact ArchiveDrag 2x2 inverse-projection free-plane drag + ArchivePlaneMomentum coast/snap
 //       * Exact DecryptionController diagonal scanline + corner L-brackets + top-to-bottom frost reveal
 //       * GPU-transformed homography ticket letterpress strictly clipped inside the lifted slab
-//       * Direction-aware 460ms RhineRollingText for counters, file code, title, category & live clock
+//       * Animated counters, file code, title, category & live clock
 //     - Clicking any slab / ACCESS FILE / Enter lifts, decrypts & spreads TicketPokerFanOverlay
 //   Stage 1 ("folia"):   1:1 faithful port of chthollyphile/folia-major (FoliaStoryboardWall)
 //     - Dedicated strictly to Storyboard Frame Exhibition (12x8 templates, 0px sharp square corners)
