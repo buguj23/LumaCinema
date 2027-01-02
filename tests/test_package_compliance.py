@@ -22,7 +22,8 @@ SPEC.loader.exec_module(MODULE)
 TEST_COMMIT = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
 TEST_VERSION = "4.1.0-alpha.1"
 EXPECTED_LICENSE = (
-    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
+    "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND GPL-2.0-or-later "
+    "AND GPL-3.0-or-later AND MPL-2.0 AND Apache-2.0 "
     "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
 VALID_METAINFO = f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -339,11 +340,96 @@ class PackageComplianceTests(unittest.TestCase):
         for token in required_spdx:
             self.assertIn(token, MODULE.DEFAULT_EXPECTED_LICENSE)
             self.assertIn(f"'{token}'", pkgbuild_text, f"PKGBUILD license() missing SPDX token {token}")
+        for extra_token in ("GPL-2.0-or-later", "GPL-3.0-or-later", "MPL-2.0"):
+            self.assertIn(extra_token, MODULE.DEFAULT_EXPECTED_LICENSE)
+        for conditional_pkgbuild_token in ("MPL-2.0", "GPL-3.0-or-later"):
+            self.assertIn(
+                f"'{conditional_pkgbuild_token}'",
+                pkgbuild_text,
+                f"PKGBUILD license() missing conditional SPDX token {conditional_pkgbuild_token}",
+            )
         rust_notices = REPO_ROOT / "LICENSES/THIRD_PARTY/RUST_CRATES.txt"
         self.assertEqual(
             MODULE.verify_rust_notices(REPO_ROOT, explicit_notices=rust_notices),
             rust_notices,
         )
+
+    def test_flatpak_app_prefix_verification_passes_and_catches_missing_files(self) -> None:
+        def populate_flatpak_tree(base: Path, *, include_helper: bool = False) -> None:
+            if include_helper:
+                helper_target = base / "lib/lumacinema/libluma-placebo-libav.so.1.0.0"
+                helper_target.parent.mkdir(parents=True, exist_ok=True)
+                helper_target.write_bytes(b"\x7fELF\x02\x01\x01\x00" + b"\x00" * 32)
+                (base / "lib/lumacinema/libluma-placebo-libav.so.1").symlink_to(helper_target.name)
+
+            lic_dir = base / "share/licenses/lumacinema"
+            (lic_dir / "third-party").mkdir(parents=True, exist_ok=True)
+            (lic_dir / "third-party/RUST_CRATES.txt").write_text(VALID_RUST_NOTICES, encoding="utf-8")
+            (lic_dir / "UPSTREAM_LICENSES.md").write_text("# Upstream Shader Licenses\n", encoding="utf-8")
+            (lic_dir / "LGPL-2.1-or-later.txt").write_text("LGPL-2.1 text\n", encoding="utf-8")
+            (lic_dir / "LGPL-3.0-or-later.txt").write_text("LGPL-3.0 text\n", encoding="utf-8")
+
+            metainfo_path = base / "share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"
+            metainfo_path.parent.mkdir(parents=True, exist_ok=True)
+            metainfo_path.write_text(VALID_METAINFO, encoding="utf-8")
+
+        # 1. Direct /app root (as invoked inside `flatpak run` with root=/app).
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp)
+            populate_flatpak_tree(app_root, include_helper=False)
+            result = MODULE.verify_package_tree(app_root, flatpak=True)
+            self.assertEqual(result["camilladsp_bin"], "absent")
+            self.assertEqual(result["helper_lib"], "absent")
+            self.assertTrue(result["rust_notices"].endswith("share/licenses/lumacinema/third-party/RUST_CRATES.txt"))
+            self.assertTrue(result["license_dir"].endswith("share/licenses/lumacinema"))
+            self.assertTrue(result["metainfo"].endswith("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
+
+            # Requiring helper fails when absent, passes when present and ELF-valid.
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing native engine helper"):
+                MODULE.verify_package_tree(app_root, flatpak=True, require_native_helper=True)
+
+            populate_flatpak_tree(app_root, include_helper=True)
+            result_with_helper = MODULE.verify_package_tree(
+                app_root, flatpak=True, require_native_helper=True
+            )
+            self.assertTrue(result_with_helper["helper_lib"].endswith("lib/lumacinema/libluma-placebo-libav.so.1"))
+
+            # CLI invocation via stdin matches ci-release.yml Flatpak smoke-test step.
+            script_source = SCRIPT_PATH.read_text(encoding="utf-8")
+            proc = subprocess.run(
+                [sys.executable, "-", str(app_root), "--flatpak", "--require-native-helper"],
+                input=script_source,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("[OK] Package compliance verified", proc.stdout)
+            self.assertIn("camilladsp=absent", proc.stdout)
+            self.assertIn("license_dir=", proc.stdout)
+
+        # 2. Root filesystem layout containing app/ subdirectory (e.g. root=/ with /app).
+        with tempfile.TemporaryDirectory() as tmp:
+            fs_root = Path(tmp)
+            populate_flatpak_tree(fs_root / "app", include_helper=True)
+            result = MODULE.verify_package_tree(fs_root, flatpak=True, require_native_helper=True)
+            self.assertTrue(result["helper_lib"].endswith("app/lib/lumacinema/libluma-placebo-libav.so.1"))
+            self.assertTrue(result["metainfo"].endswith("app/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml"))
+
+        # 3. Missing each mandatory Flatpak notice file fails with an exact error.
+        for missing_rel, expected_err in (
+            ("share/licenses/lumacinema/third-party/RUST_CRATES.txt", "Missing Rust third-party notice file"),
+            ("share/licenses/lumacinema/UPSTREAM_LICENSES.md", "UPSTREAM_LICENSES.md"),
+            ("share/licenses/lumacinema/LGPL-2.1-or-later.txt", "LGPL-2.1-or-later.txt"),
+            ("share/licenses/lumacinema/LGPL-3.0-or-later.txt", "LGPL-3.0-or-later.txt"),
+            ("share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml", "Missing AppStream metainfo file"),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                app_root = Path(tmp)
+                populate_flatpak_tree(app_root, include_helper=False)
+                (app_root / missing_rel).unlink()
+                with self.assertRaisesRegex(MODULE.ComplianceError, expected_err):
+                    MODULE.verify_package_tree(app_root, flatpak=True)
 
     def test_flatpak_manifest_x86_64_lgpl_and_portal_posture(self) -> None:
         manifest_path = REPO_ROOT / "packaging/flatpak/io.github.buguj23.LumaCinema.yml"
