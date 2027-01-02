@@ -37,6 +37,22 @@ VALID_RUST_NOTICES = (
     "============================================================\n\n"
     "Resolved third-party crates: 1\n"
 )
+VALID_CAMILLADSP_RUST_NOTICES = (
+    "CamillaDSP Third-Party Rust Crate License Notices\n"
+    "=================================================\n\n"
+    "Generated deterministically by packaging/ci/generate-rust-notices.py.\n"
+    "Source: HEnquist/camilladsp v4.1.0 (0f5d56a9d5d393e81ab065292827629dcc500ba9)\n"
+    "Components covered: luma-camilladsp\n"
+    "Resolved third-party crates: 1\n\n"
+    "================================================================================\n"
+    "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY\n"
+    "================================================================================\n\n"
+    "- camilladsp-dep 1.0.0\n"
+    "  Components:   luma-camilladsp\n"
+    "  License:      MIT\n"
+)
+VALID_ARCHIVE_NAME = "camilladsp-v4.1.0-0f5d56a9d5d3-vendored-src.tar.gz"
+VALID_ARCHIVE_SHA256 = "a" * 64
 
 
 def write_executable_script(path: Path, body: str) -> None:
@@ -54,10 +70,13 @@ def populate_valid_tree(
     notice_dir_rel: str = "usr/share/licenses/lumacinema/camilladsp",
     rust_notices_rel: str = "usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt",
     rust_notices_body: str = VALID_RUST_NOTICES,
+    camilladsp_rust_notices_body: str = VALID_CAMILLADSP_RUST_NOTICES,
     metainfo_xml: str = VALID_METAINFO,
     version_output: str = f"CamillaDSP {TEST_VERSION}",
     source_commit: str = TEST_COMMIT,
     source_version: str = TEST_VERSION,
+    source_archive_name: str | None = VALID_ARCHIVE_NAME,
+    source_archive_sha256: str | None = VALID_ARCHIVE_SHA256,
 ) -> None:
     if include_helper:
         helper_target = root / f"{helper_rel}.0.0"
@@ -75,10 +94,16 @@ def populate_valid_tree(
     notice_dir.mkdir(parents=True, exist_ok=True)
     (notice_dir / "LICENSE_MPL2.0.txt").write_text("MPL-2.0 text\n", encoding="utf-8")
     (notice_dir / "LICENSE_GLPv3.txt").write_text("GPL-3.0 text\n", encoding="utf-8")
-    (notice_dir / "SOURCE.txt").write_text(
-        f"Pinned commit SHA: {source_commit}\nReported --version: CamillaDSP {source_version}\n",
-        encoding="utf-8",
-    )
+    source_lines = [
+        f"Pinned commit SHA: {source_commit}",
+        f"Reported --version: CamillaDSP {source_version}",
+    ]
+    if source_archive_name is not None:
+        source_lines.append(f"Corresponding source archive: {source_archive_name}")
+    if source_archive_sha256 is not None:
+        source_lines.append(f"Corresponding source SHA-256: {source_archive_sha256}")
+    (notice_dir / "SOURCE.txt").write_text("\n".join(source_lines) + "\n", encoding="utf-8")
+    (notice_dir / "RUST_CRATES.txt").write_text(camilladsp_rust_notices_body, encoding="utf-8")
 
     rust_notices_path = root / rust_notices_rel
     rust_notices_path.parent.mkdir(parents=True, exist_ok=True)
@@ -215,6 +240,71 @@ class PackageComplianceTests(unittest.TestCase):
             root = Path(tmp)
             populate_valid_tree(root, source_version="0.0.0")
             with self.assertRaisesRegex(MODULE.ComplianceError, "does not contain expected CamillaDSP version"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_source_txt_missing_archive_metadata_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, source_archive_name=None)
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Corresponding source archive"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, source_archive_sha256="not-a-sha256")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Corresponding source SHA-256"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+
+    def test_camilladsp_rust_notices_missing_empty_or_invalid_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root)
+            (root / "usr/share/licenses/lumacinema/camilladsp/RUST_CRATES.txt").unlink()
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Missing mandatory CamillaDSP notice"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, camilladsp_rust_notices_body="  \n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "Empty mandatory CamillaDSP notice"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(root, camilladsp_rust_notices_body="Wrong Header\n")
+            with self.assertRaisesRegex(MODULE.ComplianceError, "missing expected CamillaDSP notice header"):
+                MODULE.verify_package_tree(
+                    root,
+                    camilladsp_version=TEST_VERSION,
+                    camilladsp_commit=TEST_COMMIT,
+                )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            populate_valid_tree(
+                root,
+                camilladsp_rust_notices_body=(
+                    "CamillaDSP Third-Party Rust Crate License Notices\n"
+                    "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY\n"
+                ),
+            )
+            with self.assertRaisesRegex(MODULE.ComplianceError, "contains no resolved third-party crate entries"):
                 MODULE.verify_package_tree(
                     root,
                     camilladsp_version=TEST_VERSION,
@@ -373,6 +463,7 @@ class PackageComplianceTests(unittest.TestCase):
         namcap_text = (REPO_ROOT / "packaging/arch/check-namcap.sh").read_text(encoding="utf-8")
 
         self.assertIn("arch=('x86_64')", pkgbuild_text)
+        self.assertIn("LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt RUST_CRATES.txt", pkgbuild_text)
         self.assertNotIn("aarch64", pkgbuild_text)
         self.assertNotIn("plasma-wayland-protocols", pkgbuild_text)
         self.assertIn("-DENABLE_NVOF_PLUGIN=ON", pkgbuild_text)

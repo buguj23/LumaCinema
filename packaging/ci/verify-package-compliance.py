@@ -4,6 +4,7 @@
 import argparse
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -16,6 +17,7 @@ DEFAULT_EXPECTED_LICENSE = (
 HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml")
 RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices"
+CAMILLADSP_RUST_NOTICES_HEADER = "CamillaDSP Third-Party Rust Crate License Notices"
 DEFAULT_RUST_NOTICES_PATHS = (
     Path("usr/share/licenses/lumacinema/third-party/RUST_CRATES.txt"),
     Path("usr/share/licenses/lumacinema/RUST_CRATES.txt"),
@@ -24,6 +26,7 @@ REQUIRED_CAMILLADSP_NOTICES = (
     "LICENSE_MPL2.0.txt",
     "LICENSE_GLPv3.txt",
     "SOURCE.txt",
+    "RUST_CRATES.txt",
 )
 DEFAULT_CAMILLADSP_BIN_PATHS = (
     Path("usr/libexec/lumacinema/luma-camilladsp"),
@@ -255,6 +258,40 @@ def verify_camilladsp_notices(
     if expected_version not in source_text:
         raise ComplianceError(
             f"{source_path} does not contain expected CamillaDSP version {expected_version!r}"
+        )
+    archive_match = re.search(
+        r"^Corresponding source archive:\s*(\S+\.tar\.(?:gz|xz|zst))\s*$",
+        source_text,
+        re.MULTILINE,
+    )
+    if not archive_match:
+        raise ComplianceError(
+            f"{source_path} is missing 'Corresponding source archive:' metadata"
+        )
+    sha_match = re.search(
+        r"^Corresponding source SHA-256:\s*([0-9a-fA-F]{64})\s*$",
+        source_text,
+        re.MULTILINE,
+    )
+    if not sha_match:
+        raise ComplianceError(
+            f"{source_path} is missing valid 64-hex 'Corresponding source SHA-256:' metadata"
+        )
+
+    cdsp_rust_notices_path = notice_dir / "RUST_CRATES.txt"
+    cdsp_rust_notices_text = cdsp_rust_notices_path.read_text(encoding="utf-8")
+    if not cdsp_rust_notices_text.startswith(CAMILLADSP_RUST_NOTICES_HEADER):
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} is missing expected CamillaDSP notice header "
+            f"{CAMILLADSP_RUST_NOTICES_HEADER!r}"
+        )
+    if "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY" not in cdsp_rust_notices_text:
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} is missing resolved crate inventory section"
+        )
+    if not re.search(r"^- [A-Za-z0-9_.-]+ [0-9][^\s]*$", cdsp_rust_notices_text, re.MULTILINE):
+        raise ComplianceError(
+            f"{cdsp_rust_notices_path} contains no resolved third-party crate entries"
         )
 
     return notice_dir
