@@ -2200,6 +2200,87 @@ async fn subtitles_rpc_config_and_download_guardrails_never_leak_secrets() {
     .await;
     assert_eq!(bad_ext["result"]["ok"], false);
 
+    // 4. OpenSubtitles SSRF download link must be rejected without writing any cache file
+    let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let canary_port = canary.local_addr().unwrap().port();
+    let canary_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let canary_hits_c = canary_hits.clone();
+    let canary_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = canary.accept().await {
+            canary_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = tokio::io::AsyncWriteExt::write_all(
+                &mut sock,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil",
+            )
+            .await;
+        }
+    });
+
+    let os_api = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let os_api_port = os_api.local_addr().unwrap().port();
+    let os_api_srv = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = os_api.accept().await {
+            let mut buf = [0u8; 4096];
+            let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+            let body = format!(
+                r#"{{"link":"http://127.0.0.1:{canary_port}/internal.srt","file_name":"internal.srt"}}"#
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = tokio::io::AsyncWriteExt::write_all(&mut sock, resp.as_bytes()).await;
+        }
+    });
+
+    db.set_setting(
+        crate::providers::subtitles::OPENSUBTITLES_BASE_URL_SETTING,
+        &format!("http://127.0.0.1:{os_api_port}"),
+    )
+    .unwrap();
+
+    let ssrf_dl = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "subtitles.download",
+            "params": {
+                "provider": "opensubtitles",
+                "subtitleId": "999",
+                "filename": "internal.srt",
+                "format": "srt"
+            }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(ssrf_dl["result"]["ok"], false);
+    let ssrf_err = ssrf_dl["result"]["error"].as_str().unwrap_or("");
+    assert!(
+        ssrf_err.contains("SSRF"),
+        "Expected SSRF error from subtitles.download, got: {ssrf_err}"
+    );
+    assert!(!ssrf_dl.to_string().contains(secret_key));
+    assert_eq!(
+        canary_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "Canary must receive 0 hits on rejected subtitles.download"
+    );
+    let sub_cache_dir = thumb_dir.join("subtitles");
+    let cached_entries = std::fs::read_dir(&sub_cache_dir)
+        .map(|it| it.count())
+        .unwrap_or(0);
+    assert_eq!(
+        cached_entries, 0,
+        "Rejected subtitles.download must not write any cache file"
+    );
+    os_api_srv.await.unwrap();
+    canary_srv.abort();
+
     let _ = std::fs::remove_dir_all(&base);
 }
 
