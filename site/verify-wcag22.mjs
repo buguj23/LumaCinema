@@ -47,7 +47,7 @@ const PAGES = [
   },
   {
     file: "compliance.html",
-    expectedScrollRegions: 1,
+    expectedScrollRegions: 3,
     expectedCopyButtons: 2,
     expectedIconCopyButtons: 2,
     expectedMobileLinks: 4,
@@ -126,6 +126,134 @@ function assert(condition, failures, message) {
   }
 }
 
+async function auditNonTextControlContrast(page, selector = "a, button") {
+  return page.evaluate((sel) => {
+    function parseRgba(str) {
+      if (!str) return null;
+      const match = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+      if (!match) return null;
+      return {
+        r: Number(match[1]),
+        g: Number(match[2]),
+        b: Number(match[3]),
+        a: match[4] === undefined ? 1 : Number(match[4]),
+      };
+    }
+
+    function compositeOver(fg, bg) {
+      const a = fg.a;
+      return {
+        r: fg.r * a + bg.r * (1 - a),
+        g: fg.g * a + bg.g * (1 - a),
+        b: fg.b * a + bg.b * (1 - a),
+        a: 1,
+      };
+    }
+
+    function relativeLuminance(rgb) {
+      const toLinear = (c) => {
+        const s = c / 255;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * toLinear(rgb.r) + 0.7152 * toLinear(rgb.g) + 0.0722 * toLinear(rgb.b);
+    }
+
+    function contrastRatio(c1, c2) {
+      const l1 = relativeLuminance(c1);
+      const l2 = relativeLuminance(c2);
+      const lighter = Math.max(l1, l2);
+      const darker = Math.min(l1, l2);
+      return (lighter + 0.05) / (darker + 0.05);
+    }
+
+    function getEffectiveBackground(startEl) {
+      const layers = [];
+      let cur = startEl;
+      while (cur && cur.nodeType === Node.ELEMENT_NODE) {
+        const parsed = parseRgba(getComputedStyle(cur).backgroundColor);
+        if (parsed && parsed.a > 0) {
+          layers.push(parsed);
+          if (parsed.a >= 0.999) break;
+        }
+        cur = cur.parentElement;
+      }
+      let color = { r: 9, g: 10, b: 12, a: 1 };
+      for (let i = layers.length - 1; i >= 0; i -= 1) {
+        color = compositeOver(layers[i], color);
+      }
+      return color;
+    }
+
+    function isVisibleElement(el) {
+      const style = getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) <= 0.01) {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return false;
+      }
+      if (el.closest("[hidden]")) {
+        return false;
+      }
+      return true;
+    }
+
+    const audited = [];
+    const violations = [];
+
+    document.querySelectorAll(sel).forEach((el) => {
+      if (!isVisibleElement(el)) return;
+      const style = getComputedStyle(el);
+      const borderWidth = parseFloat(style.borderTopWidth || "0");
+      const borderStyle = style.borderTopStyle;
+      const borderParsed = parseRgba(style.borderTopColor);
+      const hasVisibleBorder =
+        borderWidth > 0 &&
+        borderStyle &&
+        borderStyle !== "none" &&
+        borderStyle !== "hidden" &&
+        borderParsed &&
+        borderParsed.a > 0;
+
+      if (!hasVisibleBorder) return;
+
+      const parentBg = getEffectiveBackground(el.parentElement || document.documentElement);
+      const elBg = getEffectiveBackground(el);
+      const borderOverParent = compositeOver(borderParsed, parentBg);
+      const borderOverBg = compositeOver(borderParsed, elBg);
+
+      const borderToParent = Number(contrastRatio(borderOverParent, parentBg).toFixed(2));
+      const borderToBackground = Number(contrastRatio(borderOverBg, elBg).toFixed(2));
+      const backgroundToParent = Number(contrastRatio(elBg, parentBg).toFixed(2));
+
+      const fillPasses = backgroundToParent >= 3.0;
+      const borderPasses = borderToParent >= 3.0 && borderToBackground >= 3.0;
+
+      const label = (el.getAttribute("aria-label") || el.textContent || el.id || el.tagName)
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 48);
+      const record = {
+        tag: el.tagName.toLowerCase(),
+        id: el.id || "",
+        label,
+        borderColor: style.borderTopColor,
+        borderToParent,
+        borderToBackground,
+        backgroundToParent,
+        passed: fillPasses || borderPasses,
+      };
+      audited.push(record);
+      if (!record.passed) {
+        violations.push(record);
+      }
+    });
+
+    return { auditedCount: audited.length, audited, violations };
+  }, selector);
+}
+
 async function run() {
   const { screenshotsDir } = parseArgs(process.argv.slice(2));
   if (screenshotsDir) {
@@ -192,6 +320,19 @@ async function run() {
               `[${entry.file} @ ${vp.name}] axe violation (${v.impact}) ${v.id}: ${v.help} -> ${targets}`
             );
           }
+        }
+
+        // 2b. WCAG 2.2 SC 1.4.11 Non-text Contrast (>= 3.0:1 for visible bordered interactive controls)
+        const nonTextAudit = await auditNonTextControlContrast(page);
+        assert(
+          nonTextAudit.auditedCount >= 1,
+          failures,
+          `[${entry.file} @ ${vp.name}] Expected at least 1 visible bordered interactive control to audit for SC 1.4.11`
+        );
+        for (const v of nonTextAudit.violations) {
+          failures.push(
+            `[${entry.file} @ ${vp.name}] SC 1.4.11 non-text contrast failure on <${v.tag}${v.id ? "#" + v.id : ""}> "${v.label}" (border=${v.borderColor}, borderToParent=${v.borderToParent}:1, borderToBg=${v.borderToBackground}:1, bgToParent=${v.backgroundToParent}:1; requires >= 3.0:1)`
+          );
         }
 
         // 3. Zero backdrop-blur glass effects
@@ -352,6 +493,23 @@ async function run() {
           await page.screenshot({ path: path.join(screenshotsDir, `${stem}-320px.png`) });
         }
 
+        // Verify zero clipped truncate command blocks (code.truncate / pre.truncate with scrollWidth > clientWidth)
+        const clippedTruncateBlocks = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll("code.truncate, pre.truncate"))
+            .filter((el) => el.scrollWidth > el.clientWidth)
+            .map((el) => ({
+              tag: el.tagName,
+              text: (el.textContent || "").trim().slice(0, 80),
+              scrollWidth: el.scrollWidth,
+              clientWidth: el.clientWidth,
+            }));
+        });
+        assert(
+          clippedTruncateBlocks.length === 0,
+          failures,
+          `[${entry.file} @ ${vp.name}] Clipped truncate command block(s) detected: ${JSON.stringify(clippedTruncateBlocks)}`
+        );
+
         // Verify keyboard ArrowRight/ArrowLeft scrolling & :focus-visible on overflowing scroll regions at 390x844
         if (vp.name === "390x844") {
           const scrollLocators = page.locator(".overflow-x-auto");
@@ -423,6 +581,36 @@ async function run() {
       // Per-page structural & interactive checks (run once at 1280x800)
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(url, { waitUntil: "networkidle" });
+
+      // 4b. Verify outline-control & outline-variant tokens and decorative border preservation
+      const tokenCheck = await page.evaluate(() => {
+        const rootStyle = getComputedStyle(document.documentElement);
+        const topbar = document.querySelector(".bento-topbar");
+        const decorativeTile = document.querySelector(".bento-tile:not(a):not(button)");
+        return {
+          outlineControl: rootStyle.getPropertyValue("--outline-control").trim().toLowerCase(),
+          outlineVariant: rootStyle.getPropertyValue("--outline-variant").trim().toLowerCase(),
+          topbarBorder: topbar ? getComputedStyle(topbar).borderTopColor : null,
+          decorativeTileBorder: decorativeTile ? getComputedStyle(decorativeTile).borderTopColor : null,
+        };
+      });
+      assert(
+        tokenCheck.outlineControl === "#827868" && tokenCheck.outlineVariant === "#4e453a",
+        failures,
+        `[${entry.file}] Unexpected outline tokens: ${JSON.stringify(tokenCheck)}`
+      );
+      assert(
+        tokenCheck.topbarBorder === "rgb(78, 69, 58)",
+        failures,
+        `[${entry.file}] .bento-topbar should retain #4e453a (rgb(78, 69, 58)), got ${tokenCheck.topbarBorder}`
+      );
+      if (tokenCheck.decorativeTileBorder !== null) {
+        assert(
+          tokenCheck.decorativeTileBorder === "rgb(78, 69, 58)",
+          failures,
+          `[${entry.file}] Decorative .bento-tile should retain #4e453a (rgb(78, 69, 58)), got ${tokenCheck.decorativeTileBorder}`
+        );
+      }
 
       // 5. Skip link first-Tab visibility, Enter focus transfer to #main-content & next Tab into main
       const skipLink = page.locator('a.skip-link[href="#main-content"]');
@@ -882,6 +1070,31 @@ async function run() {
             failures,
             `[compliance.html] Filter "${step.filter}" #inventory-status mismatch: expected "${expectedStatus}", got "${statusText}"`
           );
+
+          // Verify inactive filter buttons restore border-outline-control and pass SC 1.4.11 contrast
+          const filterClasses = await filterBtns.evaluateAll((btns) =>
+            btns.map((b) => ({
+              filter: b.getAttribute("data-filter"),
+              pressed: b.getAttribute("aria-pressed"),
+              hasOutlineControl: b.classList.contains("border-outline-control"),
+              hasOutlineVariant: b.classList.contains("border-outline-variant"),
+            }))
+          );
+          for (const fc of filterClasses) {
+            if (fc.pressed === "false") {
+              assert(
+                fc.hasOutlineControl && !fc.hasOutlineVariant,
+                failures,
+                `[compliance.html] After clicking "${step.filter}", inactive filter "${fc.filter}" should use border-outline-control (not border-outline-variant): ${JSON.stringify(fc)}`
+              );
+            }
+          }
+          const toggledContrast = await auditNonTextControlContrast(page, ".filter-btn");
+          assert(
+            toggledContrast.auditedCount === 4 && toggledContrast.violations.length === 0,
+            failures,
+            `[compliance.html] After clicking "${step.filter}", .filter-btn SC 1.4.11 contrast check failed: ${JSON.stringify(toggledContrast.violations)}`
+          );
         }
 
         assert(
@@ -943,7 +1156,7 @@ async function run() {
       }
     }
 
-    assert(totalScrollRegions === 10, failures, `Expected 10 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
+    assert(totalScrollRegions === 12, failures, `Expected 12 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
     assert(totalCopyButtons === 10, failures, `Expected 10 total copy buttons across 4 pages, got ${totalCopyButtons}`);
     assert(totalIconCopyButtons === 8, failures, `Expected 8 total icon-only copy buttons across 4 pages, got ${totalIconCopyButtons}`);
   } finally {
@@ -960,7 +1173,7 @@ async function run() {
   }
 
   console.log(
-    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
+    `WCAG 2.2 verification PASSED: 4 pages x 3 viewports (320x568, 390x844, 1280x800), 0 axe-core violations, 0 SC 1.4.11 non-text contrast failures, 0 horizontal overflow, ${totalScrollRegions} focusable scroll regions, ${totalCopyButtons} 44px+ non-overlapping copy buttons.`
   );
 }
 
