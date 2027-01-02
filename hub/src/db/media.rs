@@ -1311,22 +1311,38 @@ impl LibraryDb {
         &self,
         deleted_paths: &HashSet<String>,
     ) -> rusqlite::Result<()> {
-        if deleted_paths.is_empty() {
+        let paths: Vec<&str> = deleted_paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| !p.is_empty())
+            .collect();
+        if paths.is_empty() {
             return Ok(());
         }
         let mut conn = self.lock_conn();
         let tx = conn.transaction()?;
-        {
-            let mut stmt_p = tx.prepare_cached(
-                "UPDATE media_items SET poster_path = '', enrichment_done = 0 WHERE poster_path = ?1",
+        // Chunked IN (...) keeps <=500-item batches safely below SQLITE_MAX_VARIABLE_NUMBER (999)
+        // while the `!= ''` predicates ensure SQLite selects the sparse partial path indexes.
+        for chunk in paths.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let poster_sql = format!(
+                "UPDATE media_items SET poster_path = '', enrichment_done = 0 \
+                 WHERE poster_path != '' AND poster_path IN ({placeholders})"
+            );
+            tx.execute(
+                &poster_sql,
+                rusqlite::params_from_iter(chunk.iter().copied()),
             )?;
-            let mut stmt_b = tx.prepare_cached(
-                "UPDATE media_items SET backdrop_path = '' WHERE backdrop_path = ?1",
+            let backdrop_sql = format!(
+                "UPDATE media_items SET backdrop_path = '' \
+                 WHERE backdrop_path != '' AND backdrop_path IN ({placeholders})"
+            );
+            tx.execute(
+                &backdrop_sql,
+                rusqlite::params_from_iter(chunk.iter().copied()),
             )?;
-            for p in deleted_paths {
-                let _ = stmt_p.execute(params![p]);
-                let _ = stmt_b.execute(params![p]);
-            }
         }
         tx.commit()?;
         Ok(())
@@ -1361,11 +1377,14 @@ impl LibraryDb {
         if clean.is_empty() {
             return Ok(());
         }
-        let conn = self.lock_conn();
-        conn.execute(
-            "DELETE FROM media_items WHERE path = ?1 OR backing_path = ?1",
+        let mut conn = self.lock_conn();
+        let tx = conn.transaction()?;
+        tx.execute("DELETE FROM media_items WHERE path = ?1", params![&clean])?;
+        tx.execute(
+            "DELETE FROM media_items WHERE backing_path = ?1 AND backing_path != ''",
             params![&clean],
         )?;
+        tx.commit()?;
         self.refresh_cached_item_count_with(&conn);
         Ok(())
     }
