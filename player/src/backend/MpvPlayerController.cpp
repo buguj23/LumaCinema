@@ -358,7 +358,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 m_hasVideoFrame = true;
                 emit videoFrameChanged();
             }
-            if (!m_firstFrameEmittedForLoad) {
+            if (!m_firstFrameEmittedForLoad && m_directLauncher->estimatedFrameNumber() > 0) {
                 m_firstFrameEmittedForLoad = true;
                 emit firstFrameRendered();
             }

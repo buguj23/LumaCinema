@@ -630,6 +630,15 @@ private:
     static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
+    void updateDerivedFrameNumber(QVariantMap &telemetry);
+    void resetFrameTracking() {
+        m_estimatedFrameNumber = 0;
+        m_droppedFrames = 0;
+        m_lastFps = 0.0;
+        m_lastFrameTimePos = -1.0;
+        m_lastObservedTimePos = -1.0;
+        m_hasVideoDims = false;
+    }
     void cleanupTempFiles();
 
     QProcess *m_proc = nullptr;
@@ -640,6 +649,10 @@ private:
     QString m_activeVideoOutput;
     uint64_t m_estimatedFrameNumber = 0;
     uint64_t m_droppedFrames = 0;
+    double m_lastFps = 0.0;
+    double m_lastFrameTimePos = -1.0;
+    double m_lastObservedTimePos = -1.0;
+    bool m_hasVideoDims = false;
     double m_lastSyncedPos = -1.0;
     uint64_t m_launchGen = 0;
     DirectEmbedMode m_embedMode = DirectEmbedMode::ExternalWindow;

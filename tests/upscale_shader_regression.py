@@ -438,6 +438,10 @@ def run_upscale_shader_regression(
     env["LUMA_ENABLE_VERIFY"] = "1"
     env["LUMA_VERIFY_OUT_DIR"] = str(captures_dir)
     env["LUMA_MPV_LOG"] = "1"
+    # This pixel-regression gate explicitly validates embedded MPV_RENDER_API_TYPE_OPENGL
+    # neural shaders via QQuickWindow::grabWindow() (out-of-process Wayland subsurfaces
+    # composite below Qt's window and are not captured by grabWindow()).
+    env["LUMA_DIRECT_EMBED_MODE"] = "embedded"
 
     sock_tmp = Path(tempfile.mkdtemp(prefix="luma_upscale_sock_"))
     verify_sock = sock_tmp / "verify.sock"
