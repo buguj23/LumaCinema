@@ -41,18 +41,21 @@ jobs:
     needs: [verify-release-parity]
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Install companion runtime dependencies (including cache hits)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2t64 libpipewire-0.3-0
-      - name: Cache built luma-camilladsp binary
+      - name: Cache built luma-camilladsp binary and corresponding source archive
         id: cdsp-cache
         uses: actions/cache@v4
         with:
-          path: /tmp/camilladsp-dist
-          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v3
-      - name: Compile CamillaDSP if cache miss
+          path: |
+            /tmp/camilladsp-dist
+            /tmp/camilladsp-source-archive
+          key: camilladsp-x86_64-ubuntu2404-${{ env.CAMILLADSP_TAG }}-${{ env.CAMILLADSP_COMMIT }}-pipewire-alsa-v4
+      - name: Compile CamillaDSP, generate crate notices, and archive vendored source if cache miss
         if: steps.cdsp-cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
@@ -65,15 +68,38 @@ jobs:
             echo "[ERROR] CamillaDSP tag ${CAMILLADSP_TAG} resolved to ${ACTUAL_COMMIT}, expected pinned ${CAMILLADSP_COMMIT}" >&2
             exit 1
           fi
+          if ! cmp -s packaging/ci/camilladsp-Cargo.lock /tmp/camilladsp-src/Cargo.lock; then
+            echo "[ERROR] Cloned CamillaDSP Cargo.lock differs from committed packaging/ci/camilladsp-Cargo.lock" >&2
+            exit 1
+          fi
           cargo build --manifest-path /tmp/camilladsp-src/Cargo.toml \
-            --release --features pipewire-backend
-          mkdir -p /tmp/camilladsp-dist
+            --locked --release --features pipewire-backend
+          mkdir -p /tmp/camilladsp-dist /tmp/camilladsp-source-archive
           install -Dm0755 /tmp/camilladsp-src/target/release/camilladsp \
             /tmp/camilladsp-dist/luma-camilladsp
           for lic in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt; do
             test -s "/tmp/camilladsp-src/${lic}"
             install -m0644 "/tmp/camilladsp-src/${lic}" "/tmp/camilladsp-dist/${lic}"
           done
+          python3 packaging/ci/generate-rust-notices.py \
+            --component "luma-camilladsp:/tmp/camilladsp-src/Cargo.toml" \
+            --header "CamillaDSP Third-Party Rust Crate License Notices" \
+            --source-label "HEnquist/camilladsp ${CAMILLADSP_TAG} (${CAMILLADSP_COMMIT})" \
+            --output /tmp/camilladsp-dist/RUST_CRATES.txt
+          (
+            cd /tmp/camilladsp-src
+            mkdir -p .cargo
+            cargo vendor --locked vendor > .cargo/config.toml
+          )
+          python3 packaging/ci/archive-camilladsp-source.py \
+            --src-dir /tmp/camilladsp-src \
+            --output-dir /tmp/camilladsp-source-archive \
+            --tag "${CAMILLADSP_TAG}" \
+            --commit "${CAMILLADSP_COMMIT}" \
+            --reported-version "${CAMILLADSP_REPORTED_VERSION}" \
+            --json-output /tmp/camilladsp-source-archive/archive-meta.json
+          ARCHIVE_NAME="$(python3 -c 'import json; print(json.load(open("/tmp/camilladsp-source-archive/archive-meta.json"))["archive_name"])')"
+          ARCHIVE_SHA256="$(python3 -c 'import json; print(json.load(open("/tmp/camilladsp-source-archive/archive-meta.json"))["sha256"])')"
           REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
           grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
           cat > /tmp/camilladsp-dist/SOURCE.txt <<EOF
@@ -82,20 +108,30 @@ jobs:
           Upstream git tag:    ${CAMILLADSP_TAG}
           Pinned commit SHA:   ${CAMILLADSP_COMMIT}
           Source tree URL:     https://github.com/HEnquist/camilladsp/tree/${CAMILLADSP_COMMIT}
+          Corresponding source archive: ${ARCHIVE_NAME}
+          Corresponding source SHA-256: ${ARCHIVE_SHA256}
           Reported --version:  ${REPORTED_VER}
           Version note:        Upstream tag ${CAMILLADSP_TAG} at commit ${CAMILLADSP_COMMIT} reports pre-release version ${CAMILLADSP_REPORTED_VERSION} and is documented honestly as such (not advertised as a certified final 4.1.0 release).
-          Cargo build command: cargo build --release --features pipewire-backend
+          Cargo build command: cargo build --locked --release --features pipewire-backend
           Enabled backends:    PipeWire (capture/playback), ALSA (capture/playback), WebSocket control
-          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt and LICENSE_GLPv3.txt)
+          Licenses:            Upstream MPL-2.0 and feature-scoped GPL-3.0 (see accompanying LICENSE_MPL2.0.txt, LICENSE_GLPv3.txt, and RUST_CRATES.txt)
           EOF
-      - name: Verify CamillaDSP companion & mandatory license/source notices
+      - name: Verify CamillaDSP companion, crate notices & corresponding source archive
         run: |
           test -x /tmp/camilladsp-dist/luma-camilladsp
-          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+          for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt RUST_CRATES.txt; do
             test -s "/tmp/camilladsp-dist/${notice}"
           done
           grep -Fq "${CAMILLADSP_COMMIT}" /tmp/camilladsp-dist/SOURCE.txt
           grep -Fq "${CAMILLADSP_REPORTED_VERSION}" /tmp/camilladsp-dist/SOURCE.txt
+          grep -Fq "CamillaDSP Third-Party Rust Crate License Notices" /tmp/camilladsp-dist/RUST_CRATES.txt
+          grep -Fq "SECTION 1: RESOLVED THIRD-PARTY CRATE INVENTORY" /tmp/camilladsp-dist/RUST_CRATES.txt
+          ARCHIVE_NAME="$(awk -F': ' '/^Corresponding source archive:/ { print $2 }' /tmp/camilladsp-dist/SOURCE.txt)"
+          ARCHIVE_SHA256="$(awk -F': ' '/^Corresponding source SHA-256:/ { print $2 }' /tmp/camilladsp-dist/SOURCE.txt)"
+          test -n "${ARCHIVE_NAME}"
+          test -n "${ARCHIVE_SHA256}"
+          test -s "/tmp/camilladsp-source-archive/${ARCHIVE_NAME}"
+          printf '%s  %s\n' "${ARCHIVE_SHA256}" "/tmp/camilladsp-source-archive/${ARCHIVE_NAME}" | sha256sum -c -
           REPORTED_VER="$(/tmp/camilladsp-dist/luma-camilladsp --version)"
           grep -Fq "${CAMILLADSP_REPORTED_VERSION}" <<< "${REPORTED_VER}"
           /tmp/camilladsp-dist/luma-camilladsp --help > /tmp/camilladsp-help.txt
@@ -110,6 +146,13 @@ jobs:
           path: /tmp/camilladsp-dist/
           if-no-files-found: error
           retention-days: 7
+      - name: Upload CamillaDSP corresponding source archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-camilladsp-source-x86_64
+          path: /tmp/camilladsp-source-archive/camilladsp-*-vendored-src.tar.gz
+          if-no-files-found: error
+          retention-days: 14
 
   release-flatpak-x86_64:
     name: Flatpak Bundle (x86_64)
@@ -277,7 +320,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release, Checksums & Provenance (x86_64)
-    needs: [verify-release-parity, release-flatpak-x86_64, release-arch-x86_64, verify-nixos-x86_64]
+    needs: [verify-release-parity, build-camilladsp, release-flatpak-x86_64, release-arch-x86_64, verify-nixos-x86_64]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -287,13 +330,13 @@ jobs:
       - name: Download x86_64 release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: release-{flatpak,arch}-x86_64
+          pattern: release-{flatpak,arch,camilladsp-source}-x86_64
           path: release-assets
           merge-multiple: true
       - name: Generate and verify SHA256SUMS
         working-directory: release-assets
         run: |
-          sha256sum -- LumaCinema-x86_64.flatpak flatpak-build-revisions.txt *.pkg.tar.zst > SHA256SUMS
+          sha256sum -- LumaCinema-x86_64.flatpak flatpak-build-revisions.txt *.pkg.tar.zst camilladsp-*-vendored-src.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v2
