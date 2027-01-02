@@ -466,24 +466,6 @@ impl LibraryDb {
         self.cached_item_count.load(Ordering::Relaxed).max(0)
     }
 
-    pub fn library_stats(&self) -> serde_json::Value {
-        let conn = self.lock_reader();
-        let q_cnt =
-            |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0) };
-        serde_json::json!({
-            "itemCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__'"),
-            "uhdHdrCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__' AND is_uhd_hdr = 1"),
-            "favoritesCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE is_favorite = 1"),
-            "watchedCount": q_cnt("SELECT COUNT(*) FROM media_items WHERE folder_root != '__remote__' AND is_watched = 1"),
-            "ticketsCount": q_cnt("SELECT COUNT(*) FROM tickets"),
-            "scrapbookCount": q_cnt("SELECT COUNT(*) FROM scrapbook_frames"),
-            "iptvChannelCount": q_cnt("SELECT COUNT(*) FROM iptv_channels"),
-            "foldersCount": q_cnt("SELECT COUNT(*) FROM folder_bookmarks"),
-            "subtitleCueCount": q_cnt("SELECT COUNT(*) FROM subtitle_cues"),
-            "remoteSourcesCount": q_cnt("SELECT COUNT(*) FROM remote_sources"),
-        })
-    }
-
     // Folder bookmarks
     pub fn add_folder_bookmark(&self, name: &str, path: &str) -> rusqlite::Result<()> {
         let norm = path.trim().trim_end_matches('/');
@@ -730,21 +712,25 @@ impl LibraryDb {
         let orphan = if affected > 0
             && let Some(sp) = still
         {
-            let refs_tickets: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM tickets WHERE still_path = ?1",
+            let has_ticket_ref = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE still_path = ?1 AND still_path != '')",
+                params![&sp],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            let has_poster_ref = !has_ticket_ref
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = ?1 AND poster_path != '')",
                     params![&sp],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let refs_media: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM media_items WHERE poster_path = ?1 OR backdrop_path = ?1",
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+            let has_backdrop_ref = !has_ticket_ref
+                && !has_poster_ref
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_items WHERE backdrop_path = ?1 AND backdrop_path != '')",
                     params![&sp],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if refs_tickets == 0 && refs_media == 0 {
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+            if !has_ticket_ref && !has_poster_ref && !has_backdrop_ref {
                 Some(sp)
             } else {
                 None
@@ -845,13 +831,6 @@ impl LibraryDb {
             note: req.note.to_string(),
             created_at,
         })
-    }
-
-    pub fn list_scrapbook_frames(
-        &self,
-        media_path_filter: Option<&str>,
-    ) -> rusqlite::Result<Vec<ScrapbookFrame>> {
-        self.list_scrapbook_frames_paged(media_path_filter, 1000, 0)
     }
 
     pub fn list_scrapbook_frames_paged(

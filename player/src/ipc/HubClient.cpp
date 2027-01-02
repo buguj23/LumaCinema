@@ -785,7 +785,7 @@ void HubClient::sendPing(bool isWatchdog) {
 
 void HubClient::refreshAll() {
     // Startup lazy loading (P1-11): fetch only what the initial home view needs.
-    // Favorites, scrapbook, remote sources, IPTV, MCP info, cache stats, and folder
+    // Favorites, scrapbook, remote sources, IPTV, cache stats, and folder
     // browser load on demand when the user navigates to those routes via syncRouteData().
     refreshSettings();
     refreshCurrentLibrary();

@@ -1,4 +1,6 @@
+#include "app/StartupBootstrap.hpp"
 #include "core/AppFonts.hpp"
+#include "gpu/VulkanWsiProbe.hpp"
 
 #include <QDir>
 #include <QElapsedTimer>
@@ -106,6 +108,164 @@ void testSingleFontScanMatchesDirectLookups() {
     luma::AppFonts appFonts(fonts);
     expect(appFonts.sans() == sansDirect && appFonts.mono() == monoDirect,
            "AppFonts singleton exposes identical sans and mono properties");
+}
+
+void testVulkanWsiSelectionOrderShortCircuitAndIdentity() {
+    auto makeCandidate = [](uint32_t idx,
+                            const QString &name,
+                            VkPhysicalDeviceType type,
+                            uint32_t vendorId,
+                            uint32_t deviceId,
+                            uint8_t uuidTag) {
+        luma::VulkanWsiDeviceCandidate c;
+        c.physicalDeviceIndex = idx;
+        c.vendorId = vendorId;
+        c.deviceId = deviceId;
+        c.deviceUuid = QByteArray(VK_UUID_SIZE, static_cast<char>(uuidTag));
+        c.deviceName = name;
+        c.deviceType = type;
+        c.hasSwapchainExtension = true;
+        c.hasExternalMemoryFd = true;
+        c.hasGraphicsQueue = true;
+        c.hasPresentQueue = true;
+        c.surfaceCapabilitiesValid = true;
+        c.minImageCount = 2;
+        c.maxImageCount = 8;
+        c.maxImageExtentWidth = 4096;
+        c.maxImageExtentHeight = 4096;
+        c.supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        c.surfaceFormatCount = 4;
+        c.presentModeCount = 2;
+        c.interopExtensions = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
+        return c;
+    };
+
+    // 1. Candidate ordering prioritizes integrated GPU ahead of discrete GPU (even when dGPU is index 0),
+    //    and preserves original enumeration order within the same device type tier.
+    {
+        const auto dgpu0 = makeCandidate(0, QStringLiteral("NVIDIA RTX 4060 Laptop"),
+                                         VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0x10DEu, 0x28E0u, 0x11);
+        const auto cpu1 = makeCandidate(1, QStringLiteral("llvmpipe"),
+                                        VK_PHYSICAL_DEVICE_TYPE_CPU, 0x10005u, 0x0000u, 0x22);
+        const auto igpu2 = makeCandidate(2, QStringLiteral("Intel Iris Xe"),
+                                         VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 0x8086u, 0x46A6u, 0x33);
+        const auto igpu3 = makeCandidate(3, QStringLiteral("AMD Radeon 780M"),
+                                         VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 0x1002u, 0x15BFu, 0x44);
+
+        const std::vector<size_t> order = luma::orderVulkanWsiCandidateIndices({dgpu0, cpu1, igpu2, igpu3});
+        expect(order.size() == 4 && order[0] == 2 && order[1] == 3 && order[2] == 0 && order[3] == 1,
+               "orderVulkanWsiCandidateIndices prioritizes iGPU before dGPU before CPU and preserves tie order");
+
+        const auto eval = luma::evaluateVulkanWsiCandidates({dgpu0, igpu2}, false);
+        expect(eval.usable
+                   && eval.selectedDeviceName == QStringLiteral("Intel Iris Xe")
+                   && eval.selectedPhysicalDeviceIndex == 2u
+                   && eval.selectedVendorId == 0x8086u
+                   && eval.selectedDeviceId == 0x46A6u
+                   && eval.selectedDeviceUuid == igpu2.deviceUuid,
+               "evaluateVulkanWsiCandidates selects iGPU over dGPU and propagates full device identity");
+    }
+
+    // 2. Short-circuit swapchain smoke check stops on first working iGPU without waking sleeping dGPU.
+    {
+        const auto dgpu0 = makeCandidate(0, QStringLiteral("NVIDIA RTX 4060 Laptop"),
+                                         VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0x10DEu, 0x28E0u, 0x51);
+        const auto igpu1 = makeCandidate(1, QStringLiteral("Intel Arc Graphics"),
+                                         VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 0x8086u, 0x7D55u, 0x52);
+
+        std::vector<uint32_t> probedIndices;
+        const auto eval = luma::evaluateVulkanWsiWithSwapchainProbe(
+            {dgpu0, igpu1},
+            false,
+            [&probedIndices](luma::VulkanWsiDeviceCandidate &cand) {
+                probedIndices.push_back(cand.physicalDeviceIndex);
+                cand.swapchainCreateResult = VK_SUCCESS;
+                cand.swapchainCreationSucceeded = true;
+                return true;
+            });
+
+        expect(probedIndices.size() == 1 && probedIndices[0] == 1u,
+               "Swapchain smoke check probes iGPU first and short-circuits without waking dGPU");
+        expect(eval.usable
+                   && eval.selectedPhysicalDeviceIndex == 1u
+                   && eval.selectedVendorId == 0x8086u
+                   && eval.selectedDeviceId == 0x7D55u
+                   && eval.selectedDeviceUuid == igpu1.deviceUuid
+                   && eval.selectedDeviceName == QStringLiteral("Intel Arc Graphics"),
+               "Short-circuited WSI evaluation propagates verified iGPU identity");
+    }
+
+    // 3. When iGPU fails swapchain creation, probe advances to first working dGPU and short-circuits
+    //    before any remaining lower-priority GPUs; verified identity propagates into RhiBootstrapPlan.
+    {
+        const auto igpu0 = makeCandidate(0, QStringLiteral("Intel UHD Broken"),
+                                         VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU, 0x8086u, 0xA780u, 0x61);
+        auto dgpu1 = makeCandidate(1, QStringLiteral("NVIDIA RTX 4070 Laptop"),
+                                   VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0x10DEu, 0x2860u, 0x62);
+        dgpu1.interopExtensions = {"VK_KHR_external_memory_fd", "VK_KHR_external_semaphore_fd"};
+        const auto dgpu2 = makeCandidate(2, QStringLiteral("AMD Radeon RX 7700S"),
+                                         VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU, 0x1002u, 0x7480u, 0x63);
+
+        std::vector<uint32_t> probedIndices;
+        const auto eval = luma::evaluateVulkanWsiWithSwapchainProbe(
+            {igpu0, dgpu1, dgpu2},
+            false,
+            [&probedIndices](luma::VulkanWsiDeviceCandidate &cand) {
+                probedIndices.push_back(cand.physicalDeviceIndex);
+                if (cand.physicalDeviceIndex == 0u) {
+                    cand.swapchainCreateResult = -1;
+                    cand.swapchainCreationSucceeded = false;
+                    return false;
+                }
+                cand.swapchainCreateResult = VK_SUCCESS;
+                cand.swapchainCreationSucceeded = true;
+                return true;
+            });
+
+        expect(probedIndices.size() == 2 && probedIndices[0] == 0u && probedIndices[1] == 1u,
+               "Swapchain smoke check falls back from failing iGPU to first working dGPU and short-circuits remaining GPUs");
+
+        luma::RhiBootstrapPlan plan;
+        plan.choice = luma::RhiChoice::Vulkan;
+        luma::applyVulkanWsiEvaluationToPlan(plan, eval);
+        expect(plan.choice == luma::RhiChoice::Vulkan
+                   && plan.vkProbe.anyPhysicalDevice
+                   && plan.vkProbe.hardwareExternalMem
+                   && plan.vkProbe.selectedPhysicalDeviceIndex == 1u
+                   && plan.vkProbe.selectedVendorId == 0x10DEu
+                   && plan.vkProbe.selectedDeviceId == 0x2860u
+                   && plan.vkProbe.selectedDeviceUuid == dgpu1.deviceUuid
+                   && plan.vkProbe.selectedDeviceName == QStringLiteral("NVIDIA RTX 4070 Laptop")
+                   && plan.vkProbe.candidateInteropExtensions == dgpu1.interopExtensions,
+               "applyVulkanWsiEvaluationToPlan propagates verified device identity and extensions into RhiBootstrapPlan");
+    }
+
+    // 4. Failed WSI evaluation transitions RhiBootstrapPlan cleanly to OpenGL with cleared device identity.
+    {
+        luma::VulkanWsiEvaluation failedEval;
+        failedEval.usable = false;
+        failedEval.reason = QStringLiteral("Vulkan WSI validation failed: synthetic failure");
+
+        luma::RhiBootstrapPlan plan;
+        plan.choice = luma::RhiChoice::Vulkan;
+        plan.vkProbe.selectedPhysicalDeviceIndex = 1u;
+        plan.vkProbe.selectedVendorId = 0x10DEu;
+        plan.vkProbe.selectedDeviceId = 0x2860u;
+        plan.vkProbe.selectedDeviceUuid = QByteArray(VK_UUID_SIZE, '\x77');
+        plan.vkProbe.selectedDeviceName = QStringLiteral("Stale GPU");
+        luma::applyVulkanWsiEvaluationToPlan(plan, failedEval);
+
+        expect(plan.choice == luma::RhiChoice::OpenGL
+                   && plan.fallbackReason == failedEval.reason
+                   && plan.vkProbe.selectedPhysicalDeviceIndex == UINT32_MAX
+                   && plan.vkProbe.selectedVendorId == 0u
+                   && plan.vkProbe.selectedDeviceId == 0u
+                   && plan.vkProbe.selectedDeviceUuid.isEmpty()
+                   && plan.vkProbe.selectedDeviceName.isEmpty()
+                   && plan.vkProbe.instance == VK_NULL_HANDLE
+                   && plan.probeVulkanInstance == nullptr,
+               "applyVulkanWsiEvaluationToPlan falls back to OpenGL and clears device identity and probe instances");
+    }
 }
 
 bool writeFakeHubScript(const QString &scriptPath, const QString &markerPath) {
@@ -455,6 +615,39 @@ void testSelfTestDeferredProbes(const QString &playerBin) {
             }
         }
     }
+
+    // 3. Auto-Vulkan on headless/offscreen QPA skips WSI probing and falls back cleanly to OpenGL.
+    {
+        QProcessEnvironment autoEnv = makeEnv();
+        autoEnv.remove(QStringLiteral("QSG_RHI_BACKEND"));
+        autoEnv.remove(QStringLiteral("LUMA_RHI_BACKEND"));
+        autoEnv.remove(QStringLiteral("QT_QUICK_BACKEND"));
+
+        QProcess proc;
+        proc.setProgram(playerBin);
+        proc.setArguments({
+            QStringLiteral("--self-test"),
+            QStringLiteral("--self-test-profile"), QStringLiteral("probe-only"),
+            QStringLiteral("--self-test-duration-ms"), QStringLiteral("200"),
+            QStringLiteral("--dump-pipeline-json"), QStringLiteral("-"),
+        });
+        proc.setProcessEnvironment(autoEnv);
+        proc.start();
+        const bool finished = proc.waitForFinished(15000);
+        expect(finished && proc.exitStatus() == QProcess::NormalExit && proc.exitCode() == 0,
+               "headless auto-Vulkan probe-only self-test exits cleanly with code 0");
+
+        QJsonParseError parseErr{};
+        const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput(), &parseErr);
+        expect(parseErr.error == QJsonParseError::NoError && doc.isObject(),
+               "headless auto-Vulkan self-test produces valid diagnostics JSON");
+        if (doc.isObject()) {
+            const QJsonObject gpu = doc.object().value(QStringLiteral("gpu")).toObject();
+            expect(gpu.value(QStringLiteral("rhiBackend")).toString() == QStringLiteral("opengl")
+                       && gpu.value(QStringLiteral("rhiFallbackReason")).toString().contains(QStringLiteral("offscreen")),
+                   "headless auto-Vulkan falls back cleanly to OpenGL with offscreen fallback reason");
+        }
+    }
 }
 
 } // namespace
@@ -462,6 +655,7 @@ void testSelfTestDeferredProbes(const QString &playerBin) {
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
     testSingleFontScanMatchesDirectLookups();
+    testVulkanWsiSelectionOrderShortCircuitAndIdentity();
     if (argc > 1) {
         const QString playerBin = QString::fromLocal8Bit(argv[1]);
         testPlayerStartupHubAutostart(playerBin);

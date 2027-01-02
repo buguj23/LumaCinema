@@ -539,6 +539,36 @@ void runWaylandSubsurfaceMpvHostTests(int &g_passed, int &g_failed) {
         expect(host.stats().presentedFrames >= 2,
                "WaylandSubsurfaceMpvHost tracks committed frames in SurfaceHostStats");
 
+        // Duplicate geometry calls with identical clamped rect and effective DPR must be a no-op
+        int dupStatsSignals = 0;
+        const QMetaObject::Connection statsConn = QObject::connect(
+            &host, &WaylandSubsurfaceMpvHost::statsChanged, &host, [&]() { ++dupStatsSignals; });
+        const uint32_t serialBeforeDup = host.lastSentConfigureSerial();
+        const int configuresBeforeDup = clientState.configureCount.load();
+        host.setViewportGeometry(QRectF(0, 0, 1920, 1080), 1.5);
+        host.setViewportGeometry(QRectF(0, 0, 1920, 1080), 1.5);
+        host.setViewportGeometry(QRectF(0, 0, 1920, 1080), 0.0);
+        host.setViewportGeometry(QRectF(0, 0, 1920, 1080), -2.0);
+        expect(!host.isSyncResizeActive(),
+               "Duplicate setViewportGeometry calls leave isSyncResizeActive false");
+        expect(dupStatsSignals == 0,
+               "Duplicate setViewportGeometry calls emit zero extra statsChanged signals");
+        expect(host.lastSentConfigureSerial() == serialBeforeDup,
+               "Duplicate setViewportGeometry calls do not send extra xdg_toplevel configures");
+        // Verify clamped sub-1.0 dimensions also deduplicate
+        host.setViewportGeometry(QRectF(5.0, 6.0, 0.0, 0.25), 1.5);
+        expect(host.isSyncResizeActive() && dupStatsSignals == 1,
+               "Changed geometry enters sync resize and emits statsChanged once");
+        expect(pumpUntil([&]() { return !host.isSyncResizeActive(); }),
+               "Clamped geometry resize settles cleanly");
+        const int statsBeforeClampedDup = dupStatsSignals;
+        host.setViewportGeometry(QRectF(5.0, 6.0, 0.5, 0.75), 1.5);
+        expect(!host.isSyncResizeActive() && dupStatsSignals == statsBeforeClampedDup,
+               "Identical clamped logical rect (sub-1.0) is treated as a no-op");
+        expect(clientState.configureCount.load() >= configuresBeforeDup + 1,
+               "Only changed geometry triggered an xdg_toplevel configure");
+        QObject::disconnect(statsConn);
+
         clientState.shouldDisconnect.store(true);
         clientThread.join();
 

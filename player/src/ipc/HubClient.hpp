@@ -133,7 +133,6 @@ class HubClient : public QObject {
     Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
     Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
-    Q_PROPERTY(QVariantMap mcpInfo READ mcpInfo NOTIFY mcpInfoChanged)
     Q_PROPERTY(int pendingThumbs READ pendingThumbs NOTIFY thumbStatusChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     Q_PROPERTY(bool generatingTicket READ generatingTicket NOTIFY ticketGenerationChanged)
@@ -211,7 +210,6 @@ public:
     QString browseParent() const { return m_browseParent; }
     QVariantList browseEntries() const { return m_browseEntries; }
     QVariantMap settings() const { return m_settings; }
-    QVariantMap mcpInfo() const { return m_mcpInfo; }
     int pendingThumbs() const { return m_pendingThumbs; }
     bool scanning() const { return m_scanning; }
     bool generatingTicket() const { return m_generatingTicket; }
@@ -341,7 +339,6 @@ public:
     Q_INVOKABLE void applyPlaybackProfile(const QString &profile);
     Q_INVOKABLE void resetSettings();
     Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
-    Q_INVOKABLE void refreshMcpInfo();
     Q_INVOKABLE void requestFramePreview(const QString &path, double timestampSec);
 
 signals:
@@ -389,7 +386,6 @@ signals:
     void settingsChanged();
     void settingsLoaded();
     void settingUpdated(const QString &key, const QString &value);
-    void mcpInfoChanged();
     void thumbStatusChanged();
     void scanningChanged();
     void ticketGenerationChanged();
@@ -574,7 +570,6 @@ private:
     QString m_browseParent;
     QVariantList m_browseEntries;
     QVariantMap m_settings;
-    QVariantMap m_mcpInfo;
 
     std::atomic<int> m_nextId{1};
     LatestRequest m_libRequest;
@@ -586,7 +581,6 @@ private:
     LatestRequest m_sourcesRequest;
     LatestRequest m_settingsRequest;
     LatestRequest m_scrapbookRequest;
-    LatestRequest m_mcpInfoRequest;
     LatestRequest m_cacheStatsRequest;
     LatestRequest m_resolveRequest;
     LatestRequest m_resolveStreamRequest;
