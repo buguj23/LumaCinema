@@ -816,7 +816,12 @@ void MpvPlayerController::seekAbsolute(double seconds) {
         clamped = std::min(clamped, std::max(0.0, m_duration - 0.05));
     }
     const double mpvTarget = bounded ? (clipStart + clamped) : clamped;
+    const bool wasEof = m_eofReached;
     m_eofReached = false;
+    m_eofReported = false;
+    if (wasEof) {
+        emit playbackStateChanged();
+    }
     if (nativePlaybackSelected() || nativeTransitionPending()) {
         m_position = m_seekTarget = clamped;
         m_seekPending = true;
@@ -857,7 +862,12 @@ void MpvPlayerController::seekRelative(double deltaSeconds) {
                                   : QStringLiteral("后退 %1 秒").arg(static_cast<int>(std::round(-deltaSeconds))));
         return;
     }
+    const bool wasEof = m_eofReached;
     m_eofReached = false;
+    m_eofReported = false;
+    if (wasEof) {
+        emit playbackStateChanged();
+    }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     if (!tx->isIpcTransport()) {

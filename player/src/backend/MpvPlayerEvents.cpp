@@ -1308,7 +1308,9 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.shaderExtensionId = m_selectedShaderExtension;
     rep.video.hdrFormat = m_hdrFormatTag;
     rep.video.decodedFrames = decodedFrameCount();
-    rep.video.renderedFrames = hs.presentedFrames;
+    rep.video.renderedFrames = (m_directHdrActive && m_directLauncher)
+                                   ? m_directLauncher->estimatedFrameNumber()
+                                   : hs.presentedFrames;
     rep.video.reusedRenderFrames = hs.reusedRenderFrames;
     rep.video.renderFailures = hs.renderFailures;
     rep.video.lastRenderError = hs.lastRenderError;
