@@ -1169,8 +1169,8 @@ Window {
                     onPlayChannel: function(url, name, userAgent, referrer) {
                         var chPaths = [], chTitles = [], startIdx = 0
                         var ua = userAgent || "", ref = referrer || ""
-                        for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                            let ch = Hub.iptvChannels[i]
+                        for (let i = 0; i < Hub.iptvModel.count; ++i) {
+                            let ch = Hub.iptvModel.itemAt(i)
                             chPaths.push(ch.url)
                             chTitles.push(ch.name)
                             if (ch.url === url) {
@@ -1265,8 +1265,8 @@ Window {
                 onQuickPlayChannel: function(ch) {
                     if (!ch || !ch.url) return
                     var chPaths = [], chTitles = [], startIdx = 0
-                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                        let c = Hub.iptvChannels[i]
+                    for (let i = 0; i < Hub.iptvModel.count; ++i) {
+                        let c = Hub.iptvModel.itemAt(i)
                         chPaths.push(c.url)
                         chTitles.push(c.name)
                         if (c.url === ch.url) startIdx = i

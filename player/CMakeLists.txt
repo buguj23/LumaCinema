@@ -231,6 +231,8 @@ add_library(luma-core STATIC
     src/sync/CacheBudgetPolicy.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
+    src/core/IptvChannelModel.hpp
+    src/core/IptvChannelModel.cpp
     src/core/MediaHelpers.hpp
     src/core/MediaLibraryModel.hpp
     src/core/MediaLibraryModel.cpp

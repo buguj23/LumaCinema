@@ -71,6 +71,7 @@ Item {
     property string nextEpDismissedForPath: ""
     property real watchedSeconds: 0.0
     property string watchedPath: ""
+    property double watchSegmentStartMs: -1
     property int pausedClockTick: 0
     property string activeAspectGuide: "off"
     readonly property bool midnightMode: !!(PipeWire && PipeWire.nightModeEnabled)
@@ -149,17 +150,45 @@ Item {
         return parts.join(" · ")
     }
 
-    Timer {
-        id: watchAccumulator
-        interval: 1000
-        repeat: true
-        running: Player.hasMedia && !Player.paused && !Player.eofReached && !Player.isLiveStream
-        onTriggered: {
-            if (Player.currentPath === playerRoot.watchedPath) {
-                playerRoot.watchedSeconds += 1.0
-            }
+    function flushWatchSegment(nowMs) {
+        if (playerRoot.watchSegmentStartMs >= 0) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            playerRoot.watchedSeconds += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+            playerRoot.watchSegmentStartMs = -1
         }
     }
+
+    function syncWatchTracking(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            playerRoot.watchSegmentStartMs = -1
+            playerRoot.watchedPath = Player.currentPath
+            playerRoot.watchedSeconds = 0.0
+        }
+        var active = Player.hasMedia && !Player.paused && !Player.eofReached
+                     && !Player.isLiveStream && Player.currentPath.length > 0
+        if (active) {
+            if (playerRoot.watchSegmentStartMs < 0) {
+                playerRoot.watchSegmentStartMs = (nowMs !== undefined) ? nowMs : Date.now()
+            }
+        } else {
+            playerRoot.flushWatchSegment(nowMs)
+        }
+    }
+
+    function currentWatchedSeconds(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            return 0.0
+        }
+        var total = playerRoot.watchedSeconds
+        if (playerRoot.watchSegmentStartMs >= 0 && Player.hasMedia && !Player.paused
+            && !Player.eofReached && !Player.isLiveStream) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            total += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+        }
+        return total
+    }
+
+    Component.onCompleted: playerRoot.syncWatchTracking()
 
     signal backToLibrary()
     signal toggleFullscreen()
@@ -250,9 +279,9 @@ Item {
             if (Player.resumedFromSec > 5.0) resumeCueTimer.restart()
         }
         function onMediaStateChanged() {
-            if (Player.currentPath !== playerRoot.watchedPath) {
-                playerRoot.watchedPath = Player.currentPath
-                playerRoot.watchedSeconds = 0.0
+            var pathChanged = (Player.currentPath !== playerRoot.watchedPath)
+            playerRoot.syncWatchTracking()
+            if (pathChanged) {
                 playerRoot.syncPlaybackAmbient()
                 if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
@@ -262,10 +291,13 @@ Item {
                 playerRoot.ticketCueVisible = false
             }
         }
+        function onPlaybackStateChanged() {
+            playerRoot.syncWatchTracking()
+        }
         function onPositionSecondsChanged() {
             var minWatch = Math.min(30.0, Player.duration * 0.5)
             if (!Player.isLiveStream && !Player.isAudioOnly && Player.duration >= 15.0 &&
-                playerRoot.watchedSeconds >= minWatch &&
+                playerRoot.currentWatchedSeconds() >= minWatch &&
                 Player.positionSeconds >= Player.duration * 0.90 &&
                 Player.currentPath.length > 0 &&
                 Player.currentPath !== playerRoot.ticketCueShownForPath) {
@@ -275,6 +307,9 @@ Item {
             }
         }
         function onPlaybackFinished(path, pos, dur, sourceId) {
+            if (path === playerRoot.watchedPath) {
+                playerRoot.flushWatchSegment()
+            }
             // Only auto-launch the Ticket Forging Ceremony if the viewer genuinely watched the film
             // (never on scrubbing to the final second!) AND not when auto-advancing to the next episode!
             var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
@@ -1116,14 +1151,10 @@ Item {
                                 var pos = Math.max(0, Player.position)
                                 Player.clearError()
                                 if (live) {
-                                    let ua = "", ref = ""
-                                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                                        if (Hub.iptvChannels[i].url === p) {
-                                            ua = Hub.iptvChannels[i].userAgent || ""
-                                            ref = Hub.iptvChannels[i].referrer || ""
-                                            break
-                                        }
-                                    }
+                                    let ch = Hub.iptvModel.findByUrl(p)
+                                    if (!ch || !ch.url) ch = Hub.playerIptvModel.findByUrl(p)
+                                    let ua = (ch && ch.userAgent) ? ch.userAgent : ""
+                                    let ref = (ch && ch.referrer) ? ch.referrer : ""
                                     Player.loadLiveChannel(p, t, ua, ref)
                                 } else {
                                     Player.loadMedia(p, pos, t, [], sid, false)
