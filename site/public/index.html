@@ -35,7 +35,7 @@
           <a class="px-3 py-1.5 bento-control text-ink-secondary hover:text-ink-primary hover:bg-surface-container-high transition-colors duration-200" href="compliance.html">Compliance</a>
         </div>
         <div class="flex items-center gap-2 sm:gap-3 shrink-0">
-          <a href="https://github.com/buguj23/LumaCinema/actions" target="_blank" rel="noopener noreferrer" class="hidden sm:inline-flex items-center gap-2 px-3 py-1 bento-pill bg-sunken-chrome border border-outline-variant hover:border-status-emerald transition-colors">
+          <a href="https://github.com/buguj23/LumaCinema/actions" target="_blank" rel="noopener noreferrer" class="hidden sm:inline-flex items-center gap-2 px-3 py-1 bento-pill bg-sunken-chrome border border-outline-control hover:border-status-emerald transition-colors">
             <span class="w-1.5 h-1.5 rounded-full bg-status-emerald" aria-hidden="true"></span>
             <span class="font-mono text-[11px] text-ink-secondary tabular-nums">main · v0.7.0</span>
           </a>
@@ -43,7 +43,7 @@
             <span class="material-symbols-outlined text-[16px]" aria-hidden="true">code</span>
             <span>GitHub</span>
           </a>
-          <button id="mobile-nav-toggle" type="button" class="md:hidden inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control bg-surface-container-high text-ink-primary border border-outline-variant hover:border-primary transition-colors shrink-0" aria-expanded="false" aria-controls="mobile-nav-panel" aria-label="Toggle navigation menu">
+          <button id="mobile-nav-toggle" type="button" class="md:hidden inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control bg-surface-container-high text-ink-primary border border-outline-control hover:border-primary transition-colors shrink-0" aria-expanded="false" aria-controls="mobile-nav-panel" aria-label="Toggle navigation menu">
             <span class="material-symbols-outlined text-[22px]" aria-hidden="true" data-menu-icon>menu</span>
           </button>
         </div>
@@ -78,7 +78,7 @@
             <span>Explore Packages</span>
             <span class="material-symbols-outlined text-[18px]" aria-hidden="true">arrow_forward</span>
           </a>
-          <a class="inline-flex items-center gap-2 px-5 py-2.5 bento-control bg-sunken-chrome text-ink-primary text-[14px] border border-outline-variant hover:border-primary hover:bg-raised-card transition-colors duration-200" href="architecture.html">
+          <a class="inline-flex items-center gap-2 px-5 py-2.5 bento-control bg-sunken-chrome text-ink-primary text-[14px] border border-outline-control hover:border-primary hover:bg-raised-card transition-colors duration-200" href="architecture.html">
             <span>View Architecture</span>
           </a>
         </div>
@@ -117,7 +117,7 @@
               <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Tier 0 · Route A Primary</span>
               <span class="font-mono text-[11px] text-status-emerald">Wayland Default</span>
             </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">WaylandSubsurfaceMpvHost</h3>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3 [overflow-wrap:anywhere]">WaylandSubsurfaceMpvHost</h3>
             <p class="text-ink-secondary mb-4 leading-relaxed">
               Primary single-window Wayland path hosting unmodified stock Vulkan <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan</code> inside a <code class="font-mono text-[12px] text-ink-primary">wl_subsurface</code> beneath the transparent Qt Quick matte Bento UI.
             </p>

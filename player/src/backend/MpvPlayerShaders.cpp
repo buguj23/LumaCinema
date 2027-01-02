@@ -506,7 +506,8 @@ QStringList MpvPlayerController::resolvePresetShaderPaths(bool vulkanDp4aCapable
     sreq.preset = m_shaderPreset;
     sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
     sreq.rendererSupportsDp4a = vulkanDp4aCapable;
-    sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
+    sreq.openGlCompat = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->gpuCapabilities().vulkanDevice.isEmpty());
+    sreq.highVramHeadroom = (!m_vulkan || (!m_vulkan->isSoftwareRasterizer() && (!m_vulkan->initialized() || m_vulkan->heavyAiAllowed())));
     return ShaderChainManager::resolve(sreq).shaderPaths;
 }
 
@@ -516,9 +517,10 @@ ResolvedShaderChain MpvPlayerController::resolveUnifiedShaderChain(bool forIpc) 
     sreq.customShaderNames = m_activeCustomShaders;
     sreq.customShadersDir = customShadersDir();
     sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
-    sreq.rendererSupportsDp4a = forIpc && m_vulkan && m_vulkan->dp4aSupported();
-    sreq.openGlCompat = !forIpc;
-    sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
+    const bool ipcUsesOpenGl = forIpc && (!m_vulkan || !m_vulkan->initialized() || m_vulkan->gpuCapabilities().vulkanDevice.isEmpty());
+    sreq.rendererSupportsDp4a = forIpc && !ipcUsesOpenGl && m_vulkan && m_vulkan->dp4aSupported();
+    sreq.openGlCompat = !forIpc || ipcUsesOpenGl;
+    sreq.highVramHeadroom = (!m_vulkan || (!m_vulkan->isSoftwareRasterizer() && (!m_vulkan->initialized() || m_vulkan->heavyAiAllowed())));
     ResolvedShaderChain resolved = ShaderChainManager::resolve(sreq);
     if (forIpc) {
         const QString directPost = shaderPath(QStringLiteral("luma_direct_pipeline.glsl"));

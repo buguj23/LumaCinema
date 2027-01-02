@@ -186,7 +186,9 @@ add_library(luma-core STATIC
     src/display/WaylandDisplayAdapter.hpp
     src/display/WaylandDisplayAdapter.cpp
     src/display/WaylandSubsurfaceMpvHost.hpp
+    src/display/WaylandSubsurfaceMpvHostPrivate.hpp
     src/display/WaylandSubsurfaceMpvHost.cpp
+    src/display/WaylandSubsurfaceMpvHostProxy.cpp
     src/display/WaylandSubsurfaceHostClient.hpp
     src/display/WaylandSubsurfaceHostClient.cpp
     src/backend/IMpvTransport.hpp
@@ -682,6 +684,7 @@ if(BUILD_TESTING)
 
     add_executable(luma_bottom_layer_tests
         tests/bottom_layer_tests.cpp
+        tests/bottom_layer_wayland_tests.cpp
         src/core/DisplayColorProbe.hpp
         src/core/DisplayColorProbe.cpp
         src/core/WaylandNativeBridge.hpp
