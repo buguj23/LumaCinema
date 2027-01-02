@@ -40,14 +40,18 @@ bool VideoPostMaterialShader::updateUniformData(RenderState &state,
     return true;
 }
 
-void VideoPostMaterialShader::updateSampledImage(RenderState & /*state*/,
+void VideoPostMaterialShader::updateSampledImage(RenderState &state,
                                                  int binding,
                                                  QSGTexture **texture,
                                                  QSGMaterial *newMaterial,
                                                  QSGMaterial * /*oldMaterial*/) {
     if (binding != 1 || !texture) return;
     auto *mat = static_cast<VideoPostMaterial *>(newMaterial);
-    *texture = mat ? mat->texture : nullptr;
+    QSGTexture *tex = mat ? mat->texture : nullptr;
+    if (tex) {
+        tex->commitTextureOperations(state.rhi(), state.resourceUpdateBatch());
+    }
+    *texture = tex;
 }
 
 
