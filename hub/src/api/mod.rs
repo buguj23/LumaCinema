@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, oneshot};
 
 mod iptv;
 mod library;
@@ -318,11 +318,69 @@ async fn bind_private_unix_socket(sock_path: &Path) -> std::io::Result<UnixListe
     Ok(listener)
 }
 
+pub const STARTUP_ENRICHMENT_DELAY: Duration = Duration::from_millis(250);
+
+/// Waits for the Unix RPC server to finish binding (`ready_rx`), pauses briefly so initial
+/// player RPCs run uncontended, then warms reader connections / item count and spawns
+/// startup FFmpeg enrichment for local files missing artwork.
+pub fn spawn_post_bind_enrichment(
+    ready_rx: oneshot::Receiver<()>,
+    delay: Duration,
+    db: LibraryDb,
+    thumb_dir: PathBuf,
+) -> tokio::task::JoinHandle<()> {
+    spawn_post_bind_task(ready_rx, delay, move || {
+        let db_bg = db.clone();
+        let td_bg = thumb_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            db_bg.warm_readers();
+            let _ = db_bg.item_count();
+            for p in db_bg.list_local_paths_missing_artwork(16) {
+                scanner::spawn_single_media_enrichment(
+                    db_bg.clone(),
+                    PathBuf::from(p),
+                    td_bg.clone(),
+                );
+            }
+        });
+    })
+}
+
+pub(crate) fn spawn_post_bind_task<F>(
+    ready_rx: oneshot::Receiver<()>,
+    delay: Duration,
+    task: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: FnOnce() + Send + 'static,
+{
+    tokio::spawn(async move {
+        if ready_rx.await.is_err() {
+            return;
+        }
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        task();
+    })
+}
+
+#[cfg(test)]
 pub async fn run_unix_rpc_server(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
     mcp_info: McpRuntimeInfo,
+) -> std::io::Result<()> {
+    run_unix_rpc_server_with_ready(sock_path, db, thumb_dir, mcp_info, None).await
+}
+
+pub async fn run_unix_rpc_server_with_ready(
+    sock_path: PathBuf,
+    db: LibraryDb,
+    thumb_dir: PathBuf,
+    mcp_info: McpRuntimeInfo,
+    ready_tx: Option<oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
     let listener = bind_private_unix_socket(&sock_path).await?;
     eprintln!(
@@ -330,6 +388,9 @@ pub async fn run_unix_rpc_server(
         sock_path.display()
     );
     crate::sandbox::sd_notify_ready();
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(());
+    }
 
     let max_conns = configured_max_connections();
     let idle_timeout = configured_idle_timeout();
