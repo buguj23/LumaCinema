@@ -114,6 +114,7 @@ class HubClient : public QObject {
     Q_PROPERTY(QString onlineSubtitleDerivedQuery READ onlineSubtitleDerivedQuery NOTIFY onlineSubtitlesChanged)
     Q_PROPERTY(QVariantList scrapbookFrames READ scrapbookFrames NOTIFY scrapbookChanged)
     Q_PROPERTY(bool capturingScrapbook READ capturingScrapbook NOTIFY scrapbookChanged)
+    Q_PROPERTY(bool stitchingScrapbook READ stitchingScrapbook NOTIFY scrapbookChanged)
     Q_PROPERTY(QVariantList similarColorItems READ similarColorItems NOTIFY similarColorChanged)
     Q_PROPERTY(QVariantList searchResults READ searchResults NOTIFY searchResultsChanged)
     Q_PROPERTY(QString searchResultsQuery READ searchResultsQuery NOTIFY searchResultsChanged)
@@ -172,6 +173,7 @@ public:
     int workerParsedCountForTest() const { return m_workerParsedCount.load(std::memory_order_acquire); }
     int workerStaleDroppedCountForTest() const { return m_workerStaleDroppedCount.load(std::memory_order_acquire); }
     void setThumbPollIntervalForTest(int intervalMs);
+    void setScrapbookOutputDirForTest(const QString &dir);
 
     bool connected() const { return m_connected; }
     QString socketPath() const { return m_socketPath; }
@@ -205,6 +207,7 @@ public:
     QString onlineSubtitleDerivedQuery() const { return m_onlineSubtitleDerivedQuery; }
     QVariantList scrapbookFrames() const { return m_scrapbookFrames; }
     bool capturingScrapbook() const { return m_capturingScrapbook; }
+    bool stitchingScrapbook() const { return m_stitchingScrapbook; }
     QVariantList similarColorItems() const { return m_similarColorItems; }
     QVariantList searchResults() const { return m_searchResults; }
     QString searchResultsQuery() const { return m_searchResultsQuery; }
@@ -322,7 +325,7 @@ public:
                                            const QString &note = QString());
     Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
     Q_INVOKABLE void deleteScrapbookFrame(int id);
-    Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
+    Q_INVOKABLE void stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
     Q_INVOKABLE void fetchSimilarColorFilms(const QString &mediaPath, const QString &hex = QString(), int limit = 6);
     Q_INVOKABLE void clearSimilarColorFilms();
     Q_INVOKABLE void searchLibraryFts(const QString &query, int limit = 30);
@@ -397,6 +400,7 @@ signals:
     void subtitleProviderConfigChanged();
     void scrapbookChanged();
     void scrapbookCaptured(bool ok, const QVariantMap &frame);
+    void scrapbookStitchFinished(const QString &outputPath, bool ok);
     void similarColorChanged();
     void searchResultsChanged();
     void cacheStatsChanged();
@@ -615,6 +619,8 @@ private:
     QString m_onlineSubtitleDerivedQuery;
     QVariantList m_scrapbookFrames;
     bool m_capturingScrapbook = false;
+    bool m_stitchingScrapbook = false;
+    QString m_scrapbookOutputDirOverride;
     QVariantList m_similarColorItems;
     QVariantList m_searchResults;
     QString m_searchResultsQuery;

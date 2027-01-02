@@ -7144,6 +7144,219 @@ void testHomeLibraryFilterModelTargetedUpdatesAndNoReset() {
            "HomeLibraryFilterModel removes single row without reset when marking watched under 'unwatched' filter");
 }
 
+void testHubClientAsyncScrapbookStitch() {
+    std::cout << "\n[TEST] HubClient async scrapbook collage offload (QThreadPool + SafeEmitter)\n";
+
+    auto waitUntil = [](auto predicate, int timeoutMs = 15000) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!predicate() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(5);
+        }
+        return predicate();
+    };
+
+    QTemporaryDir tmpDir;
+    expect(tmpDir.isValid(), "QTemporaryDir created for scrapbook stitch tests");
+
+    // Generate 4 high-resolution (1920x1080) test stills on disk
+    QVariantList fourStills;
+    for (int i = 0; i < 4; ++i) {
+        QImage still(1920, 1080, QImage::Format_ARGB32);
+        still.fill(QColor(35 + i * 45, 50 + i * 35, 90 + i * 30));
+        const QString imgPath = tmpDir.path() + QStringLiteral("/still_%1.png").arg(i);
+        expect(still.save(imgPath, "PNG"), "Saved 1080p test still PNG");
+        QVariantMap item;
+        item[QStringLiteral("imagePath")] = imgPath;
+        item[QStringLiteral("subtitleText")] = QStringLiteral("Test dialogue line %1").arg(i + 1);
+        item[QStringLiteral("timestampSec")] = 65.0 * (i + 1);
+        item[QStringLiteral("title")] = QStringLiteral("In the Mood for Love");
+        item[QStringLiteral("palette")] = QVariantList{
+            QStringLiteral("#c94a38"),
+            QStringLiteral("#1f2937"),
+            QStringLiteral("#d97706"),
+            QStringLiteral("#374151"),
+            QStringLiteral("#f5f4f0"),
+        };
+        fourStills.append(item);
+    }
+
+    // 1. Empty selection returns immediately with error toast + failed completion signal
+    {
+        HubClient hub(nullptr);
+        QString toastMsg;
+        bool toastErr = false;
+        int finishedCount = 0;
+        bool finishedOk = true;
+        QString finishedPath = QStringLiteral("sentinel");
+
+        QObject::connect(&hub, &HubClient::toastMessage, &hub, [&](const QString &msg, bool isErr) {
+            toastMsg = msg;
+            toastErr = isErr;
+        });
+        QObject::connect(&hub, &HubClient::scrapbookStitchFinished, &hub, [&](const QString &path, bool ok) {
+            ++finishedCount;
+            finishedPath = path;
+            finishedOk = ok;
+        });
+
+        hub.stitchScrapbookFrames({}, QStringLiteral("Empty"));
+        expect(!hub.stitchingScrapbook(), "Empty frames leaves stitchingScrapbook=false");
+        expect(toastErr && toastMsg == QStringLiteral("请先选择 2～4 张分镜静帧再拼接台词长图"),
+               "Empty frames emits expected error toast");
+        expect(finishedCount == 1 && !finishedOk && finishedPath.isEmpty(),
+               "Empty frames emits scrapbookStitchFinished('', false)");
+    }
+
+    // 2. 4x 1080p stills: <5ms GUI-thread dispatch, duplicate guard, valid 1280px PNG output
+    {
+        HubClient hub(nullptr);
+        const QString outDir = tmpDir.path() + QStringLiteral("/out_valid");
+        hub.setScrapbookOutputDirForTest(outDir);
+
+        QString toastMsg;
+        bool toastErr = true;
+        int finishedCount = 0;
+        bool finishedOk = false;
+        QString finishedPath;
+
+        QObject::connect(&hub, &HubClient::toastMessage, &hub, [&](const QString &msg, bool isErr) {
+            toastMsg = msg;
+            toastErr = isErr;
+        });
+        QObject::connect(&hub, &HubClient::scrapbookStitchFinished, &hub, [&](const QString &path, bool ok) {
+            ++finishedCount;
+            finishedPath = path;
+            finishedOk = ok;
+        });
+
+        QElapsedTimer callTimer;
+        callTimer.start();
+        hub.stitchScrapbookFrames(fourStills, QStringLiteral("In the Mood for Love"));
+        const qint64 callUs = callTimer.nsecsElapsed() / 1000;
+        std::cout << "[BENCH] Async stitchScrapbookFrames (4x 1080p) GUI-thread call duration: "
+                  << callUs << " us (" << (callUs / 1000.0) << " ms)\n";
+
+        expect(callUs < 5000, "stitchScrapbookFrames returns on GUI thread in under 5 ms for 4x 1080p stills");
+        expect(hub.stitchingScrapbook(), "stitchingScrapbook is true immediately while worker is in flight");
+
+        // Trigger overlapping duplicate export while in flight — must be ignored
+        hub.stitchScrapbookFrames(fourStills, QStringLiteral("Duplicate Export"));
+
+        expect(waitUntil([&]() { return finishedCount >= 1; }),
+               "Async scrapbook stitch completes and notifies GUI thread");
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+
+        expect(finishedCount == 1, "Duplicate in-flight stitchScrapbookFrames call is ignored");
+        expect(!hub.stitchingScrapbook(), "stitchingScrapbook resets to false upon completion");
+        expect(finishedOk && !finishedPath.isEmpty() && QFileInfo::exists(finishedPath),
+               "scrapbookStitchFinished reports ok=true and existing output PNG path");
+        expect(!toastErr && toastMsg.contains(QStringLiteral("已导出 4 格高清台词长图并复制至剪贴板")),
+               "Success toast reports 4-panel collage export and clipboard copy");
+
+        QImage rendered(finishedPath);
+        const int expectedH = 64 + 680 + 14 + 507 + 14 + 507 + 14 + 507 + 74 + 36;
+        expect(!rendered.isNull() && rendered.width() == 1280 && rendered.height() == expectedH,
+               "Rendered collage PNG is valid 1280px-wide image with exact expected height");
+    }
+
+    // 3. Missing / unreadable still images emit expected error toast and clear in-flight guard
+    {
+        HubClient hub(nullptr);
+        hub.setScrapbookOutputDirForTest(tmpDir.path() + QStringLiteral("/out_missing"));
+
+        QVariantList missingFrames;
+        QVariantMap bad;
+        bad[QStringLiteral("imagePath")] = tmpDir.path() + QStringLiteral("/does_not_exist.png");
+        bad[QStringLiteral("title")] = QStringLiteral("Missing");
+        missingFrames.append(bad);
+
+        QString toastMsg;
+        bool toastErr = false;
+        int finishedCount = 0;
+        bool finishedOk = true;
+        QString finishedPath = QStringLiteral("sentinel");
+
+        QObject::connect(&hub, &HubClient::toastMessage, &hub, [&](const QString &msg, bool isErr) {
+            toastMsg = msg;
+            toastErr = isErr;
+        });
+        QObject::connect(&hub, &HubClient::scrapbookStitchFinished, &hub, [&](const QString &path, bool ok) {
+            ++finishedCount;
+            finishedPath = path;
+            finishedOk = ok;
+        });
+
+        hub.stitchScrapbookFrames(missingFrames, QStringLiteral("Missing"));
+        expect(waitUntil([&]() { return finishedCount >= 1; }),
+               "Missing-still stitch finishes cleanly");
+        expect(!hub.stitchingScrapbook(), "stitchingScrapbook cleared after missing-still failure");
+        expect(!finishedOk && finishedPath.isEmpty(),
+               "Missing-still stitch emits scrapbookStitchFinished('', false)");
+        expect(toastErr && toastMsg == QStringLiteral("所选分镜静帧图片不存在，无法拼接"),
+               "Missing-still stitch emits exact Chinese error toast");
+    }
+
+    // 4. Unwritable output directory emits expected write-failure toast and clears in-flight guard
+    {
+        const QString blockingFile = tmpDir.path() + QStringLiteral("/not_a_dir");
+        QFile f(blockingFile);
+        expect(f.open(QIODevice::WriteOnly), "Created blocking regular file for unwritable dir test");
+        f.write("x");
+        f.close();
+
+        HubClient hub(nullptr);
+        const QString badOutDir = blockingFile + QStringLiteral("/nested_dir");
+        hub.setScrapbookOutputDirForTest(badOutDir);
+
+        QString toastMsg;
+        bool toastErr = false;
+        int finishedCount = 0;
+        bool finishedOk = true;
+        QString finishedPath = QStringLiteral("sentinel");
+
+        QObject::connect(&hub, &HubClient::toastMessage, &hub, [&](const QString &msg, bool isErr) {
+            toastMsg = msg;
+            toastErr = isErr;
+        });
+        QObject::connect(&hub, &HubClient::scrapbookStitchFinished, &hub, [&](const QString &path, bool ok) {
+            ++finishedCount;
+            finishedPath = path;
+            finishedOk = ok;
+        });
+
+        hub.stitchScrapbookFrames(fourStills, QStringLiteral("Unwritable"));
+        expect(waitUntil([&]() { return finishedCount >= 1; }),
+               "Unwritable-dir stitch finishes cleanly");
+        expect(!hub.stitchingScrapbook(), "stitchingScrapbook cleared after write failure");
+        expect(!finishedOk && finishedPath.isEmpty(),
+               "Unwritable-dir stitch emits scrapbookStitchFinished('', false)");
+        expect(toastErr && toastMsg == QStringLiteral("导出台词长图失败：无法写入目录 %1").arg(badOutDir),
+               "Unwritable-dir stitch emits exact Chinese write-failure toast");
+    }
+
+    // 5. Destroying HubClient mid-export does not UAF or deliver signals after teardown
+    {
+        auto hub = std::make_unique<HubClient>(nullptr);
+        hub->setScrapbookOutputDirForTest(tmpDir.path() + QStringLiteral("/out_destroyed"));
+
+        int signalAfterDestroy = 0;
+        QObject::connect(hub.get(), &HubClient::scrapbookStitchFinished, hub.get(), [&](const QString &, bool) {
+            ++signalAfterDestroy;
+        });
+
+        hub->stitchScrapbookFrames(fourStills, QStringLiteral("Destroy Mid Export"));
+        hub.reset();
+
+        expect(QThreadPool::globalInstance()->waitForDone(15000),
+               "QThreadPool worker finishes cleanly after HubClient destruction mid-export");
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 50);
+        expect(signalAfterDestroy == 0,
+               "No scrapbookStitchFinished callback fires after HubClient destruction");
+    }
+}
+
 void testHubClientWorkerJsonParsingAndOrdering() {
     const QString sockPath = QDir::tempPath() + QStringLiteral("/luma-hub-worker-parse-test-%1.sock")
                                  .arg(QCoreApplication::applicationPid());
@@ -7977,6 +8190,7 @@ int main(int argc, char *argv[]) {
     testUnifiedMpvIpcTransportAndAdapters();
     testMpvIpcTransportLinearReadCursorAndFraming();
     testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
+    testHubClientAsyncScrapbookStitch();
     testHubClientWorkerJsonParsingAndOrdering();
     testHubClientUnifiedLibraryAndCompactCatalog();
     testHubClientRouteCacheEvictionAndBackgroundIdle();

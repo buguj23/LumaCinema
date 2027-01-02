@@ -275,6 +275,7 @@ Item {
     }
 
     function stitchSelected() {
+        if (Hub.stitchingScrapbook) return
         var picked = []
         for (let i = 0; i < selectedStitchIds.length; ++i) {
             for (let j = 0; j < frames.length; ++j) {
@@ -711,10 +712,16 @@ Item {
                 anchors.verticalCenter: parent.verticalCenter
             }
             Text {
-                text: "拼接长图"
-                color: foliaWall.accentCol; font.pixelSize: 12; font.weight: Font.Bold
+                text: Hub.stitchingScrapbook ? "拼接中…" : "拼接长图"
+                color: foliaWall.accentCol; opacity: Hub.stitchingScrapbook ? 0.55 : 1.0
+                font.pixelSize: 12; font.weight: Font.Bold
                 anchors.verticalCenter: parent.verticalCenter
-                MouseArea { anchors.fill: parent; anchors.margins: -4; cursorShape: Qt.PointingHandCursor; onClicked: foliaWall.stitchSelected() }
+                MouseArea {
+                    anchors.fill: parent; anchors.margins: -4
+                    enabled: !Hub.stitchingScrapbook
+                    cursorShape: Hub.stitchingScrapbook ? Qt.ArrowCursor : Qt.PointingHandCursor
+                    onClicked: foliaWall.stitchSelected()
+                }
             }
             Text {
                 text: "清空"
