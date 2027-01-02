@@ -721,7 +721,7 @@ Item {
             border.width: 2; border.color: foliaWall.accentCol
             clip: true
             scale: foliaWall.hasFocus ? 1.0 : 0.94
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 260; easing.type: Easing.OutExpo } }
+            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized } }
 
             MouseArea { anchors.fill: parent }
 

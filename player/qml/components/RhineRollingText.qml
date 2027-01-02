@@ -56,7 +56,7 @@ Item {
         property: "_progress"
         from: 0.0; to: 1.0
         duration: roll.durationMs
-        easing.type: Easing.OutExpo
+        easing.type: Theme.easeOutEmphasized
     }
 
     Text {

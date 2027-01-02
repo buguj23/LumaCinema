@@ -209,14 +209,20 @@ Item {
                                 activeFocusOnTab: true
                                 Accessible.role: Accessible.PageTab
                                 Accessible.name: modelData.label
-                                function activateSection() {
+                                function activateSection(instant) {
                                     setSearch.text = ""
                                     settingsView.sectionSelected(modelData.id)
-                                    if (!Theme.reducedMotion) settingsSwapAnim.restart()
+                                    if (instant || Theme.reducedMotion) {
+                                        settingsSwapAnim.stop()
+                                        rightCol.opacity = 1.0
+                                        settingsColTx.y = 0
+                                    } else {
+                                        settingsSwapAnim.restart()
+                                    }
                                 }
-                                Keys.onReturnPressed: activateSection()
-                                Keys.onEnterPressed: activateSection()
-                                Keys.onSpacePressed: activateSection()
+                                Keys.onReturnPressed: activateSection(true)
+                                Keys.onEnterPressed: activateSection(true)
+                                Keys.onSpacePressed: activateSection(true)
 
                                 Rectangle {
                                     anchors.fill: parent; radius: Theme.radiusControlLg
@@ -254,8 +260,8 @@ Item {
 
             ParallelAnimation {
                 id: settingsSwapAnim
-                NumberAnimation { target: rightCol; property: "opacity"; from: 0.0; to: 1.0; duration: 220; easing.type: Easing.OutCubic }
-                NumberAnimation { target: settingsColTx; property: "y"; from: 10; to: 0; duration: 300; easing.type: Easing.OutExpo }
+                NumberAnimation { target: rightCol; property: "opacity"; from: 0.0; to: 1.0; duration: Theme.durFeedbackSlow; easing.type: Theme.easeOut }
+                NumberAnimation { target: settingsColTx; property: "y"; from: 10; to: 0; duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized }
             }
 
             Column {

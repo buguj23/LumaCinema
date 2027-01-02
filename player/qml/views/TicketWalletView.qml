@@ -608,7 +608,7 @@ Item {
 
     Behavior on swipeOffsetX {
         enabled: !walletView.swipeDragging && !Theme.reducedMotion
-        NumberAnimation { duration: 300; easing.type: Easing.OutExpo }
+        NumberAnimation { duration: Theme.durRoute; easing.type: Theme.easeOutEmphasized }
     }
 
     // =========================================================================
@@ -1039,10 +1039,12 @@ Item {
             }
 
             // Compact searchable list alternative to the 3D showcase (adaptive height, mini still thumbnails)
-            Rectangle {
+            BentoMotion {
                 id: compactListPanel
                 z: 11
-                visible: walletView.compactListOpen
+                active: walletView.compactListOpen
+                manageVisible: true
+                enterOffsetY: 10
                 anchors.top: parent.top
                 anchors.left: parent.left
                 anchors.right: parent.right
@@ -1052,9 +1054,12 @@ Item {
                 readonly property real availH: Math.max(170, parent.height - anchors.topMargin - 28)
                 readonly property real listMaxH: Math.max(64, availH - 104)
                 height: Math.min(availH, compactTicketList.y + compactTicketList.height + 14)
-                radius: 14
-                color: Theme.darkMode ? "#ee11161a" : "#f5f2ede6"
-                border.width: 1; border.color: walletView.rlRule
+
+                Rectangle {
+                    anchors.fill: parent
+                    radius: 14
+                    color: Theme.darkMode ? "#ee11161a" : "#f5f2ede6"
+                    border.width: 1; border.color: walletView.rlRule
 
                 MouseArea {
                     anchors.fill: parent
@@ -1258,6 +1263,7 @@ Item {
                             }
                         }
                     }
+                }
                 }
             }
 

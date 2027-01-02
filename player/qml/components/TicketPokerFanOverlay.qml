@@ -281,8 +281,8 @@ Item {
         target: fanOverlay
         property: "fanProgress"
         from: 0.0; to: 1.0
-        duration: 420
-        easing.type: Easing.OutExpo
+        duration: Theme.durSheet
+        easing.type: Theme.easeOutEmphasized
     }
 
     SequentialAnimation {
@@ -340,7 +340,7 @@ Item {
 
     Behavior on leftSwipeDx {
         enabled: !fanOverlay.leftSwiping && !Theme.reducedMotion
-        NumberAnimation { duration: 240; easing.type: Easing.OutExpo }
+        NumberAnimation { duration: Theme.durDrawerExit; easing.type: Theme.easeOutEmphasized }
     }
 
     // Backdrop veil (click outside dismisses)

@@ -185,14 +185,19 @@ Item {
             Layout.bottomMargin: 20
             spacing: 16
 
-            // Collapsible Spring-Animated M3U Import Drawer
-            Item {
+            // Collapsible GPU-Composited M3U Import Drawer
+            BentoMotion {
+                id: importDrawerMotion
                 Layout.fillWidth: true
-                Layout.preferredHeight: iptvView.importDrawerOpen ? (impCol.implicitHeight + 32) : 0
-                clip: true
-                opacity: iptvView.importDrawerOpen ? 1.0 : 0.0
-                Behavior on Layout.preferredHeight { enabled: !Theme.reducedMotion; NumberAnimation { duration: 320; easing.type: Easing.OutExpo } }
-                Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
+                Layout.preferredHeight: visible ? (impCol.implicitHeight + 32) : 0
+                active: iptvView.importDrawerOpen
+                manageVisible: true
+                enterOffsetY: -8
+                enterScale: Theme.bentoEnterScale
+                enterDuration: Theme.durDrawerEnter
+                exitDuration: Theme.durDrawerExit
+                enterEasing: Theme.easeOutEmphasized
+                exitEasing: Theme.easeOut
 
                 Rectangle {
                     anchors.fill: parent
