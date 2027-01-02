@@ -3379,3 +3379,111 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
     srv.abort();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let base = std::env::temp_dir().join(format!("luma_bind_order_{}_{nanos}", std::process::id()));
+    let sock_dir = base.join("run");
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&sock_dir).unwrap();
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&sock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = test_mcp_info();
+    let sock_path = sock_dir.join("hub.sock");
+
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let enrichment_ran = Arc::new(AtomicBool::new(false));
+    let sock_was_bound = Arc::new(AtomicBool::new(false));
+    let enrichment_ran_bg = enrichment_ran.clone();
+    let sock_was_bound_bg = sock_was_bound.clone();
+    let sock_check = sock_path.clone();
+
+    let post_bind = spawn_post_bind_task(ready_rx, Duration::from_millis(80), move || {
+        sock_was_bound_bg.store(sock_check.exists(), Ordering::SeqCst);
+        enrichment_ran_bg.store(true, Ordering::SeqCst);
+    });
+
+    let srv = tokio::spawn(run_unix_rpc_server_with_ready(
+        sock_path.clone(),
+        db.clone(),
+        thumb_dir.clone(),
+        mcp.clone(),
+        Some(ready_tx),
+    ));
+
+    // Wait for the Unix RPC socket to accept connections
+    let mut client = None;
+    for _ in 0..50 {
+        if let Ok(stream) = UnixStream::connect(&sock_path).await {
+            client = Some(stream);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let mut stream = client.expect("connect to test Unix RPC server");
+
+    // Immediately after bind, initial RPC must succeed before delayed enrichment starts
+    assert!(
+        !enrichment_ran.load(Ordering::SeqCst),
+        "post-bind enrichment must not run before the post-ready delay expires"
+    );
+    stream
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hub.ping\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    stream.flush().await.unwrap();
+    let mut reader = BufReader::new(stream);
+    let mut resp_line = String::new();
+    reader.read_line(&mut resp_line).await.unwrap();
+    assert!(resp_line.contains("\"status\":\"ok\""), "got: {resp_line}");
+    drop(reader);
+
+    // After the short post-ready delay, enrichment runs with the socket already bound
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !enrichment_ran.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("post-bind enrichment task must run after socket bind");
+    assert!(
+        sock_was_bound.load(Ordering::SeqCst),
+        "Unix RPC socket must exist when post-bind enrichment executes"
+    );
+
+    // Second server attempting to bind the same live socket must fail without firing enrichment
+    let (fail_tx, fail_rx) = tokio::sync::oneshot::channel();
+    let fail_enrichment_ran = Arc::new(AtomicBool::new(false));
+    let fail_flag = fail_enrichment_ran.clone();
+    let fail_post = spawn_post_bind_task(fail_rx, Duration::ZERO, move || {
+        fail_flag.store(true, Ordering::SeqCst);
+    });
+    let bind_err = run_unix_rpc_server_with_ready(
+        sock_path.clone(),
+        db.clone(),
+        thumb_dir.clone(),
+        mcp.clone(),
+        Some(fail_tx),
+    )
+    .await;
+    assert!(bind_err.is_err(), "duplicate live socket bind must fail");
+    fail_post.await.unwrap();
+    assert!(
+        !fail_enrichment_ran.load(Ordering::SeqCst),
+        "post-bind enrichment must not run if Unix RPC socket bind fails"
+    );
+
+    post_bind.abort();
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}

@@ -180,13 +180,6 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     let thumb_dir = ddir.join("thumbs");
     let db = db::LibraryDb::open(&db_path)?;
 
-    // Auto-enrich any previously direct-opened local files missing HD stills / ffprobe badges on startup
-    if !stdio_mcp {
-        for p in db.list_local_paths_missing_artwork(16) {
-            scanner::spawn_single_media_enrichment(db.clone(), PathBuf::from(p), thumb_dir.clone());
-        }
-    }
-
     let rdir = runtime_dir();
     let _ = std::fs::create_dir_all(&rdir);
     let hub_sock = resolve_hub_socket_path(&rdir);
@@ -283,16 +276,30 @@ async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let db_shutdown = db.clone();
-    tokio::select! {
-        res = api::run_unix_rpc_server(hub_sock.clone(), db, thumb_dir, mcp_ctx) => {
-            if let Err(e) = res {
-                eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
-                return Err(e.into());
-            }
-        }
+    let (rpc_ready_tx, rpc_ready_rx) = tokio::sync::oneshot::channel();
+    let post_bind_enrichment = api::spawn_post_bind_enrichment(
+        rpc_ready_rx,
+        api::STARTUP_ENRICHMENT_DELAY,
+        db.clone(),
+        thumb_dir.clone(),
+    );
+    let rpc_res = tokio::select! {
+        res = api::run_unix_rpc_server_with_ready(
+            hub_sock.clone(),
+            db,
+            thumb_dir,
+            mcp_ctx,
+            Some(rpc_ready_tx),
+        ) => Some(res),
         _ = wait_for_shutdown_signal() => {
             eprintln!("[luma-hub] Received shutdown signal (SIGINT/SIGTERM), checkpointing WAL & cleaning up socket...");
+            None
         }
+    };
+    post_bind_enrichment.abort();
+    if let Some(Err(e)) = rpc_res {
+        eprintln!("[luma-hub] Fatal Unix RPC error: {e}");
+        return Err(e.into());
     }
 
     sandbox::sd_notify_stopping();
