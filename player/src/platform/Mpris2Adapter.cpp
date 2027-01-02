@@ -193,32 +193,11 @@ Mpris2Adapter::Mpris2Adapter(QObject *parent)
     : QObject(parent) {
     m_rootAdaptor = new RootAdaptor(this);
     m_playerAdaptor = new PlayerAdaptor(this);
-
-    auto bus = QDBusConnection::sessionBus();
-    if (bus.isConnected()) {
-        // LNX-17: Always register object FIRST, then claim primary or multi-instance name.
-        m_registered = bus.registerObject(QStringLiteral("/org/mpris/MediaPlayer2"), this);
-        if (m_registered) {
-            const QString primaryName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema");
-            if (bus.registerService(primaryName)) {
-                m_serviceName = primaryName;
-            } else {
-                const QString instName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema.instance%1")
-                                             .arg(QCoreApplication::applicationPid());
-                if (bus.registerService(instName)) {
-                    m_serviceName = instName;
-                } else {
-                    qWarning().noquote() << "[LumaCinema][MPRIS2] Failed to claim D-Bus name:"
-                                         << primaryName << "or" << instName;
-                }
-            }
-        }
-    }
 }
 
 Mpris2Adapter::~Mpris2Adapter() {
     if (m_registered) {
-        auto bus = QDBusConnection::sessionBus();
+        auto bus = activeBus();
         if (bus.isConnected()) {
             bus.unregisterObject(QStringLiteral("/org/mpris/MediaPlayer2"));
             if (!m_serviceName.isEmpty()) {
@@ -226,6 +205,54 @@ Mpris2Adapter::~Mpris2Adapter() {
             }
         }
     }
+}
+
+void Mpris2Adapter::setDbusConnectionForTest(const QDBusConnection &bus) {
+    m_testBus = bus;
+}
+
+QDBusConnection Mpris2Adapter::activeBus() const {
+    if (m_testBus.has_value()) {
+        return *m_testBus;
+    }
+    return QDBusConnection::sessionBus();
+}
+
+bool Mpris2Adapter::registerOnSessionBus() {
+    if (isRegistered()) {
+        return true;
+    }
+
+    auto bus = activeBus();
+    if (!bus.isConnected()) {
+        return false;
+    }
+
+    // LNX-17: Always register object FIRST, then claim primary or multi-instance name.
+    if (!m_registered) {
+        m_registered = bus.registerObject(QStringLiteral("/org/mpris/MediaPlayer2"), this);
+    }
+    if (!m_registered) {
+        return false;
+    }
+
+    if (m_serviceName.isEmpty()) {
+        const QString primaryName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema");
+        if (bus.registerService(primaryName)) {
+            m_serviceName = primaryName;
+        } else {
+            const QString instName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema.instance%1")
+                                         .arg(QCoreApplication::applicationPid());
+            if (bus.registerService(instName)) {
+                m_serviceName = instName;
+            } else {
+                qWarning().noquote() << "[LumaCinema][MPRIS2] Failed to claim D-Bus name:"
+                                     << primaryName << "or" << instName;
+                return false;
+            }
+        }
+    }
+    return isRegistered();
 }
 
 void Mpris2Adapter::updateState(const MprisPlaybackState &nextRaw) {
@@ -299,7 +326,7 @@ void Mpris2Adapter::notifySeeked(double positionSec) {
 
 void Mpris2Adapter::emitPropertiesChanged(const QString &iface, const QVariantMap &changed) {
     if (!m_registered) return;
-    auto bus = QDBusConnection::sessionBus();
+    auto bus = activeBus();
     if (!bus.isConnected()) return;
     QDBusMessage sig = QDBusMessage::createSignal(
         QStringLiteral("/org/mpris/MediaPlayer2"),

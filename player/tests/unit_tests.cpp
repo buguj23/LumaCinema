@@ -27,6 +27,10 @@
 #include "gpu/VulkanTelemetry.hpp"
 #include "gpu/VulkanWsiProbe.hpp"
 #include "ipc/HubClient.hpp"
+#include "platform/CapabilityProbe.hpp"
+#include "platform/IdleInhibitCoordinator.hpp"
+#include "platform/Mpris2Adapter.hpp"
+#include "platform/PortalAdapter.hpp"
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
@@ -6690,6 +6694,231 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
     }
 }
 
+class MockPortalDesktopObject final : public QDBusVirtualObject {
+public:
+    QString introspect(const QString & /*path*/) const override {
+        return QStringLiteral(
+            "<node>"
+            "  <interface name=\"org.freedesktop.DBus.Properties\">"
+            "    <method name=\"Get\">"
+            "      <arg name=\"interface\" type=\"s\" direction=\"in\"/>"
+            "      <arg name=\"property\" type=\"s\" direction=\"in\"/>"
+            "      <arg name=\"value\" type=\"v\" direction=\"out\"/>"
+            "    </method>"
+            "  </interface>"
+            "</node>");
+    }
+
+    bool handleMessage(const QDBusMessage &message, const QDBusConnection &connection) override {
+        if (message.interface() == QStringLiteral("org.freedesktop.DBus.Properties")
+            && message.member() == QStringLiteral("Get")
+            && message.arguments().size() >= 2) {
+            const QString iface = message.arguments().at(0).toString();
+            const QString prop = message.arguments().at(1).toString();
+            if (prop == QStringLiteral("version")) {
+                uint32_t ver = 0;
+                if (iface == QStringLiteral("org.freedesktop.portal.Inhibit")) ver = 3;
+                else if (iface == QStringLiteral("org.freedesktop.portal.OpenURI")) ver = 4;
+                else if (iface == QStringLiteral("org.freedesktop.portal.FileChooser")) ver = 2;
+                else if (iface == QStringLiteral("org.freedesktop.portal.Background")) ver = 1;
+                else if (iface == QStringLiteral("org.freedesktop.portal.GlobalShortcuts")) ver = 1;
+                else if (iface == QStringLiteral("org.freedesktop.portal.Secret")) ver = 1;
+                if (ver > 0) {
+                    connection.send(message.createReply(QVariant::fromValue(QDBusVariant(ver))));
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+};
+
+void testDeferredStartupDbusProbesAndMpris2() {
+    // 1. Pre-paint CapabilityProbe::probeEnvironment(..., false) skips D-Bus portal queries.
+    {
+        const EnvironmentCapabilities env = CapabilityProbe::probeEnvironment(QStringLiteral("offscreen"), false);
+        expect(!env.kernel.isEmpty() && env.isOffscreen(),
+               "Deferred startup: probeEnvironment(offscreen, false) populates fast local fields");
+        expect(!env.portals.sessionDbusAvailable && !env.portals.desktopPortalAvailable
+                   && env.portals.inhibitVersion == 0 && !env.portals.colordAvailable,
+               "Deferred startup: probeEnvironment(..., false) skips D-Bus portal and colord probing");
+    }
+
+    PrivateDbusDaemon daemon;
+    expect(daemon.start(), "Deferred startup: private dbus-daemon started for portal and MPRIS2 tests");
+    if (daemon.address.isEmpty()) {
+        return;
+    }
+
+    // 2. Post-paint async portal probe via CapabilityProbe::probePortalsOnConnections + stop_token + PortalAdapter + IdleInhibitCoordinator.
+    {
+        const QString srvName = QStringLiteral("luma-test-portal-srv");
+        const QString cliName = QStringLiteral("luma-test-portal-cli");
+        QDBusConnection srvBus = QDBusConnection::connectToBus(daemon.address, srvName);
+        QDBusConnection cliBus = QDBusConnection::connectToBus(daemon.address, cliName);
+        expect(srvBus.isConnected() && cliBus.isConnected(),
+               "Deferred startup: private D-Bus server and client connections established for portal probe");
+
+        MockPortalDesktopObject mockPortal;
+        expect(srvBus.registerVirtualObject(QStringLiteral("/org/freedesktop/portal/desktop"), &mockPortal),
+               "Deferred startup: mock org.freedesktop.portal.Desktop object registered");
+        expect(srvBus.registerService(QStringLiteral("org.freedesktop.portal.Desktop")),
+               "Deferred startup: mock org.freedesktop.portal.Desktop service claimed");
+        expect(srvBus.registerService(QStringLiteral("org.freedesktop.ColorManager")),
+               "Deferred startup: mock org.freedesktop.ColorManager service claimed");
+
+        // Run probePortalsOnConnections on a worker thread (matching post-paint std::jthread) while GUI event loop pumps mock replies.
+        PortalCapabilities probed;
+        std::atomic<bool> done{false};
+        std::jthread worker([&]() {
+            probed = CapabilityProbe::probePortalsOnConnections(cliBus, cliBus, 500);
+            done.store(true, std::memory_order_release);
+        });
+        QElapsedTimer timer;
+        timer.start();
+        while (!done.load(std::memory_order_acquire) && timer.elapsed() < 4000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        worker.join();
+
+        expect(done.load() && probed.sessionDbusAvailable && probed.desktopPortalAvailable
+                   && probed.inhibitVersion == 3 && probed.openUriVersion == 4
+                   && probed.fileChooserVersion == 2 && probed.backgroundVersion == 1
+                   && probed.globalShortcutsVersion == 1 && probed.secretVersion == 1
+                   && probed.colordAvailable,
+               "Deferred startup: async portal probe resolves org.freedesktop.portal.Desktop versions and ColorManager");
+
+        // Stop-token cancellation short-circuits probing cleanly.
+        std::stop_source stopSrc;
+        stopSrc.request_stop();
+        const PortalCapabilities cancelled = CapabilityProbe::probePortalsOnConnections(cliBus, cliBus, 500, stopSrc.get_token());
+        expect(!cancelled.sessionDbusAvailable && !cancelled.desktopPortalAvailable && !cancelled.colordAvailable,
+               "Deferred startup: stop_token cancels portal probe immediately before D-Bus IPC");
+
+        // PortalAdapter unprobed -> seedFromCapabilities emits versionsProbed and populates state.
+        PortalAdapter portal;
+        expect(!portal.isProbed(), "PortalAdapter starts unprobed before post-paint async probe finishes");
+        bool versionsSignalReceived = false;
+        QObject::connect(&portal, &PortalAdapter::versionsProbed, &portal, [&](const PortalVersionInfo &info) {
+            versionsSignalReceived = info.portalServiceAvailable && info.inhibitVersion == 3 && info.openUriVersion == 4;
+        });
+        portal.seedFromCapabilities(probed);
+        expect(portal.isProbed() && versionsSignalReceived && portal.versions().hasInhibit()
+                   && portal.toJson().value(QStringLiteral("openUri")).toInt() == 4,
+               "PortalAdapter::seedFromCapabilities updates cached versions and emits versionsProbed");
+
+        // PortalAdapter::ensureProbed resolves cleanly if invoked before async seeding completes.
+        PortalAdapter earlyPortal;
+        expect(!earlyPortal.isProbed(), "Fresh PortalAdapter is unprobed prior to ensureProbed");
+        earlyPortal.ensureProbed(50);
+        expect(earlyPortal.isProbed(), "PortalAdapter::ensureProbed marks adapter probed on demand");
+
+        // IdleInhibitCoordinator::updatePortalCapabilities preserves ADR-001 noDoubleInhibit invariant.
+        IdleInhibitCoordinator wlInhibit;
+        IdleEnvironmentFlags wlEnv;
+        wlEnv.isWayland = true;
+        wlEnv.hasPortalInhibit = false;
+        wlInhibit.configure(wlEnv, [](bool) { return true; }, &portal, nullptr);
+        wlInhibit.setInhibitRequested(true, QStringLiteral("Playing video"));
+        expect(wlInhibit.activeBackendCount() == 1
+                   && wlInhibit.activeBackend() == QStringLiteral("wayland:zwp_idle_inhibit_v1"),
+               "IdleInhibitCoordinator activates Wayland inhibit before portal probe completes");
+        wlInhibit.updatePortalCapabilities(probed);
+        expect(wlInhibit.noDoubleInhibitInvariant() && wlInhibit.activeBackendCount() == 1
+                   && wlInhibit.activeBackend() == QStringLiteral("wayland:zwp_idle_inhibit_v1"),
+               "IdleInhibitCoordinator::updatePortalCapabilities preserves ADR-001 noDoubleInhibit when Wayland is active");
+        wlInhibit.setInhibitRequested(false);
+
+        srvBus.unregisterService(QStringLiteral("org.freedesktop.ColorManager"));
+        srvBus.unregisterService(QStringLiteral("org.freedesktop.portal.Desktop"));
+        srvBus.unregisterObject(QStringLiteral("/org/freedesktop/portal/desktop"));
+        QDBusConnection::disconnectFromBus(cliName);
+        QDBusConnection::disconnectFromBus(srvName);
+    }
+
+    // 3. Deferred Mpris2Adapter::registerOnSessionBus(): zero D-Bus calls in ctor, idempotent, LNX-17 ordering & multi-instance fallback.
+    {
+        const QString bus1Name = QStringLiteral("luma-test-mpris-1");
+        const QString bus2Name = QStringLiteral("luma-test-mpris-2");
+        const QString obsName = QStringLiteral("luma-test-mpris-obs");
+        QDBusConnection bus1 = QDBusConnection::connectToBus(daemon.address, bus1Name);
+        QDBusConnection bus2 = QDBusConnection::connectToBus(daemon.address, bus2Name);
+        QDBusConnection obsBus = QDBusConnection::connectToBus(daemon.address, obsName);
+        expect(bus1.isConnected() && bus2.isConnected() && obsBus.isConnected(),
+               "MPRIS2 test: private D-Bus connections established");
+
+        Mpris2Adapter mpris1;
+        mpris1.setDbusConnectionForTest(bus1);
+        expect(!mpris1.isRegistered() && mpris1.registeredServiceName().isEmpty(),
+               "Mpris2Adapter constructor performs no D-Bus registration");
+
+        MprisPlaybackState st;
+        st.hasMedia = true;
+        st.paused = false;
+        st.title = QStringLiteral("Deferred Cinema Test");
+        st.pathOrUri = QStringLiteral("/tmp/deferred_test.mkv");
+        st.durationSec = 120.0;
+        mpris1.updateState(st);
+        expect(!mpris1.isRegistered() && mpris1.state().title == QStringLiteral("Deferred Cinema Test"),
+               "Mpris2Adapter::updateState before registerOnSessionBus() caches state without registering on D-Bus");
+
+        auto checkNameOwner = [&](const QString &name) -> bool {
+            QDBusMessage msg = QDBusMessage::createMethodCall(
+                QStringLiteral("org.freedesktop.DBus"),
+                QStringLiteral("/org/freedesktop/DBus"),
+                QStringLiteral("org.freedesktop.DBus"),
+                QStringLiteral("NameHasOwner"));
+            msg << name;
+            const QDBusMessage reply = obsBus.call(msg, QDBus::Block, 500);
+            return reply.type() == QDBusMessage::ReplyMessage && !reply.arguments().isEmpty()
+                   && reply.arguments().first().toBool();
+        };
+
+        const QString primaryName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema");
+        expect(!checkNameOwner(primaryName),
+               "MPRIS2 primary bus name is unclaimed before registerOnSessionBus()");
+
+        expect(mpris1.registerOnSessionBus() && mpris1.isRegistered() && mpris1.registeredServiceName() == primaryName,
+               "Mpris2Adapter::registerOnSessionBus() claims primary org.mpris.MediaPlayer2.lumacinema");
+        expect(mpris1.registerOnSessionBus() && mpris1.registeredServiceName() == primaryName,
+               "Mpris2Adapter::registerOnSessionBus() is idempotent on repeated calls");
+
+        // Verify LNX-17: /org/mpris/MediaPlayer2 object is registered and serves both Root & Player interfaces with cached state.
+        QDBusMessage getIdentity = QDBusMessage::createMethodCall(
+            primaryName,
+            QStringLiteral("/org/mpris/MediaPlayer2"),
+            QStringLiteral("org.freedesktop.DBus.Properties"),
+            QStringLiteral("Get"));
+        getIdentity << QStringLiteral("org.mpris.MediaPlayer2") << QStringLiteral("Identity");
+        QDBusPendingCall idPending = obsBus.asyncCall(getIdentity, 1000);
+        QElapsedTimer waitId;
+        waitId.start();
+        while (!idPending.isFinished() && waitId.elapsed() < 2000) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        const QDBusMessage idReply = idPending.reply();
+        const QString identity = (idReply.type() == QDBusMessage::ReplyMessage && !idReply.arguments().isEmpty())
+                                     ? idReply.arguments().first().value<QDBusVariant>().variant().toString()
+                                     : QString();
+        expect(identity == QStringLiteral("LumaCinema"),
+               "Mpris2Adapter serves /org/mpris/MediaPlayer2 Identity immediately after registerOnSessionBus() (LNX-17)");
+
+        // Multi-instance fallback: second adapter falls back to PID-suffixed name when primary is held.
+        Mpris2Adapter mpris2;
+        mpris2.setDbusConnectionForTest(bus2);
+        const QString expectedInstName = QStringLiteral("org.mpris.MediaPlayer2.lumacinema.instance%1")
+                                             .arg(QCoreApplication::applicationPid());
+        expect(mpris2.registerOnSessionBus() && mpris2.isRegistered() && mpris2.registeredServiceName() == expectedInstName,
+               "Mpris2Adapter::registerOnSessionBus() falls back to PID-suffixed instance name when primary is taken (LNX-17)");
+
+        QDBusConnection::disconnectFromBus(obsName);
+        QDBusConnection::disconnectFromBus(bus2Name);
+        QDBusConnection::disconnectFromBus(bus1Name);
+    }
+}
+
 void testHomeLibraryFilterModelParity() {
     MediaLibraryModel source;
     source.setGroupSeries(true);
@@ -7751,5 +7980,6 @@ int main(int argc, char *argv[]) {
     testHubClientWorkerJsonParsingAndOrdering();
     testHubClientUnifiedLibraryAndCompactCatalog();
     testHubClientRouteCacheEvictionAndBackgroundIdle();
+    testDeferredStartupDbusProbesAndMpris2();
     return g_failures == 0 ? 0 : 1;
 }

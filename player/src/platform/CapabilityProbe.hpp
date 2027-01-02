@@ -9,7 +9,9 @@
 #include <QStringList>
 #include <QVector>
 #include <cstdint>
+#include <stop_token>
 
+class QDBusConnection;
 struct VkInstance_T;
 struct VkPhysicalDevice_T;
 
@@ -305,6 +307,11 @@ public:
                                                     bool probeDbusPortals = true);
 
     static PortalCapabilities probePortalsFast(int timeoutMs = 150);
+    static PortalCapabilities probePortalsFast(int timeoutMs, const std::stop_token &stopToken);
+    static PortalCapabilities probePortalsOnConnections(const QDBusConnection &sessionBus,
+                                                        const QDBusConnection &systemBus,
+                                                        int timeoutMs = 150,
+                                                        const std::stop_token &stopToken = {});
 
     static GpuCapabilities probeGpu(uint32_t preferredVendorId = 0,
                                     uint32_t preferredDeviceId = 0,

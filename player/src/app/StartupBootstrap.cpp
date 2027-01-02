@@ -2,6 +2,7 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
+#include "core/AppFonts.hpp"
 #include "display/VideoViewportItem.hpp"
 #include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
@@ -9,8 +10,6 @@
 
 #include <QCommandLineParser>
 #include <QFileInfo>
-#include <QFont>
-#include <QFontDatabase>
 #include <QLocalSocket>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -53,17 +52,6 @@ void unixTerminationSignalHandler(int sig) {
     }
 }
 #endif
-
-QString pickInstalledFont(const QStringList &available,
-                          const QStringList &candidates,
-                          const QString &fallback) {
-    for (const QString &c : candidates) {
-        if (available.contains(c, Qt::CaseInsensitive)) {
-            return c;
-        }
-    }
-    return fallback;
-}
 
 class WindowVulkanInstanceOwner : public QObject {
 public:
@@ -244,55 +232,7 @@ void validateVulkanWsiAndFinalizeRhi(const QGuiApplication &app, RhiBootstrapPla
 }
 
 QVariantMap configureAppFonts(QGuiApplication &app) {
-    const QStringList availableFonts = QFontDatabase::families();
-    const QString sansFont = pickInstalledFont(
-        availableFonts,
-        {
-            QStringLiteral("Noto Sans CJK SC"),
-            QStringLiteral("Source Han Sans SC"),
-            QStringLiteral("MiSans"),
-            QStringLiteral("HarmonyOS Sans SC"),
-            QStringLiteral("WenQuanYi Micro Hei"),
-            QStringLiteral("Inter"),
-            QStringLiteral("DejaVu Sans"),
-        },
-        QStringLiteral("sans-serif"));
-
-    const QString monoFont = pickInstalledFont(
-        availableFonts,
-        {
-            QStringLiteral("JetBrains Mono"),
-            QStringLiteral("JetBrainsMono Nerd Font Mono"),
-            QStringLiteral("JetBrainsMono Nerd Font"),
-            QStringLiteral("Fira Code"),
-            QStringLiteral("Cascadia Mono"),
-            QStringLiteral("CaskaydiaCove Nerd Font Mono"),
-            QStringLiteral("Adwaita Mono"),
-            QStringLiteral("Noto Sans Mono"),
-            QStringLiteral("DejaVu Sans Mono"),
-            QStringLiteral("Liberation Mono"),
-            QStringLiteral("Hack"),
-            QStringLiteral("Ubuntu Mono"),
-            QStringLiteral("Bitstream Vera Sans Mono"),
-            QStringLiteral("Consolas"),
-        },
-        sansFont);
-
-    QFont appFont;
-    appFont.setFamilies({
-        sansFont,
-        QStringLiteral("Noto Sans CJK SC"),
-        QStringLiteral("Source Han Sans SC"),
-        QStringLiteral("DejaVu Sans"),
-    });
-    appFont.setStyleHint(QFont::SansSerif);
-    appFont.setPixelSize(14);
-    app.setFont(appFont);
-
-    QVariantMap appFonts;
-    appFonts[QStringLiteral("sans")] = sansFont;
-    appFonts[QStringLiteral("mono")] = monoFont;
-    return appFonts;
+    return AppFonts::configure(app);
 }
 
 StartupCliOptions parseStartupCli(const QCoreApplication &app) {

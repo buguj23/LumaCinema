@@ -1,10 +1,12 @@
 #pragma once
 
+#include <QDBusConnection>
 #include <QJsonObject>
 #include <QObject>
 #include <QString>
 #include <QVariantMap>
 #include <cstdint>
+#include <optional>
 
 namespace luma {
 
@@ -47,6 +49,11 @@ public:
     explicit Mpris2Adapter(QObject *parent = nullptr);
     ~Mpris2Adapter() override;
 
+    // Idempotently registers /org/mpris/MediaPlayer2 BEFORE claiming the MPRIS2 D-Bus service name (LNX-17).
+    // Deferred out of the constructor so startup never blocks on session bus IPC before first paint.
+    bool registerOnSessionBus();
+    void setDbusConnectionForTest(const QDBusConnection &bus);
+
     bool isRegistered() const { return m_registered && !m_serviceName.isEmpty(); }
     QString registeredServiceName() const { return m_serviceName; }
     const MprisPlaybackState &state() const { return m_state; }
@@ -87,11 +94,13 @@ private:
     class RootAdaptor;
     class PlayerAdaptor;
 
+    QDBusConnection activeBus() const;
     void emitPropertiesChanged(const QString &iface, const QVariantMap &changed);
 
     MprisPlaybackState m_state;
     RootAdaptor *m_rootAdaptor = nullptr;
     PlayerAdaptor *m_playerAdaptor = nullptr;
+    std::optional<QDBusConnection> m_testBus;
     bool m_registered = false;
     QString m_serviceName;
 };

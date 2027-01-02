@@ -60,6 +60,7 @@ public:
     void setWindow(QWindow *window) { m_window = window; }
     void setWaylandInhibitCallback(std::function<bool(bool)> fn) { m_waylandInhibitFn = std::move(fn); }
     void setPortalAdapter(PortalAdapter *portal);
+    void updatePortalCapabilities(const PortalCapabilities &portals);
 
     // Master toggle: call with `true` during active video playback, `false` when paused/stopped/audio-only.
     void setInhibitRequested(bool inhibit, const QString &reason = QStringLiteral("Playing video"));

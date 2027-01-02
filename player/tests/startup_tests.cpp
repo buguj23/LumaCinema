@@ -6,7 +6,7 @@
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
-#include <QFontDatabase>
+#include <QFont>
 #include <QGuiApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -38,76 +38,50 @@ void expect(bool cond, const char *msg) {
     }
 }
 
-QString pickInstalledFontFromSnapshot(const QStringList &available,
-                                      const QStringList &candidates,
-                                      const QString &fallback) {
-    for (const QString &c : candidates) {
-        if (available.contains(c, Qt::CaseInsensitive)) {
-            return c;
-        }
-    }
-    return fallback;
-}
+void testLazyAppFontsConfiguration(QGuiApplication &app) {
+    const QVariantMap fonts = luma::AppFonts::configure(app);
+    const QStringList expectedSans = luma::AppFonts::defaultSansFamilies();
+    const QStringList expectedMono = luma::AppFonts::defaultMonoFamilies();
 
-QString pickInstalledFontDirect(const QStringList &candidates, const QString &fallback) {
-    const QStringList available = QFontDatabase::families();
-    for (const QString &c : candidates) {
-        if (available.contains(c, Qt::CaseInsensitive)) {
-            return c;
-        }
-    }
-    return fallback;
-}
+    expect(!expectedSans.isEmpty() && !expectedMono.isEmpty(),
+           "AppFonts defines non-empty ordered CJK/sans and monospace fallback lists");
+    expect(fonts.value(QStringLiteral("sans")).toString() == expectedSans.first(),
+           "configureAppFonts exposes primary CJK/sans family via 'sans' key");
+    expect(fonts.value(QStringLiteral("mono")).toString() == expectedMono.first(),
+           "configureAppFonts exposes primary monospace family via 'mono' key");
 
-void testSingleFontScanMatchesDirectLookups() {
-    const QStringList sansCandidates = {
-        QStringLiteral("Noto Sans CJK SC"),
-        QStringLiteral("Source Han Sans SC"),
-        QStringLiteral("MiSans"),
-        QStringLiteral("HarmonyOS Sans SC"),
-        QStringLiteral("WenQuanYi Micro Hei"),
-        QStringLiteral("Inter"),
-        QStringLiteral("DejaVu Sans"),
-    };
-    const QStringList monoCandidates = {
-        QStringLiteral("JetBrains Mono"),
-        QStringLiteral("JetBrainsMono Nerd Font Mono"),
-        QStringLiteral("JetBrainsMono Nerd Font"),
-        QStringLiteral("Fira Code"),
-        QStringLiteral("Cascadia Mono"),
-        QStringLiteral("CaskaydiaCove Nerd Font Mono"),
-        QStringLiteral("Adwaita Mono"),
-        QStringLiteral("Noto Sans Mono"),
-        QStringLiteral("DejaVu Sans Mono"),
-        QStringLiteral("Liberation Mono"),
-        QStringLiteral("Hack"),
-        QStringLiteral("Ubuntu Mono"),
-        QStringLiteral("Bitstream Vera Sans Mono"),
-        QStringLiteral("Consolas"),
+    expect(app.font().families() == expectedSans,
+           "QGuiApplication default font uses ordered CJK/sans fallback list via QFont::setFamilies()");
+    expect(app.font().styleHint() == QFont::SansSerif && app.font().pixelSize() == 14,
+           "QGuiApplication default font preserves SansSerif style hint and 14px size");
+
+    auto matchesCaseInsensitiveOrder = [](const QStringList &actual, const QStringList &expected) {
+        if (actual.size() != expected.size()) {
+            return false;
+        }
+        for (qsizetype i = 0; i < actual.size(); ++i) {
+            if (actual.at(i).compare(expected.at(i), Qt::CaseInsensitive) != 0) {
+                return false;
+            }
+        }
+        return true;
     };
 
-    const QStringList available = QFontDatabase::families();
-    const QString sansFromSnapshot =
-        pickInstalledFontFromSnapshot(available, sansCandidates, QStringLiteral("sans-serif"));
-    const QString monoFromSnapshot =
-        pickInstalledFontFromSnapshot(available, monoCandidates, sansFromSnapshot);
+    expect(matchesCaseInsensitiveOrder(QFont::substitutes(expectedSans.first()), expectedSans.mid(1)),
+           "Lazy sans substitution chain preserves ordered CJK and sans-serif fallbacks");
+    expect(matchesCaseInsensitiveOrder(QFont::substitutes(expectedMono.first()), expectedMono.mid(1)),
+           "Lazy monospace substitution chain preserves ordered monospace fallbacks");
 
-    const QString sansDirect =
-        pickInstalledFontDirect(sansCandidates, QStringLiteral("sans-serif"));
-    const QString monoDirect =
-        pickInstalledFontDirect(monoCandidates, sansDirect);
+    // Re-running configure() must stay idempotent without duplicating substitution entries.
+    const QVariantMap fontsSecond = luma::AppFonts::configure(app);
+    expect(fontsSecond == fonts
+               && matchesCaseInsensitiveOrder(QFont::substitutes(expectedSans.first()), expectedSans.mid(1))
+               && matchesCaseInsensitiveOrder(QFont::substitutes(expectedMono.first()), expectedMono.mid(1)),
+           "Repeated AppFonts::configure() calls remain idempotent");
 
-    expect(sansFromSnapshot == sansDirect,
-           "Single QFontDatabase::families() snapshot resolves identical sansFont");
-    expect(monoFromSnapshot == monoDirect,
-           "Single QFontDatabase::families() snapshot resolves identical monoFont");
-
-    QVariantMap fonts;
-    fonts.insert(QStringLiteral("sans"), sansFromSnapshot);
-    fonts.insert(QStringLiteral("mono"), monoFromSnapshot);
     luma::AppFonts appFonts(fonts);
-    expect(appFonts.sans() == sansDirect && appFonts.mono() == monoDirect,
-           "AppFonts singleton exposes identical sans and mono properties");
+    expect(appFonts.sans() == expectedSans.first() && appFonts.mono() == expectedMono.first(),
+           "AppFonts QML singleton preserves sans and mono ABI properties");
 }
 
 void testVulkanWsiSelectionOrderShortCircuitAndIdentity() {
@@ -526,6 +500,20 @@ void verifyAdr001GpuAndAudioFields(const QJsonObject &root, const char *label) {
     const QJsonObject process = root.value(QStringLiteral("process")).toObject();
     expect(process.value(QStringLiteral("startupMs")).toInteger(-1) >= 0,
            (prefix + "process.startupMs >= 0").c_str());
+
+    const QJsonObject desktop = root.value(QStringLiteral("desktop")).toObject();
+    const QJsonObject portals = desktop.value(QStringLiteral("portals")).toObject();
+    expect(!desktop.isEmpty()
+               && desktop.value(QStringLiteral("mprisRegistered")).isBool()
+               && !desktop.value(QStringLiteral("idleInhibitBackend")).toString().isEmpty()
+               && portals.value(QStringLiteral("available")).isBool()
+               && portals.contains(QStringLiteral("inhibit"))
+               && portals.contains(QStringLiteral("openUri"))
+               && portals.contains(QStringLiteral("fileChooser"))
+               && portals.contains(QStringLiteral("background"))
+               && portals.contains(QStringLiteral("globalShortcuts"))
+               && portals.contains(QStringLiteral("secret")),
+           (prefix + "desktop section has complete ADR-001 portals and MPRIS fields").c_str());
 }
 
 void testSelfTestDeferredProbes(const QString &playerBin) {
@@ -654,7 +642,7 @@ void testSelfTestDeferredProbes(const QString &playerBin) {
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
-    testSingleFontScanMatchesDirectLookups();
+    testLazyAppFontsConfiguration(app);
     testVulkanWsiSelectionOrderShortCircuitAndIdentity();
     if (argc > 1) {
         const QString playerBin = QString::fromLocal8Bit(argv[1]);
