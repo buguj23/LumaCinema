@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
@@ -74,8 +74,7 @@ impl Ord for ScoredColorCandidate {
     }
 }
 
-/// Shared top-K Oklab color similarity lookup used by both JSON-RPC `library.similar_color`
-/// and MCP `curate_by_color`.
+/// Shared top-K Oklab color similarity lookup used by JSON-RPC `library.similar_color`.
 ///
 /// Parses the seed color to Oklab once, streams narrow `(id, path, accent_color)` tuples from
 /// the covering index, tracks at most `limit` winners in a bounded `BinaryHeap` (`O(N log K)`
@@ -332,14 +331,6 @@ impl Drop for SubstantiveActivityGuard {
     }
 }
 
-#[derive(Clone)]
-pub struct McpRuntimeInfo {
-    pub endpoint: String,
-    pub token_path: String,
-    pub token: String,
-    pub read_only: Arc<AtomicBool>,
-}
-
 async fn read_rpc_line_bounded<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_len: usize,
@@ -527,23 +518,20 @@ pub async fn run_unix_rpc_server(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
 ) -> std::io::Result<()> {
-    run_unix_rpc_server_with_ready(sock_path, db, thumb_dir, mcp_info, None).await
+    run_unix_rpc_server_with_ready(sock_path, db, thumb_dir, None).await
 }
 
 pub async fn run_unix_rpc_server_with_ready(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
     ready_tx: Option<oneshot::Sender<()>>,
 ) -> std::io::Result<()> {
     run_unix_rpc_server_with_reclaim_delay(
         sock_path,
         db,
         thumb_dir,
-        mcp_info,
         ready_tx,
         configured_inactivity_reclaim_delay(),
         #[cfg(test)]
@@ -556,7 +544,6 @@ async fn run_unix_rpc_server_with_reclaim_delay(
     sock_path: PathBuf,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
     ready_tx: Option<oneshot::Sender<()>>,
     inactivity_reclaim_delay: Duration,
     #[cfg(test)] reclaim_count: Arc<AtomicUsize>,
@@ -603,7 +590,6 @@ async fn run_unix_rpc_server_with_reclaim_delay(
         let db_clone = db.clone();
         let db_reclaim = db.clone();
         let td_clone = thumb_dir.clone();
-        let mcp_clone = mcp_info.clone();
         let sem_clone = rpc_sem.clone();
         let health_clone = health_sem.clone();
         let slow_clone = slow_dialogue_sem.clone();
@@ -614,7 +600,6 @@ async fn run_unix_rpc_server_with_reclaim_delay(
                 stream,
                 db_clone,
                 td_clone,
-                mcp_clone,
                 sem_clone,
                 health_clone,
                 slow_clone,
@@ -636,7 +621,7 @@ async fn run_unix_rpc_server_with_reclaim_delay(
 }
 
 fn is_health_fast_lane_method(method: &str) -> bool {
-    matches!(method, "hub.ping" | "library.thumb_status" | "hub.mcp_info")
+    matches!(method, "hub.ping" | "library.thumb_status")
 }
 
 fn is_slow_dialogue_request(method: &str, params: &Value) -> bool {
@@ -696,7 +681,6 @@ async fn handle_client(
     stream: UnixStream,
     db: LibraryDb,
     thumb_dir: PathBuf,
-    mcp_info: McpRuntimeInfo,
     rpc_sem: Arc<Semaphore>,
     health_sem: Arc<Semaphore>,
     slow_dialogue_sem: Arc<Semaphore>,
@@ -709,7 +693,7 @@ async fn handle_client(
     let mut reader = BufReader::new(read_half);
 
     // Concurrent multiplexed JSON-RPC over a single persistent Unix socket:
-    // - Health checks (hub.ping / thumb_status / mcp_info) run on an isolated fast-lane
+    // - Health checks (hub.ping / thumb_status) run on an isolated fast-lane
     //   semaphore and never queue behind slow DB/network work.
     // - Normal RPCs acquire per-connection `conn_sem` FIRST, then acquire global `rpc_sem`
     //   INSIDE the spawned task — eliminating cross-lock global-permit starvation when a
@@ -782,10 +766,9 @@ async fn handle_client(
             };
             let db_c = db.clone();
             let td_c = thumb_dir.clone();
-            let mcp_c = mcp_info.clone();
             let w_c = writer.clone();
             tokio::spawn(async move {
-                let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
+                let resp = dispatch_rpc_value(req_val, &db_c, &td_c).await;
                 drop(h_permit);
                 let out = serialize_rpc_response_bounded(resp, false).await;
                 let write_fut = async {
@@ -807,7 +790,6 @@ async fn handle_client(
         let offload_ser = should_offload_json_serialize(&method);
         let db_c = db.clone();
         let td_c = thumb_dir.clone();
-        let mcp_c = mcp_info.clone();
         let w_c = writer.clone();
         let sem_for_task = if is_slow_dialogue {
             slow_dialogue_sem.clone()
@@ -823,7 +805,7 @@ async fn handle_client(
             };
             // Bound only query execution with the global permit; release it BEFORE serializing
             // and writing the response so a slow/non-reading client never starves other clients.
-            let resp = dispatch_rpc_value(req_val, &db_c, &td_c, &mcp_c).await;
+            let resp = dispatch_rpc_value(req_val, &db_c, &td_c).await;
             drop(permit);
             drop(_activity_guard);
             let out = serialize_rpc_response_bounded(resp, offload_ser).await;
@@ -840,12 +822,7 @@ async fn handle_client(
 }
 
 #[cfg(test)]
-pub async fn dispatch_rpc(
-    raw: &str,
-    db: &LibraryDb,
-    thumb_dir: &Path,
-    mcp_info: &McpRuntimeInfo,
-) -> Value {
+pub async fn dispatch_rpc(raw: &str, db: &LibraryDb, thumb_dir: &Path) -> Value {
     let req: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(_) => {
@@ -856,21 +833,15 @@ pub async fn dispatch_rpc(
             });
         }
     };
-    dispatch_rpc_value(req, db, thumb_dir, mcp_info).await
+    dispatch_rpc_value(req, db, thumb_dir).await
 }
 
-async fn dispatch_rpc_value(
-    req: Value,
-    db: &LibraryDb,
-    thumb_dir: &Path,
-    mcp_info: &McpRuntimeInfo,
-) -> Value {
+async fn dispatch_rpc_value(req: Value, db: &LibraryDb, thumb_dir: &Path) -> Value {
     let id = req.get("id").cloned().unwrap_or(Value::Null);
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-    let result_opt = if let Some(r) = system::handle(method, &params, db, thumb_dir, mcp_info).await
-    {
+    let result_opt = if let Some(r) = system::handle(method, &params, db, thumb_dir).await {
         Some(r)
     } else if let Some(r) = library::handle(method, &params, db, thumb_dir).await {
         Some(r)

@@ -18,7 +18,6 @@ public:
 
     bool setIdleInhibit(bool active) override;
     void setVideoContentType(bool isVideo) override;
-    void setBlurRegions(const QVariantList &rects) override;
     void requestPresentationFeedback() override;
 
     DisplayOutputMetrics outputMetrics() const override;

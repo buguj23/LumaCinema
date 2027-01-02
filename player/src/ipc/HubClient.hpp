@@ -2,6 +2,7 @@
 
 #include "core/QmlSingletonSupport.hpp"
 
+#include "core/IptvChannelModel.hpp"
 #include "core/MediaLibraryModel.hpp"
 #include "core/SafeDispatch.hpp"
 
@@ -126,14 +127,21 @@ class HubClient : public QObject {
     Q_PROPERTY(QString remoteBrowseError READ remoteBrowseError NOTIFY remoteBrowseChanged)
     Q_PROPERTY(bool remoteBrowseLoading READ remoteBrowseLoading NOTIFY remoteBrowseChanged)
     Q_PROPERTY(QVariantList iptvChannels READ iptvChannels NOTIFY iptvChanged)
+    Q_PROPERTY(luma::IptvChannelModel *iptvModel READ iptvModel CONSTANT)
     Q_PROPERTY(QStringList iptvGroups READ iptvGroups NOTIFY iptvChanged)
     Q_PROPERTY(int iptvTotal READ iptvTotal NOTIFY iptvChanged)
+    Q_PROPERTY(bool iptvHasMore READ iptvHasMore NOTIFY iptvPageStateChanged)
+    Q_PROPERTY(bool iptvLoading READ iptvLoading NOTIFY iptvPageStateChanged)
+    Q_PROPERTY(int iptvLoadedCount READ iptvLoadedCount NOTIFY iptvPageStateChanged)
     Q_PROPERTY(bool iptvEpgRefreshing READ iptvEpgRefreshing NOTIFY iptvEpgRefreshingChanged)
+    Q_PROPERTY(luma::IptvChannelModel *playerIptvModel READ playerIptvModel CONSTANT)
+    Q_PROPERTY(int playerIptvTotal READ playerIptvTotal NOTIFY playerIptvChanged)
+    Q_PROPERTY(bool playerIptvHasMore READ playerIptvHasMore NOTIFY playerIptvChanged)
+    Q_PROPERTY(bool playerIptvLoading READ playerIptvLoading NOTIFY playerIptvChanged)
     Q_PROPERTY(QString browsePath READ browsePath NOTIFY browseChanged)
     Q_PROPERTY(QString browseParent READ browseParent NOTIFY browseChanged)
     Q_PROPERTY(QVariantList browseEntries READ browseEntries NOTIFY browseChanged)
     Q_PROPERTY(QVariantMap settings READ settings NOTIFY settingsChanged)
-    Q_PROPERTY(QVariantMap mcpInfo READ mcpInfo NOTIFY mcpInfoChanged)
     Q_PROPERTY(int pendingThumbs READ pendingThumbs NOTIFY thumbStatusChanged)
     Q_PROPERTY(bool scanning READ scanning NOTIFY scanningChanged)
     Q_PROPERTY(bool generatingTicket READ generatingTicket NOTIFY ticketGenerationChanged)
@@ -203,15 +211,22 @@ public:
     int remoteBrowseSourceId() const { return m_remoteBrowseSourceId; }
     QString remoteBrowseError() const { return m_remoteBrowseError; }
     bool remoteBrowseLoading() const { return m_remoteBrowseLoading; }
-    QVariantList iptvChannels() const { return m_iptvChannels; }
+    QVariantList iptvChannels() const { return m_iptvModel ? m_iptvModel->toVariantList() : QVariantList{}; }
+    IptvChannelModel *iptvModel() const { return m_iptvModel; }
     QStringList iptvGroups() const { return m_iptvGroups; }
-    int iptvTotal() const { return m_iptvTotal; }
+    int iptvTotal() const { return m_iptvPager.total; }
+    bool iptvHasMore() const { return m_iptvPager.hasMore; }
+    bool iptvLoading() const { return m_iptvPager.loading; }
+    int iptvLoadedCount() const { return m_iptvModel ? m_iptvModel->rowCount() : 0; }
     bool iptvEpgRefreshing() const { return m_iptvEpgRefreshing; }
+    IptvChannelModel *playerIptvModel() const { return m_playerIptvModel; }
+    int playerIptvTotal() const { return m_playerIptvPager.total; }
+    bool playerIptvHasMore() const { return m_playerIptvPager.hasMore; }
+    bool playerIptvLoading() const { return m_playerIptvPager.loading; }
     QString browsePath() const { return m_browsePath; }
     QString browseParent() const { return m_browseParent; }
     QVariantList browseEntries() const { return m_browseEntries; }
     QVariantMap settings() const { return m_settings; }
-    QVariantMap mcpInfo() const { return m_mcpInfo; }
     int pendingThumbs() const { return m_pendingThumbs; }
     bool scanning() const { return m_scanning; }
     bool generatingTicket() const { return m_generatingTicket; }
@@ -294,11 +309,6 @@ public:
                                            double timestampSec,
                                            const QString &subtitleText = QString(),
                                            const QString &note = QString());
-    Q_INVOKABLE void saveScrapbookFrame(const QString &mediaPath,
-                                        const QString &title,
-                                        double timestampSec,
-                                        const QString &imagePath = QString(),
-                                        const QString &subtitleText = QString());
     Q_INVOKABLE void refreshScrapbook(const QString &mediaPathFilter = QString());
     Q_INVOKABLE void deleteScrapbookFrame(int id);
     Q_INVOKABLE QString stitchScrapbookFrames(const QVariantList &frames, const QString &filmTitle = QString());
@@ -317,11 +327,6 @@ public:
     Q_INVOKABLE void deleteRemoteSource(int id);
     Q_INVOKABLE void refreshSources();
     Q_INVOKABLE void resolveAndPlay(const QString &path, double resumeSec = 0.0, const QString &title = QString(), int sourceId = 0, bool directHdr = false);
-    Q_INVOKABLE void resolveStream(const QString &path,
-                                   int sourceId = 0,
-                                   bool preferProxy = true,
-                                   bool liveStream = false,
-                                   bool isAudio = false);
     void resolveStreamAsync(const QString &path,
                             int sourceId,
                             bool preferProxy,
@@ -332,6 +337,9 @@ public:
 
     Q_INVOKABLE void importIptv(const QString &sourceOrContent);
     Q_INVOKABLE void refreshIptv(const QString &group = QString(), const QString &query = QString());
+    Q_INVOKABLE void loadMoreIptv();
+    Q_INVOKABLE void refreshPlayerIptv(const QString &group = QString(), const QString &query = QString());
+    Q_INVOKABLE void loadMorePlayerIptv();
     Q_INVOKABLE void refreshIptvEpg();
     Q_INVOKABLE void toggleIptvFavorite(int id);
     Q_INVOKABLE void clearIptv();
@@ -341,7 +349,6 @@ public:
     Q_INVOKABLE void applyPlaybackProfile(const QString &profile);
     Q_INVOKABLE void resetSettings();
     Q_INVOKABLE QString getSetting(const QString &key, const QString &fallback = QString()) const;
-    Q_INVOKABLE void refreshMcpInfo();
     Q_INVOKABLE void requestFramePreview(const QString &path, double timestampSec);
 
 signals:
@@ -384,12 +391,13 @@ signals:
     void sourcesChanged();
     void remoteBrowseChanged();
     void iptvChanged();
+    void iptvPageStateChanged();
+    void playerIptvChanged();
     void iptvEpgRefreshingChanged();
     void browseChanged();
     void settingsChanged();
     void settingsLoaded();
     void settingUpdated(const QString &key, const QString &value);
-    void mcpInfoChanged();
     void thumbStatusChanged();
     void scanningChanged();
     void ticketGenerationChanged();
@@ -399,7 +407,6 @@ signals:
     void statusChanged();
     void toastMessage(const QString &msg, bool isError);
     void resolvedStreamReady(const QString &path, double resumeSec, const QString &title, const QStringList &httpHeaders, int sourceId, bool directHdr);
-    void streamProxyResolved(const QVariantMap &streamInfo);
     void framePreviewReady(const QString &imagePath, double timestampSec);
 
 private:
@@ -453,11 +460,19 @@ private:
     void fetchLibraryPage(uint64_t seq, bool append);
     void fetchHistoryPage(uint64_t seq, bool append);
     void dispatchDirtyProgress();
-    void fetchIptvPage(uint64_t seq,
-                       bool hasCursor,
-                       bool afterFav,
-                       qint64 afterId,
-                       QVariantList accum);
+    struct IptvPagerState {
+        QString group;
+        QString query;
+        int total = 0;
+        bool hasMore = false;
+        bool loading = false;
+        bool loaded = false;
+        bool hasCursor = false;
+        bool afterFav = false;
+        qint64 afterId = 0;
+    };
+
+    void fetchIptvPage(bool isPlayerDrawer, uint64_t seq, bool append);
     bool patchLibraryProgressInPlace(const QString &path,
                                      double resumeSec,
                                      double durationSec,
@@ -502,6 +517,8 @@ private:
     bool m_thumbPollResumeOnReconnect = false;
     QTimer *m_thumbPollTimer = nullptr;
     QTimer *m_sortRefreshTimer = nullptr;
+    QTimer *m_iptvImportEpgTimer = nullptr;
+    uint64_t m_iptvImportEpgSeq = 0;
     QString m_statusMessage = QStringLiteral("独立模式（luma-hub 未连接）");
 
     QString m_lastLibQuery;
@@ -509,8 +526,6 @@ private:
     QString m_lastLibFolder;
     QString m_lastHistQuery;
     QString m_lastHistStatus = QStringLiteral("all");
-    QString m_lastIptvGroup;
-    QString m_lastIptvQuery;
 
     QVariantList m_libraryItems;
     QHash<QString, int> m_libraryPathIndex;
@@ -566,15 +581,16 @@ private:
     int m_remoteBrowseSourceId = 0;
     QString m_remoteBrowseError;
     bool m_remoteBrowseLoading = false;
-    QVariantList m_iptvChannels;
+    IptvChannelModel *m_iptvModel = nullptr;
+    IptvChannelModel *m_playerIptvModel = nullptr;
+    IptvPagerState m_iptvPager;
+    IptvPagerState m_playerIptvPager;
     QStringList m_iptvGroups{QStringLiteral("全部")};
-    int m_iptvTotal = 0;
     bool m_iptvEpgRefreshing = false;
     QString m_browsePath;
     QString m_browseParent;
     QVariantList m_browseEntries;
     QVariantMap m_settings;
-    QVariantMap m_mcpInfo;
 
     std::atomic<int> m_nextId{1};
     LatestRequest m_libRequest;
@@ -586,12 +602,11 @@ private:
     LatestRequest m_sourcesRequest;
     LatestRequest m_settingsRequest;
     LatestRequest m_scrapbookRequest;
-    LatestRequest m_mcpInfoRequest;
     LatestRequest m_cacheStatsRequest;
     LatestRequest m_resolveRequest;
-    LatestRequest m_resolveStreamRequest;
     LatestRequest m_remoteBrowseRequest;
     LatestRequest m_iptvRequest;
+    LatestRequest m_playerIptvRequest;
     LatestRequest m_localBrowseRequest;
     LatestRequest m_previewRequest;
     LatestRequest m_dialogueRequest;

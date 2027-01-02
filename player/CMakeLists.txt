@@ -326,6 +326,8 @@ add_library(luma-core STATIC
     src/sync/CacheBudgetPolicy.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
+    src/core/IptvChannelModel.hpp
+    src/core/IptvChannelModel.cpp
     src/core/MediaHelpers.hpp
     src/core/MediaLibraryModel.hpp
     src/core/MediaLibraryModel.cpp
@@ -513,7 +515,6 @@ qt_add_qml_module(luma-cinema
         qml/components/FoliaStoryboardWall.qml
         qml/components/TicketTearOverlay.qml
         qml/components/TicketForgeOverlay.qml
-        qml/components/RhineRollingText.qml
         qml/components/AtelierPageHeader.qml
         qml/player/PlayerView.qml
         qml/player/PlayerControlBar.qml
@@ -559,11 +560,7 @@ qt_add_shaders(luma-cinema "luma_shaders"
     GLSL "100es,300es,120,150"
     FILES
         shaders/luma_post.frag
-        shaders/poster_sheen.frag
         shaders/ticket_material.frag
-        shaders/icon_tint.frag
-        shaders/mpv_present.vert
-        shaders/mpv_present.frag
 )
 
 # Copy Direct HDR libplacebo shader, 2026 neural GLSL presets & VapourSynth scripts alongside the binary
@@ -903,7 +900,7 @@ if(BUILD_TESTING)
         src/core/AppFonts.hpp
     )
     target_include_directories(luma_startup_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
-    target_link_libraries(luma_startup_tests PRIVATE Qt6::Core Qt6::Gui Qt6::Qml Qt6::Network)
+    target_link_libraries(luma_startup_tests PRIVATE luma-core Qt6::Core Qt6::Gui Qt6::Qml Qt6::Network)
     target_compile_options(luma_startup_tests PRIVATE -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
     if(LUMA_SANITIZER_FLAGS)
         target_link_options(luma_startup_tests PRIVATE ${LUMA_SANITIZER_FLAGS})

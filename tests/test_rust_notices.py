@@ -4,17 +4,24 @@
 import importlib.util
 import json
 from pathlib import Path
+import tarfile
 import tempfile
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SCRIPT_PATH = REPO_ROOT / "packaging/ci/generate-rust-notices.py"
+ARCHIVE_SCRIPT_PATH = REPO_ROOT / "packaging/ci/archive-camilladsp-source.py"
 
 SPEC = importlib.util.spec_from_file_location("generate_rust_notices", SCRIPT_PATH)
 assert SPEC is not None and SPEC.loader is not None
 MODULE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MODULE)
+
+ARCHIVE_SPEC = importlib.util.spec_from_file_location("archive_camilladsp_source", ARCHIVE_SCRIPT_PATH)
+assert ARCHIVE_SPEC is not None and ARCHIVE_SPEC.loader is not None
+ARCHIVE_MODULE = importlib.util.module_from_spec(ARCHIVE_SPEC)
+ARCHIVE_SPEC.loader.exec_module(ARCHIVE_MODULE)
 
 
 def build_synthetic_metadata(base: Path) -> dict:
@@ -250,6 +257,120 @@ class RustNoticesTests(unittest.TestCase):
             stale.write_text(original.replace(first_crate, "- removed-crate 0.0.0", 1), encoding="utf-8")
             drift_errors = MODULE.check_lockfile_consistency(lock_components, stale)
             self.assertTrue(drift_errors)
+
+    def test_custom_header_and_source_label_generation_and_check(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            cdsp_meta = build_synthetic_camilladsp_metadata(base)
+            cdsp_json = base / "cdsp-metadata.json"
+            cdsp_json.write_text(json.dumps(cdsp_meta), encoding="utf-8")
+            out_file = base / "camilladsp-RUST_CRATES.txt"
+
+            custom_header = "CamillaDSP Third-Party Rust Crate License Notices"
+            source_label = "HEnquist/camilladsp v4.1.0 (0f5d56a9d5d393e81ab065292827629dcc500ba9)"
+
+            rc = MODULE.main(
+                [
+                    "--metadata-json",
+                    f"luma-camilladsp:{cdsp_json}",
+                    "--header",
+                    custom_header,
+                    "--source-label",
+                    source_label,
+                    "--output",
+                    str(out_file),
+                ]
+            )
+            self.assertEqual(rc, 0)
+            content = out_file.read_text(encoding="utf-8")
+            self.assertTrue(content.startswith(f"{custom_header}\n{'=' * len(custom_header)}\n"))
+            self.assertIn(f"Source: {source_label}\n", content)
+            self.assertIn("Components covered: luma-camilladsp\n", content)
+            self.assertIn("- crate-d 0.4.2\n", content)
+
+            rc_check_ok = MODULE.main(
+                [
+                    "--metadata-json",
+                    f"luma-camilladsp:{cdsp_json}",
+                    "--header",
+                    custom_header,
+                    "--source-label",
+                    source_label,
+                    "--output",
+                    str(out_file),
+                    "--check",
+                ]
+            )
+            self.assertEqual(rc_check_ok, 0)
+
+            # Default header must reject a custom-header notice file on --check
+            rc_check_wrong_header = MODULE.main(
+                [
+                    "--metadata-json",
+                    f"luma-camilladsp:{cdsp_json}",
+                    "--output",
+                    str(out_file),
+                    "--check",
+                ]
+            )
+            self.assertEqual(rc_check_wrong_header, 1)
+
+    def test_deterministic_camilladsp_source_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            src_dir = base / "camilladsp-src"
+            (src_dir / "src").mkdir(parents=True)
+            (src_dir / ".git").mkdir()
+            (src_dir / "target/release").mkdir(parents=True)
+            (src_dir / "vendor/crate-a").mkdir(parents=True)
+            (src_dir / ".cargo").mkdir()
+
+            (src_dir / "Cargo.toml").write_text('[package]\nname = "camilladsp"\n', encoding="utf-8")
+            (src_dir / "Cargo.lock").write_text("# lockfile\n", encoding="utf-8")
+            (src_dir / "LICENSE_MPL2.0.txt").write_text("MPL-2.0\n", encoding="utf-8")
+            (src_dir / "LICENSE_GLPv3.txt").write_text("GPL-3.0\n", encoding="utf-8")
+            (src_dir / "src/main.rs").write_text("fn main() {}\n", encoding="utf-8")
+            (src_dir / ".git/HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+            (src_dir / "target/release/camilladsp").write_bytes(b"binary")
+            (src_dir / "vendor/crate-a/lib.rs").write_text("// vendored\n", encoding="utf-8")
+            (src_dir / ".cargo/config.toml").write_text('[source.vendored-sources]\ndirectory = "vendor"\n', encoding="utf-8")
+
+            out_dir_1 = base / "out1"
+            out_dir_2 = base / "out2"
+            commit = "0f5d56a9d5d393e81ab065292827629dcc500ba9"
+
+            meta1 = ARCHIVE_MODULE.create_deterministic_archive(
+                src_dir,
+                out_dir_1 / ARCHIVE_MODULE.default_archive_name("v4.1.0", commit),
+                tag="v4.1.0",
+                commit=commit,
+                reported_version="4.1.0-alpha.1",
+            )
+            meta2 = ARCHIVE_MODULE.create_deterministic_archive(
+                src_dir,
+                out_dir_2 / ARCHIVE_MODULE.default_archive_name("v4.1.0", commit),
+                tag="v4.1.0",
+                commit=commit,
+                reported_version="4.1.0-alpha.1",
+            )
+            self.assertEqual(meta1["sha256"], meta2["sha256"])
+            self.assertEqual(meta1["archive_name"], "camilladsp-v4.1.0-0f5d56a9d5d3-vendored-src.tar.gz")
+
+            with tarfile.open(meta1["archive_path"], "r:gz") as tar:
+                names = set(tar.getnames())
+                prefix = "camilladsp-v4.1.0-0f5d56a9d5d3"
+                self.assertIn(f"{prefix}/BUILD_INSTRUCTIONS.txt", names)
+                self.assertIn(f"{prefix}/Cargo.lock", names)
+                self.assertIn(f"{prefix}/vendor/crate-a/lib.rs", names)
+                self.assertIn(f"{prefix}/.cargo/config.toml", names)
+                self.assertNotIn(f"{prefix}/.git/HEAD", names)
+                self.assertNotIn(f"{prefix}/target/release/camilladsp", names)
+
+            # Fail closed when vendor directory is missing
+            (src_dir / "vendor/crate-a/lib.rs").unlink()
+            (src_dir / "vendor/crate-a").rmdir()
+            with self.assertRaises(ValueError):
+                ARCHIVE_MODULE.validate_source_tree(src_dir)
 
 
 if __name__ == "__main__":

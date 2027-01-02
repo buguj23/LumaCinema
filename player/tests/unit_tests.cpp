@@ -14,6 +14,7 @@
 #include "core/DesktopBridge.hpp"
 #include "core/DisplayColorProbe.hpp"
 #include "core/HwDecRouter.hpp"
+#include "core/IptvChannelModel.hpp"
 #include "core/MediaHelpers.hpp"
 #include "core/MediaLibraryModel.hpp"
 #include "core/PipelineDiagnostics.hpp"
@@ -48,6 +49,7 @@
 #include <QLocalSocket>
 #include <QPixmapCache>
 #include <QProcess>
+#include <QQuickWindow>
 #include <QStandardPaths>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -474,22 +476,103 @@ void testRoundedImageProviderBoundsAndScaledClipRect() {
     const QRgb p3Center = p3Out.pixel(100, 150);
     expect(qGreen(p3Center) > 160 && qRed(p3Center) < 120,
            "RoundedImageProvider Display P3 conversion preserves green center region");
+
+    // 5. Zero-radius fast path returns exact output parity for sRGB and Display P3 without QPainter pass.
+    const QString exactPath = tmp.filePath(QStringLiteral("exact_zero_radius.png"));
+    QImage exactSrc(200, 300, QImage::Format_ARGB32);
+    exactSrc.fill(QColor(210, 45, 30));
+    {
+        QPainter p(&exactSrc);
+        p.fillRect(QRect(40, 60, 120, 180), QColor(30, 195, 70));
+    }
+    exactSrc.setColorSpace(QColorSpace(QColorSpace::SRgb));
+    expect(exactSrc.save(exactPath), "Saved exact-size test image for zero-radius fast path");
+    const QString encExact = QString::fromLatin1(QUrl::toPercentEncoding(exactPath));
+
+    provider.setTargetDisplayP3(false);
+    QSize zeroSrgbSize;
+    const QImage zeroSrgb = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-0"),
+        &zeroSrgbSize,
+        QSize(200, 300));
+    expect(!zeroSrgb.isNull()
+               && zeroSrgb.size() == QSize(200, 300)
+               && zeroSrgbSize == QSize(200, 300),
+           "RoundedImageProvider zero-radius fast path returns exact dimensions for sRGB");
+    expect(zeroSrgb.pixel(0, 0) == exactSrc.pixel(0, 0)
+               && zeroSrgb.pixel(100, 150) == exactSrc.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path preserves exact sRGB corner and center pixels");
+
+    provider.setTargetDisplayP3(true);
+    QSize zeroP3Size;
+    const QImage zeroP3 = provider.requestImage(
+        QStringLiteral("0/200x300/") + encExact + QStringLiteral("?v=2-1"),
+        &zeroP3Size,
+        QSize(200, 300));
+    QImage expectedP3 = exactSrc;
+    expectedP3.convertToColorSpace(QColorSpace(QColorSpace::DisplayP3));
+    expect(!zeroP3.isNull()
+               && zeroP3.size() == QSize(200, 300)
+               && zeroP3Size == QSize(200, 300)
+               && zeroP3.colorSpace() == QColorSpace(QColorSpace::DisplayP3),
+           "RoundedImageProvider zero-radius fast path converts to Display P3 color space");
+    expect(zeroP3.pixel(0, 0) == expectedP3.pixel(0, 0)
+               && zeroP3.pixel(100, 150) == expectedP3.pixel(100, 150),
+           "RoundedImageProvider zero-radius fast path matches Display P3 converted pixels");
+
+    // Zero-radius with center-crop still falls back to QPainter crop path cleanly.
+    provider.setTargetDisplayP3(false);
+    QSize zeroCroppedSize;
+    const QImage zeroCropped = provider.requestImage(
+        QStringLiteral("0/200x300/") + encWide + QStringLiteral("?v=2-2"),
+        &zeroCroppedSize,
+        QSize(200, 300));
+    expect(!zeroCropped.isNull()
+               && zeroCropped.size() == QSize(200, 300)
+               && zeroCroppedSize == QSize(200, 300)
+               && qAlpha(zeroCropped.pixel(0, 0)) == 255
+               && qGreen(zeroCropped.pixel(100, 150)) > 180,
+           "RoundedImageProvider zero-radius center-crop retains opaque corners and green center band");
 }
 
 void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
-    // 1. Bounded QPixmapCache limit scaled by DPR (32-64 MiB in KiB)
+    struct EnvRestoreGuard {
+        bool hadValue = qEnvironmentVariableIsSet("QML_PIXMAP_CACHE_SIZE");
+        QByteArray originalValue = qgetenv("QML_PIXMAP_CACHE_SIZE");
+        ~EnvRestoreGuard() {
+            if (hadValue) {
+                qputenv("QML_PIXMAP_CACHE_SIZE", originalValue);
+            } else {
+                qunsetenv("QML_PIXMAP_CACHE_SIZE");
+            }
+        }
+    } envGuard;
+
+    // 1. Bounded QPixmapCache & QML_PIXMAP_CACHE_SIZE limit scaled by DPR (32-64 MiB)
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.0) == 32 * 1024
-               && QPixmapCache::cacheLimit() == 32 * 1024,
-           "QPixmapCache limit at DPR 1.0 is bounded to 32 MiB (32768 KiB)");
+               && QPixmapCache::cacheLimit() == 32 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(32LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.0 are bounded to 32 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(1.5) == 48 * 1024
-               && QPixmapCache::cacheLimit() == 48 * 1024,
-           "QPixmapCache limit at DPR 1.5 is bounded to 48 MiB (49152 KiB)");
+               && QPixmapCache::cacheLimit() == 48 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(48LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 1.5 are bounded to 48 MiB");
+
+    qunsetenv("QML_PIXMAP_CACHE_SIZE");
     expect(DesktopBridge::configurePixmapCacheLimit(2.0) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit at DPR 2.0 is bounded to 64 MiB (65536 KiB)");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray::number(64LL * 1024 * 1024),
+           "QPixmapCache and QML_PIXMAP_CACHE_SIZE limit at DPR 2.0 are bounded to 64 MiB");
+
+    // Existing user-provided QML_PIXMAP_CACHE_SIZE must not be overridden.
+    qputenv("QML_PIXMAP_CACHE_SIZE", "12345678");
     expect(DesktopBridge::configurePixmapCacheLimit(3.5) == 64 * 1024
-               && QPixmapCache::cacheLimit() == 64 * 1024,
-           "QPixmapCache limit clamps high DPR to 64 MiB ceiling");
+               && QPixmapCache::cacheLimit() == 64 * 1024
+               && qgetenv("QML_PIXMAP_CACHE_SIZE") == QByteArray("12345678"),
+           "QPixmapCache clamps high DPR to 64 MiB while preserving user QML_PIXMAP_CACHE_SIZE");
 
     // 2. Non-blocking DesktopBridge::fileRevision + async update notification
     QTemporaryDir tmp;
@@ -554,6 +637,16 @@ void testDesktopBridgeAsyncFileRevisionAndPixmapCacheLimit() {
            "DesktopBridge fileRevisionChanged carries updated path and mtime-size token");
     expect(bridge.fileRevision(artPath) == lastChangedRev,
            "DesktopBridge::fileRevision immediately returns updated token from cache");
+
+    // 3. trimPixmapCache() is safe with no attached window, with an attached QQuickWindow, and after window destruction.
+    bridge.trimPixmapCache();
+    {
+        QQuickWindow testWin;
+        bridge.setWindow(&testWin);
+        bridge.trimPixmapCache();
+    }
+    bridge.trimPixmapCache();
+    expect(true, "DesktopBridge::trimPixmapCache succeeds without window, with QQuickWindow, and after window teardown");
 }
 
 void testMediaHelpersShadersAndSubtitles() {
@@ -3335,6 +3428,133 @@ void testTicketAudioPlayerLazyBackendInit() {
            "TicketAudioPlayer::stop cleanly resets state and stops visualizer timer after backend initialization");
 }
 
+void testIptvChannelModel() {
+    IptvChannelModel model;
+    int resetCount = 0;
+    int insertedCount = 0;
+    int insertedFirst = -1;
+    int insertedLast = -1;
+    int movedCount = 0;
+    int dataChangedCount = 0;
+    QObject::connect(&model, &QAbstractItemModel::modelReset, &model, [&]() { ++resetCount; });
+    QObject::connect(&model, &QAbstractItemModel::rowsInserted, &model,
+                     [&](const QModelIndex &, int first, int last) {
+                         ++insertedCount;
+                         insertedFirst = first;
+                         insertedLast = last;
+                     });
+    QObject::connect(&model, &QAbstractItemModel::rowsMoved, &model,
+                     [&](const QModelIndex &, int, int, const QModelIndex &, int) { ++movedCount; });
+    QObject::connect(&model, &QAbstractItemModel::dataChanged, &model,
+                     [&](const QModelIndex &, const QModelIndex &, const QList<int> &) { ++dataChangedCount; });
+
+    const QHash<int, QByteArray> roles = model.roleNames();
+    expect(roles.value(IptvChannelModel::ItemDataRole) == "itemData" &&
+               roles.value(IptvChannelModel::IdRole) == "id" &&
+               roles.value(IptvChannelModel::NameRole) == "name" &&
+               roles.value(IptvChannelModel::GroupNameRole) == "groupName" &&
+               roles.value(IptvChannelModel::IsFavoriteRole) == "isFavorite" &&
+               roles.value(IptvChannelModel::NowTitleRole) == "nowTitle" &&
+               roles.value(IptvChannelModel::NextTitleRole) == "nextTitle",
+           "IptvChannelModel exposes typed roles including itemData, id, name, groupName, isFavorite, and EPG fields");
+
+    QVariantList page0{
+        QVariantMap{{QStringLiteral("id"), 10}, {QStringLiteral("name"), QStringLiteral("Fav News")},
+                    {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("url"), QStringLiteral("http://tv/10")},
+                    {QStringLiteral("isFavorite"), true}, {QStringLiteral("nowTitle"), QStringLiteral("Evening News")},
+                    {QStringLiteral("nextTitle"), QStringLiteral("Weather")}},
+        QVariantMap{{QStringLiteral("id"), 2}, {QStringLiteral("name"), QStringLiteral("Ch 2")},
+                    {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("url"), QStringLiteral("http://tv/2")},
+                    {QStringLiteral("isFavorite"), false}},
+    };
+    model.setChannels(page0);
+    expect(model.rowCount() == 2 && resetCount == 1,
+           "IptvChannelModel::setChannels populates initial page with 1 reset");
+    expect(model.data(model.index(0), IptvChannelModel::IdRole).toLongLong() == 10 &&
+               model.data(model.index(0), IptvChannelModel::NameRole).toString() == QStringLiteral("Fav News") &&
+               model.data(model.index(0), IptvChannelModel::IsFavoriteRole).toBool() &&
+               model.data(model.index(0), IptvChannelModel::NowTitleRole).toString() == QStringLiteral("Evening News") &&
+               model.data(model.index(0), IptvChannelModel::NextTitleRole).toString() == QStringLiteral("Weather"),
+           "IptvChannelModel::data returns typed role values accurately");
+
+    const int resetsBeforeAppend = resetCount;
+    QVariantList page1{
+        QVariantMap{{QStringLiteral("id"), 2}, {QStringLiteral("name"), QStringLiteral("Duplicate 2")}, {QStringLiteral("isFavorite"), false}},
+        QVariantMap{{QStringLiteral("id"), 5}, {QStringLiteral("name"), QStringLiteral("Ch 5")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("url"), QStringLiteral("http://tv/5")}, {QStringLiteral("isFavorite"), false}},
+        QVariantMap{{QStringLiteral("id"), 8}, {QStringLiteral("name"), QStringLiteral("Ch 8")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("url"), QStringLiteral("http://tv/8")}, {QStringLiteral("isFavorite"), false}},
+    };
+    model.appendChannels(page1);
+    expect(model.rowCount() == 4 && resetCount == resetsBeforeAppend &&
+               insertedCount == 1 && insertedFirst == 2 && insertedLast == 3,
+           "IptvChannelModel::appendChannels emits rowsInserted(2,3) with zero modelReset and deduplicates existing IDs");
+
+    const int resetsBeforeFav = resetCount;
+    const bool okFav = model.setFavoriteById(5, true);
+    expect(okFav && resetCount == resetsBeforeFav && dataChangedCount >= 1 && movedCount == 1,
+           "IptvChannelModel::setFavoriteById(5, true) emits dataChanged + rowsMoved with zero modelReset");
+    expect(model.rowOfId(5) == 0 && model.rowOfId(10) == 1 && model.rowOfId(2) == 2 && model.rowOfId(8) == 3,
+           "IptvChannelModel maintains deterministic (isFavorite DESC, id ASC) order and ID index after fav=true");
+
+    const bool okUnfav = model.setFavoriteById(5, false);
+    expect(okUnfav && resetCount == resetsBeforeFav && movedCount == 2,
+           "IptvChannelModel::setFavoriteById(5, false) moves row back via rowsMoved without modelReset");
+    expect(model.rowOfId(10) == 0 && model.rowOfId(2) == 1 && model.rowOfId(5) == 2 && model.rowOfId(8) == 3,
+           "IptvChannelModel maintains deterministic (isFavorite DESC, id ASC) order and ID index after fav=false");
+    expect(model.findByUrl(QStringLiteral("http://tv/5")).value(QStringLiteral("id")).toLongLong() == 5,
+           "IptvChannelModel::findByUrl resolves loaded channel metadata");
+
+    bool fetchTriggered = false;
+    model.setFetchCallbacks([]() { return true; }, [&]() { fetchTriggered = true; });
+    expect(model.canFetchMore(QModelIndex()), "IptvChannelModel::canFetchMore delegates to callback");
+    model.fetchMore(QModelIndex());
+    expect(fetchTriggered, "IptvChannelModel::fetchMore delegates to callback");
+
+    // 20,000-channel favorite-toggle benchmark: IptvChannelModel O(1) lookup + move vs legacy QVariantList stable_sort
+    QVariantList bigList;
+    bigList.reserve(20000);
+    for (int i = 1; i <= 20000; ++i) {
+        bigList.append(QVariantMap{
+            {QStringLiteral("id"), i},
+            {QStringLiteral("name"), QStringLiteral("Channel %1").arg(i)},
+            {QStringLiteral("groupName"), QStringLiteral("Group %1").arg(i % 20)},
+            {QStringLiteral("url"), QStringLiteral("http://tv.example/%1.m3u8").arg(i)},
+            {QStringLiteral("isFavorite"), i <= 50},
+        });
+    }
+    IptvChannelModel benchModel;
+    benchModel.setChannels(bigList);
+    QElapsedTimer tModel;
+    tModel.start();
+    benchModel.setFavoriteById(15000, true);
+    const double modelToggleMs = static_cast<double>(tModel.nsecsElapsed()) / 1e6;
+
+    QVariantList legacyList = bigList;
+    QElapsedTimer tLegacy;
+    tLegacy.start();
+    for (int i = 0; i < legacyList.size(); ++i) {
+        QVariantMap ch = legacyList[i].toMap();
+        if (ch.value(QStringLiteral("id")).toLongLong() == 15000) {
+            ch[QStringLiteral("isFavorite")] = true;
+            legacyList[i] = ch;
+            break;
+        }
+    }
+    std::stable_sort(legacyList.begin(), legacyList.end(), [](const QVariant &a, const QVariant &b) {
+        const QVariantMap ma = a.toMap();
+        const QVariantMap mb = b.toMap();
+        const bool fa = ma.value(QStringLiteral("isFavorite")).toBool();
+        const bool fb = mb.value(QStringLiteral("isFavorite")).toBool();
+        if (fa != fb) return fa > fb;
+        return ma.value(QStringLiteral("id")).toLongLong() < mb.value(QStringLiteral("id")).toLongLong();
+    });
+    const double legacyToggleMs = static_cast<double>(tLegacy.nsecsElapsed()) / 1e6;
+    std::fprintf(stderr,
+                 "[BENCH 20k IPTV FavToggle] IptvChannelModel: %.3fms | legacy QVariantList stable_sort: %.3fms\n",
+                 modelToggleMs, legacyToggleMs);
+    expect(benchModel.rowOfId(15000) == 50 && modelToggleMs < legacyToggleMs,
+           "IptvChannelModel O(1) indexed favorite toggle on 20k channels is faster than legacy QVariantList stable_sort");
+}
+
 void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
     const QString sockPath = UrlSanitizer::privateRuntimeDir() +
                              QStringLiteral("/luma-ctest-iptv-%1.sock").arg(QCoreApplication::applicationPid());
@@ -3345,10 +3565,11 @@ void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
 
     QList<QVariantMap> listCalls;
     int toggleCalls = 0;
+    bool delayNextNewsQuery = false;
 
-    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&srv, &listCalls, &toggleCalls]() {
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&srv, &listCalls, &toggleCalls, &delayNextNewsQuery]() {
         while (QLocalSocket *c = srv.nextPendingConnection()) {
-            QObject::connect(c, &QLocalSocket::readyRead, c, [c, &listCalls, &toggleCalls]() {
+            QObject::connect(c, &QLocalSocket::readyRead, c, [c, &listCalls, &toggleCalls, &delayNextNewsQuery]() {
                 while (c->canReadLine()) {
                     const QByteArray raw = c->readLine();
                     const QJsonObject req = QJsonDocument::fromJson(raw).object();
@@ -3358,9 +3579,33 @@ void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
 
                     if (method == QStringLiteral("iptv.list")) {
                         listCalls.append(params.toVariantMap());
+                        const QString grp = params.value(QStringLiteral("group")).toString();
+                        const QString qry = params.value(QStringLiteral("query")).toString();
+                        auto sendResp = [c, id](const QJsonObject &result) {
+                            QJsonObject resp{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id}, {QStringLiteral("result"), result}};
+                            c->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + "\n");
+                            c->flush();
+                        };
+
                         QJsonObject result;
                         result[QStringLiteral("ok")] = true;
-                        if (!params.contains(QStringLiteral("afterId"))) {
+                        if (grp == QStringLiteral("Sports") && qry == QStringLiteral("goal")) {
+                            QJsonArray chs;
+                            chs.append(QJsonObject{{QStringLiteral("id"), 99}, {QStringLiteral("name"), QStringLiteral("Goal Sports HD")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("isFavorite"), false}});
+                            result[QStringLiteral("channels")] = chs;
+                            result[QStringLiteral("groups")] = QJsonArray{QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")};
+                            result[QStringLiteral("total")] = 1;
+                            result[QStringLiteral("hasMore")] = false;
+                            sendResp(result);
+                        } else if (grp == QStringLiteral("News") && delayNextNewsQuery) {
+                            delayNextNewsQuery = false;
+                            QJsonArray chs;
+                            chs.append(QJsonObject{{QStringLiteral("id"), 77}, {QStringLiteral("name"), QStringLiteral("Stale News")}, {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("isFavorite"), false}});
+                            result[QStringLiteral("channels")] = chs;
+                            result[QStringLiteral("total")] = 1;
+                            result[QStringLiteral("hasMore")] = false;
+                            QTimer::singleShot(120, c, [sendResp, result]() { sendResp(result); });
+                        } else if (!params.contains(QStringLiteral("afterId"))) {
                             QJsonArray chs;
                             chs.append(QJsonObject{{QStringLiteral("id"), 10}, {QStringLiteral("name"), QStringLiteral("Fav News")}, {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("isFavorite"), true}});
                             chs.append(QJsonObject{{QStringLiteral("id"), 2}, {QStringLiteral("name"), QStringLiteral("Channel 2")}, {QStringLiteral("groupName"), QStringLiteral("News")}, {QStringLiteral("isFavorite"), false}});
@@ -3368,16 +3613,15 @@ void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
                             result[QStringLiteral("groups")] = QJsonArray{QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")};
                             result[QStringLiteral("total")] = 4;
                             result[QStringLiteral("hasMore")] = true;
+                            sendResp(result);
                         } else {
                             QJsonArray chs;
                             chs.append(QJsonObject{{QStringLiteral("id"), 5}, {QStringLiteral("name"), QStringLiteral("Channel 5")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("isFavorite"), false}});
                             chs.append(QJsonObject{{QStringLiteral("id"), 8}, {QStringLiteral("name"), QStringLiteral("Channel 8")}, {QStringLiteral("groupName"), QStringLiteral("Sports")}, {QStringLiteral("isFavorite"), false}});
                             result[QStringLiteral("channels")] = chs;
                             result[QStringLiteral("hasMore")] = false;
+                            sendResp(result);
                         }
-                        QJsonObject resp{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")}, {QStringLiteral("id"), id}, {QStringLiteral("result"), result}};
-                        c->write(QJsonDocument(resp).toJson(QJsonDocument::Compact) + "\n");
-                        c->flush();
                     } else if (method == QStringLiteral("iptv.toggle_fav")) {
                         ++toggleCalls;
                         QJsonObject result{{QStringLiteral("ok"), true}, {QStringLiteral("isFavorite"), true}};
@@ -3394,58 +3638,96 @@ void testHubClientIptvKeysetPaginationAndInPlaceFavorite() {
     HubClient client(nullptr);
     client.setSocketPath(sockPath);
 
-    int changedCount = 0;
-    QEventLoop loadLoop;
-    QTimer loadGuard;
-    loadGuard.setSingleShot(true);
-    QObject::connect(&loadGuard, &QTimer::timeout, &loadLoop, &QEventLoop::quit);
-    QObject::connect(&client, &HubClient::iptvChanged, &client, [&]() {
-        ++changedCount;
-        if (client.iptvChannels().size() == 4) loadLoop.quit();
-    });
-    loadGuard.start(3000);
-    client.refreshIptv();
-    loadLoop.exec();
+    int iptvChangedCount = 0;
+    int modelResetCount = 0;
+    int rowsInsertedCount = 0;
+    int rowsMovedCount = 0;
+    QObject::connect(&client, &HubClient::iptvChanged, &client, [&]() { ++iptvChangedCount; });
+    QObject::connect(client.iptvModel(), &QAbstractItemModel::modelReset, &client, [&]() { ++modelResetCount; });
+    QObject::connect(client.iptvModel(), &QAbstractItemModel::rowsInserted, &client, [&]() { ++rowsInsertedCount; });
+    QObject::connect(client.iptvModel(), &QAbstractItemModel::rowsMoved, &client, [&]() { ++rowsMovedCount; });
 
-    expect(listCalls.size() == 2, "HubClient::refreshIptv issues 2 paginated iptv.list RPCs for 2-page playlist");
-    expect(listCalls.size() >= 1 && listCalls[0].value(QStringLiteral("includeMeta")).toBool() &&
+    auto waitUntil = [](auto predicate, int timeoutMs = 2000) {
+        QElapsedTimer timer;
+        timer.start();
+        while (!predicate() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(5);
+        }
+        return predicate();
+    };
+    auto pumpMs = [](int ms) {
+        QElapsedTimer timer;
+        timer.start();
+        while (timer.elapsed() < ms) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(5);
+        }
+    };
+
+    // 1. Initial refresh fetches ONLY page 0 (no recursive drain!)
+    client.refreshIptv();
+    expect(waitUntil([&]() { return client.iptvModel()->rowCount() == 2 && !client.iptvLoading(); }),
+           "HubClient::refreshIptv loads initial page 0");
+    pumpMs(40);
+    expect(listCalls.size() == 1,
+           "HubClient::refreshIptv fetches only 1 bounded page instead of recursively draining");
+    expect(listCalls[0].value(QStringLiteral("limit")).toInt() == 150 &&
+               listCalls[0].value(QStringLiteral("includeMeta")).toBool() &&
                !listCalls[0].contains(QStringLiteral("afterId")),
-           "HubClient::fetchIptvPage requests includeMeta=true without cursor on page 0");
-    expect(listCalls.size() >= 2 && !listCalls[1].value(QStringLiteral("includeMeta")).toBool() &&
+           "HubClient::fetchIptvPage requests limit=150, includeMeta=true without cursor on page 0");
+    expect(client.iptvHasMore() && client.iptvTotal() == 4 &&
+               client.iptvGroups() == QStringList({QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")}),
+           "HubClient stores iptvHasMore, iptvTotal, and iptvGroups from page 0");
+
+    // 2. Explicit loadMoreIptv() appends page 1 via beginInsertRows() with zero modelReset
+    const int resetsBeforePage1 = modelResetCount;
+    client.loadMoreIptv();
+    expect(waitUntil([&]() { return client.iptvModel()->rowCount() == 4 && !client.iptvLoading(); }),
+           "HubClient::loadMoreIptv appends page 1");
+    expect(listCalls.size() == 2 && !listCalls[1].value(QStringLiteral("includeMeta")).toBool() &&
                !listCalls[1].value(QStringLiteral("afterFav")).toBool() &&
                listCalls[1].value(QStringLiteral("afterId")).toLongLong() == 2,
-           "HubClient::fetchIptvPage passes last channel (isFavorite, id) cursor and includeMeta=false after page 0");
-    expect(client.iptvChannels().size() == 4 && client.iptvTotal() == 4 &&
-               client.iptvGroups() == QStringList({QStringLiteral("全部"), QStringLiteral("News"), QStringLiteral("Sports")}),
-           "HubClient preserves iptvGroups and iptvTotal from page 0 across keyset pages");
+           "HubClient::loadMoreIptv passes last channel (isFavorite, id) cursor and includeMeta=false");
+    expect(modelResetCount == resetsBeforePage1 && rowsInsertedCount == 1 && !client.iptvHasMore(),
+           "HubClient::loadMoreIptv appends via beginInsertRows() with zero modelReset and clears iptvHasMore");
 
-    // Toggle favorite on channel id=5 (currently non-favorite): must patch in place without calling iptv.list!
+    // 3. Isolated playerIptvModel search does not touch main iptvModel
+    client.refreshPlayerIptv(QStringLiteral("Sports"), QStringLiteral("goal"));
+    expect(waitUntil([&]() { return client.playerIptvModel()->rowCount() == 1 && !client.playerIptvLoading(); }),
+           "HubClient::refreshPlayerIptv populates isolated playerIptvModel from server FTS query");
+    expect(client.iptvModel()->rowCount() == 4 && client.playerIptvModel()->rowCount() == 1 &&
+               client.playerIptvModel()->itemAt(0).value(QStringLiteral("id")).toInt() == 99,
+           "Searching in playerIptvModel preserves main iptvModel rows and cursor state");
+
+    // 4. Toggle favorite on channel id=5 updates model via dataChanged/rowsMoved without iptvChanged() or modelReset
     const int listCountBeforeToggle = listCalls.size();
-    const int changedBeforeToggle = changedCount;
-    QEventLoop favLoop;
-    QTimer favGuard;
-    favGuard.setSingleShot(true);
-    QObject::connect(&favGuard, &QTimer::timeout, &favLoop, &QEventLoop::quit);
-    QObject::connect(&client, &HubClient::iptvChanged, &favLoop, &QEventLoop::quit);
-    favGuard.start(2000);
+    const int changedBeforeToggle = iptvChangedCount;
+    const int resetsBeforeToggle = modelResetCount;
     client.toggleIptvFavorite(5);
-    favLoop.exec();
-
+    expect(waitUntil([&]() { return rowsMovedCount == 1; }),
+           "HubClient::toggleIptvFavorite moves row via beginMoveRows()");
     expect(toggleCalls == 1 && listCalls.size() == listCountBeforeToggle,
            "HubClient::toggleIptvFavorite issues 1 iptv.toggle_fav RPC and 0 iptv.list RPCs");
-    expect(changedCount > changedBeforeToggle,
-           "HubClient::toggleIptvFavorite emits iptvChanged() after in-place patch");
-    const QVariantList chs = client.iptvChannels();
-    expect(chs.size() == 4 &&
-               chs[0].toMap().value(QStringLiteral("id")).toInt() == 5 &&
-               chs[0].toMap().value(QStringLiteral("isFavorite")).toBool() &&
-               chs[1].toMap().value(QStringLiteral("id")).toInt() == 10 &&
-               chs[1].toMap().value(QStringLiteral("isFavorite")).toBool() &&
-               chs[2].toMap().value(QStringLiteral("id")).toInt() == 2 &&
-               !chs[2].toMap().value(QStringLiteral("isFavorite")).toBool() &&
-               chs[3].toMap().value(QStringLiteral("id")).toInt() == 8 &&
-               !chs[3].toMap().value(QStringLiteral("isFavorite")).toBool(),
-           "HubClient::toggleIptvFavorite patches isFavorite and re-sorts m_iptvChannels by (isFavorite DESC, id ASC)");
+    expect(iptvChangedCount == changedBeforeToggle && modelResetCount == resetsBeforeToggle,
+           "HubClient::toggleIptvFavorite emits neither iptvChanged() nor modelReset");
+    expect(client.iptvModel()->rowCount() == 4 &&
+               client.iptvModel()->rowOfId(5) == 0 &&
+               client.iptvModel()->data(client.iptvModel()->index(0), IptvChannelModel::IsFavoriteRole).toBool() &&
+               client.iptvModel()->rowOfId(10) == 1 &&
+               client.iptvModel()->rowOfId(2) == 2 &&
+               client.iptvModel()->rowOfId(8) == 3,
+           "HubClient::toggleIptvFavorite preserves deterministic (isFavorite DESC, id ASC) order in IptvChannelModel");
+
+    // 5. Stale sequence cancellation: delayed News response must not overwrite newer Sports/goal response
+    delayNextNewsQuery = true;
+    client.refreshIptv(QStringLiteral("News"), QString());
+    client.refreshIptv(QStringLiteral("Sports"), QStringLiteral("goal"));
+    expect(waitUntil([&]() { return client.iptvModel()->rowCount() == 1 && client.iptvModel()->rowOfId(99) == 0; }),
+           "Newer IPTV refresh completes immediately");
+    pumpMs(180);
+    expect(client.iptvModel()->rowCount() == 1 && client.iptvModel()->rowOfId(99) == 0,
+           "Stale IPTV response is cancelled and does not overwrite newer query results");
 
     srv.close();
     QFile::remove(sockPath);
@@ -6197,10 +6479,277 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
     }
 }
 
+void testMpvIpcTransportLinearReadCursorAndFraming() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
+        QElapsedTimer t;
+        t.start();
+        while (!pred() && t.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(2);
+        }
+        return pred();
+    };
+
+    // 1. Multi-line bursts, split frames across chunks, CRLF and whitespace trimming
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport framing test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-framing.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC framing server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock framing server");
+
+        QStringList receivedOrder;
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int, const QString &name, const QJsonValue &data) {
+                             receivedOrder.append(name + QLatin1Char('=') + data.toString());
+                         });
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            receivedOrder.append(QStringLiteral("file-loaded"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() {
+            ++seekCount;
+            receivedOrder.append(QStringLiteral("seek"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() {
+            ++restartCount;
+            receivedOrder.append(QStringLiteral("playback-restart"));
+        });
+
+        // Multi-line burst with CRLF, leading/trailing spaces/tabs, and blank lines
+        const QByteArray burst =
+            "  \t {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 1\"} \t\r\n"
+            "\r\n"
+            "   \t  \n"
+            "\t{\"event\":\"file-loaded\"}\r\n"
+            "  {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 2\"}  \n";
+        serverClient->write(burst);
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return receivedOrder.size() == 3; }),
+               "MpvIpcTransport dispatches CRLF/whitespace-trimmed multi-line burst in FIFO order");
+        expect(receivedOrder == QStringList({
+                   QStringLiteral("sub-text=Line 1"),
+                   QStringLiteral("file-loaded"),
+                   QStringLiteral("sub-text=Line 2"),
+               }) && fileLoadedCount == 1,
+               "MpvIpcTransport preserves exact FIFO order and skips blank lines");
+
+        // Split frames across chunks: partial line without newline must be buffered
+        serverClient->write("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-te");
+        serverClient->flush();
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(receivedOrder.size() == 3,
+               "MpvIpcTransport buffers partial trailing frame without premature dispatch");
+
+        // Complete first split frame and start a second split frame in the same chunk
+        serverClient->write("xt\",\"data\":\"Split A\"}\r\n{\"event\":\"se");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 4; }),
+               "MpvIpcTransport completes first split frame while preserving second partial fragment");
+        expect(receivedOrder.last() == QStringLiteral("sub-text=Split A") && seekCount == 0,
+               "MpvIpcTransport dispatches completed split frame accurately");
+
+        // Finish second split frame plus a third frame
+        serverClient->write("ek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 6; }),
+               "MpvIpcTransport dispatches second split frame and subsequent frame");
+        expect(seekCount == 1 && restartCount == 1
+                   && receivedOrder[4] == QStringLiteral("seek")
+                   && receivedOrder[5] == QStringLiteral("playback-restart"),
+               "MpvIpcTransport maintains FIFO order across split frame boundaries");
+
+        transport.disconnectSocket();
+    }
+
+    // 2. Oversized buffer clearing at kMaxReadBufferBytes (2 MiB) and recovery
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport overflow test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-overflow.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC overflow server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock overflow server");
+
+        int seekCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+
+        // Write > 2 MiB without any newline to trigger kMaxReadBufferBytes clearing
+        const QByteArray oversized(2 * 1024 * 1024 + 4096, 'x');
+        serverClient->write(oversized);
+        serverClient->flush();
+        expect(waitUntil([&]() { return serverClient->bytesToWrite() == 0; }, 5000),
+               "Mock overflow server drains >2 MiB payload");
+        for (int i = 0; i < 15; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(seekCount == 0 && transport.isConnected(),
+               "MpvIpcTransport clears oversized read buffer without disconnecting");
+
+        // Subsequent valid newline-terminated frame must still be parsed cleanly
+        serverClient->write("{\"event\":\"seek\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return seekCount == 1; }),
+               "MpvIpcTransport recovers cleanly after kMaxReadBufferBytes overflow clear");
+
+        transport.disconnectSocket();
+    }
+
+    // 3. Re-entrant disconnectSocket() during multi-line burst stops dispatch cleanly
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport re-entrancy test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-reentrant.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC re-entrancy server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock re-entrancy server");
+
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            transport.disconnectSocket();
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() { ++restartCount; });
+
+        serverClient->write("{\"event\":\"file-loaded\"}\n{\"event\":\"seek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return fileLoadedCount == 1; }),
+               "MpvIpcTransport dispatches first event before re-entrant disconnectSocket()");
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(fileLoadedCount == 1 && seekCount == 0 && restartCount == 0
+                   && !transport.isActive() && !transport.isConnected(),
+               "MpvIpcTransport stops dispatching remaining burst lines after re-entrant disconnectSocket()");
+    }
+
+    // 4. Repeatable 2,000-line (~500 KiB) JSON burst benchmark
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport burst benchmark");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-bench.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC benchmark server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock benchmark server");
+
+        constexpr int kLineCount = 2000;
+        const QByteArray pad(180, 'p');
+        QByteArray burst;
+        burst.reserve(kLineCount * 260);
+        for (int i = 0; i < kLineCount; ++i) {
+            burst.append("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"seq-");
+            burst.append(QByteArray::number(i));
+            burst.append('-');
+            burst.append(pad);
+            burst.append("\"}\n");
+        }
+        expect(burst.size() >= 480 * 1024 && burst.size() <= 600 * 1024,
+               "MpvIpcTransport benchmark payload is ~500 KiB for 2,000 JSON lines");
+
+        int receivedCount = 0;
+        bool fifoIntact = true;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int propId, const QString &name, const QJsonValue &data) {
+                             if (propId != 34 || name != QLatin1String("sub-text")) {
+                                 fifoIntact = false;
+                             } else {
+                                 const QString expectedPrefix =
+                                     QStringLiteral("seq-") + QString::number(receivedCount) + QLatin1Char('-');
+                                 if (!data.toString().startsWith(expectedPrefix)) {
+                                     fifoIntact = false;
+                                 }
+                             }
+                             ++receivedCount;
+                         });
+
+        QElapsedTimer benchTimer;
+        benchTimer.start();
+        serverClient->write(burst);
+        serverClient->flush();
+
+        const bool completed = waitUntil([&]() { return receivedCount == kLineCount; }, 5000);
+        const qint64 elapsedMs = benchTimer.elapsed();
+        std::cout << "[BENCH] MpvIpcTransport 2000-line (" << burst.size()
+                  << " bytes) JSON burst parsed in " << elapsedMs << " ms" << std::endl;
+
+        expect(completed && receivedCount == kLineCount && fifoIntact,
+               "MpvIpcTransport emits all 2,000 propertyChanged signals in exact FIFO order");
+        expect(elapsedMs < 2000,
+               "MpvIpcTransport parses 2,000-line (~500 KiB) JSON burst in linear time (<2000 ms)");
+
+        transport.disconnectSocket();
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
-    QCoreApplication app(argc, argv);
+    if (qEnvironmentVariableIsEmpty("QT_QPA_PLATFORM")) {
+        qputenv("QT_QPA_PLATFORM", "offscreen");
+    }
+    QGuiApplication app(argc, argv);
     testUrlSanitizer();
     testSafeDispatch();
     testHwDecRouter();
@@ -6220,6 +6769,7 @@ int main(int argc, char *argv[]) {
     testHubClientBatch2SearchAndOversizedFrame();
     testHubClientBatch3ReconnectHistoryAndProgressRetry();
     testHubClientForgeAndAudioRpcs();
+    testIptvChannelModel();
     testHubClientIptvKeysetPaginationAndInPlaceFavorite();
     testDisplayColorProbe();
     testVulkanTelemetryVramMath();
@@ -6246,6 +6796,7 @@ int main(int argc, char *argv[]) {
     testAsyncDisplayColorProbeAndStaleGeneration();
     testAsyncMpvPropertyHelpersAndWorkerCancellation();
     testUnifiedMpvIpcTransportAndAdapters();
+    testMpvIpcTransportLinearReadCursorAndFraming();
     testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
     return g_failures == 0 ? 0 : 1;
 }

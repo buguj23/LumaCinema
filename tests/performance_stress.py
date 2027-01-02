@@ -567,7 +567,7 @@ def main():
             original = real_runtime / name
             if original.exists():
                 (run / name).symlink_to(original)
-        env = {**os.environ, "XDG_DATA_HOME": str(data), "XDG_RUNTIME_DIR": str(run), "XDG_CONFIG_HOME": str(config), "XDG_CACHE_HOME": str(sandbox / "cache"), "LUMA_MCP_PORT": "0", "LUMA_HUB_SOCKET": str(run / "hub.sock"), "LUMA_NO_AUTOSPAWN_HUB": "1", "LUMA_ENABLE_VERIFY": "1", "LUMA_VERIFY_OUT_DIR": str(sandbox / "captures")}
+        env = {**os.environ, "XDG_DATA_HOME": str(data), "XDG_RUNTIME_DIR": str(run), "XDG_CONFIG_HOME": str(config), "XDG_CACHE_HOME": str(sandbox / "cache"), "LUMA_HUB_SOCKET": str(run / "hub.sock"), "LUMA_NO_AUTOSPAWN_HUB": "1", "LUMA_ENABLE_VERIFY": "1", "LUMA_VERIFY_OUT_DIR": str(sandbox / "captures")}
         if (real_runtime / "pulse/native").exists():
             env["PULSE_SERVER"] = "unix:" + str(real_runtime / "pulse/native")
             env["PULSE_RUNTIME_PATH"] = str(real_runtime / "pulse")
@@ -608,74 +608,6 @@ def main():
         paths = [str(sandbox / "catalog" / f"{i:06d}.mkv") for i in range(8)]
         mixed = [("library.list", {"limit": 100}), ("library.list", {"query": "Interstellar", "limit": 100}), ("library.list", {"query": "地球", "limit": 100}), ("favorites.list", {"limit": 100}), ("history.list", {"limit": 100}), ("hub.ping", {}), ("library.list", {"limit": 100, "offset": 25000}), ("history.save", {"path": paths[0], "position": 123.0, "duration": 7200.0}), ("favorites.toggle", {"path": paths[1]}), ("settings.set", {"key": "perf_fixture", "value": "true"})]
         scenario("mixed_read_write_c32", sock, mixed, 32, args.soak)
-
-        info = rpc(sock, "hub.mcp_info")
-        from urllib.parse import urlparse
-        port = urlparse(info["endpoint"]).port
-        token = info["token"]
-        async def http_request(body):
-            reader, writer = await asyncio.open_connection("127.0.0.1", port)
-            payload = json.dumps(body).encode()
-            headers = f"POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {len(payload)}\r\n\r\n".encode()
-            try:
-                writer.write(headers + payload)
-                await writer.drain()
-                data = await asyncio.wait_for(reader.read(), 10)
-                head, _, content = data.partition(b"\r\n\r\n")
-                return int(head.split()[1]), json.loads(content)
-            finally:
-                writer.close()
-                await writer.wait_closed()
-
-        async def mcp_load(concurrency):
-            stop_at = time.monotonic() + args.duration
-            statuses = collections.Counter()
-            errors = collections.Counter()
-            durations = []
-            async def worker():
-                while time.monotonic() < stop_at:
-                    start = time.monotonic()
-                    try:
-                        status, content = await http_request({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-                        statuses[status] += 1
-                        if status == 200 and "error" in content:
-                            errors["rpc_error"] += 1
-                        durations.append((time.monotonic() - start) * 1000)
-                    except Exception as error:
-                        errors[type(error).__name__] += 1
-            start = time.monotonic()
-            await asyncio.gather(*(worker() for _ in range(concurrency)))
-            return {"concurrency": concurrency, "elapsed_s": round(time.monotonic() - start, 3), "statuses": dict(statuses), "errors": dict(errors), "p50_ms": percentile(durations, .5), "p95_ms": percentile(durations, .95), "p99_ms": percentile(durations, .99)}
-        report["mcp_load"] = []
-        for concurrency in (() if args.skip_load else (1, 32, 96)):
-            monitor.phase = "mcp_c" + str(concurrency)
-            result = asyncio.run(mcp_load(concurrency))
-            report["mcp_load"].append(result)
-            print(json.dumps({"mcp": result}), flush=True)
-            accepted = {"200", "503"} if concurrency > 64 else {"200"}
-            check("mcp_load_c" + str(concurrency), not result["errors"] and bool(result["statuses"].get(200)) and set(map(str, result["statuses"])) <= accepted, result)
-            save()
-
-        async def overload():
-            held = []
-            try:
-                for _ in range(64):
-                    reader, writer = await asyncio.open_connection("127.0.0.1", port)
-                    writer.write(b"POST /mcp HTTP/1.1\r\n")
-                    await writer.drain()
-                    held.append((reader, writer))
-                await asyncio.sleep(.2)
-                status, _ = await http_request({"jsonrpc": "2.0", "id": 1, "method": "ping"})
-                unix_health = await asyncio.to_thread(rpc, sock, "hub.ping")
-                return {"held_connections": len(held), "excess_status": status, "unix_status": unix_health.get("status")}
-            finally:
-                for _, writer in held:
-                    writer.close()
-                await asyncio.gather(*(writer.wait_closed() for _, writer in held), return_exceptions=True)
-        overload_result = asyncio.run(overload())
-        check("mcp_overload", overload_result["excess_status"] == 503 and overload_result["unix_status"] == "ok", overload_result)
-        time.sleep(.3)
-        check("mcp_recovery", asyncio.run(http_request({"jsonrpc": "2.0", "id": 1, "method": "ping"}))[0] == 200, "healthy request after held connections close")
 
         scan_dir = sandbox / "scan"
         scan_dir.mkdir()
@@ -918,7 +850,7 @@ def main():
         for log in logs:
             log.close()
         report["finished"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        report["passed"] = not report.get("fatal_error") and all(c["passed"] for c in report["checks"]) and all(s["errors"] == 0 for s in report["scenarios"]) and all(not s["errors"] for s in report.get("mcp_load", []))
+        report["passed"] = not report.get("fatal_error") and all(c["passed"] for c in report["checks"]) and all(s["errors"] == 0 for s in report["scenarios"])
 
         baseline_doc = build_baseline_document(report, thresholds=thresholds)
         if args.write_baseline is not None:

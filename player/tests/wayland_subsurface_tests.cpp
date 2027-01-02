@@ -3,9 +3,12 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QGuiApplication>
+#include <QQuickWindow>
 #include <QRectF>
 #include <QSize>
 #include <QStringList>
+#include <QTimer>
 
 #include <atomic>
 #include <chrono>
@@ -799,6 +802,8 @@ struct MockMpvClient {
     std::atomic<bool> testNonEmptyInputOverride{false};
     std::atomic<bool> testShmFdForwarding{false};
     std::atomic<bool> testColorSurfaceRequest{false};
+    std::atomic<bool> requestFrameCallback{false};
+    std::atomic<int> frameCallbackDoneCount{0};
     std::atomic<int> configureCount{0};
     std::atomic<int32_t> lastWidth{0};
     std::atomic<int32_t> lastHeight{0};
@@ -913,6 +918,21 @@ struct MockMpvClient {
                 ready.store(true);
 
                 while (!shouldDisconnect.load()) {
+                    if (requestFrameCallback.exchange(false) && surface) {
+                        wl_callback *cb = wl_surface_frame(surface);
+                        static const wl_callback_listener kCbListener = {
+                            [](void *data, wl_callback *c, uint32_t) {
+                                auto *self = static_cast<MockMpvClient *>(data);
+                                self->frameCallbackDoneCount.fetch_add(1);
+                                wl_callback_destroy(c);
+                            },
+                        };
+                        if (cb) {
+                            wl_callback_add_listener(cb, &kCbListener, this);
+                            wl_surface_commit(surface);
+                            wl_display_flush(dpy);
+                        }
+                    }
                     wl_display_flush(dpy);
                     wl_display_dispatch_pending(dpy);
                     if (wl_display_prepare_read(dpy) == 0) {
@@ -1312,6 +1332,180 @@ void testColorManagementForwarding() {
               << std::endl;
 #endif
 }
+
+// ============================================================================
+// Test 5: Single viewport geometry owner (no full-window resize overwrite) +
+//         parent window visibility & destruction teardown hooks
+// ============================================================================
+void testSingleViewportOwnerAndWindowLifecycleHooks() {
+    HostHarness harness(/*advertiseColorManagement=*/true);
+    expect(harness.init(), "MockWaylandCompositor starts for single geometry owner test");
+    if (!harness.hostAdapter) return;
+
+    QQuickWindow parentWindow;
+    parentWindow.resize(1600, 900);
+    parentWindow.show();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+    harness.hostAdapter->attachWindow(&parentWindow);
+
+    WaylandSubsurfaceMpvHost host(harness.hostAdapter.get());
+    host.setResizeDebounceMs(10);
+    expect(host.start() && host.isServerRunning(),
+           "WaylandSubsurfaceMpvHost starts with attached QQuickWindow");
+
+    const int clientFd = host.takeClientSocketFd();
+    MockMpvClient mpvClient;
+    mpvClient.start(clientFd);
+    expect(pumpQtUntil([&]() { return mpvClient.ready.load() && host.isSubsurfaceAttached(); }),
+           "Mock mpv client attaches subsurface with attached QQuickWindow");
+
+    // Apply inset viewport hole rect (smaller than 1600x900 full window)
+    host.setViewportGeometry(QRectF(240.0, 60.0, 1120.0, 630.0), 1.25);
+    expect(pumpQtUntil([&]() {
+               return mpvClient.lastWidth.load() == 1120
+                      && mpvClient.lastHeight.load() == 630
+                      && !host.isSyncResizeActive();
+           }),
+           "Inset viewport hole rect (1120x630) configures and settles cleanly");
+
+    int statsSignalsOnWindowResize = 0;
+    const QMetaObject::Connection statsConn = QObject::connect(
+        &host, &WaylandSubsurfaceMpvHost::statsChanged, &host, [&]() { ++statsSignalsOnWindowResize; });
+    const int configuresBeforeWindowResize = mpvClient.configureCount.load();
+
+    // Resizing the parent QQuickWindow must NOT overwrite subsurface geometry with full-window dimensions
+    parentWindow.resize(1920, 1080);
+    for (int i = 0; i < 10; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(4));
+    }
+    expect(host.currentLogicalSize() == QSize(1120, 630),
+           "Parent QQuickWindow resize does not overwrite subsurface geometry with full-window size");
+    expect(!host.isSyncResizeActive(),
+           "Parent QQuickWindow resize alone does not enter synchronized resize mode");
+    expect(statsSignalsOnWindowResize == 0,
+           "Parent QQuickWindow resize alone emits zero extra statsChanged signals");
+    expect(mpvClient.configureCount.load() == configuresBeforeWindowResize,
+           "Parent QQuickWindow resize alone sends zero competing xdg_toplevel configures");
+    QObject::disconnect(statsConn);
+
+    // Viewport controller subsequently pushes the updated inset hole rect
+    host.setViewportGeometry(QRectF(240.0, 60.0, 1440.0, 810.0), 1.25);
+    expect(pumpQtUntil([&]() {
+               return mpvClient.lastWidth.load() == 1440
+                      && mpvClient.lastHeight.load() == 810
+                      && !host.isSyncResizeActive();
+           }),
+           "Subsequent viewport hole rect update (1440x810) applies cleanly");
+
+    // Parent window visibility hook must still trigger clean subsurface teardown
+    bool hideSurfaceLost = false;
+    QObject::connect(&host, &WaylandSubsurfaceMpvHost::surfaceLost, &host,
+                     [&](const QString &) { hideSurfaceLost = true; });
+    parentWindow.hide();
+    expect(pumpQtUntil([&]() { return hideSurfaceLost && !host.isServerRunning() && !host.isReady(); }),
+           "Hiding parent QQuickWindow still triggers clean subsurface teardown and surfaceLost");
+    host.disconnect();
+    mpvClient.stop();
+
+    // Parent window destruction hook must still trigger clean subsurface teardown
+    {
+        auto *ephemeralWin = new QQuickWindow();
+        ephemeralWin->resize(1280, 720);
+        ephemeralWin->show();
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+        harness.hostAdapter->attachWindow(ephemeralWin);
+        host.setDisplayAdapter(harness.hostAdapter.get());
+
+        bool destroySurfaceLost = false;
+        QObject::connect(&host, &WaylandSubsurfaceMpvHost::surfaceLost, &host,
+                         [&](const QString &) { destroySurfaceLost = true; });
+        expect(host.start() && host.isServerRunning(),
+               "WaylandSubsurfaceMpvHost restarts with ephemeral QQuickWindow");
+        delete ephemeralWin;
+        expect(pumpQtUntil([&]() { return destroySurfaceLost && !host.isServerRunning() && !host.isReady(); }),
+               "Destroying parent QQuickWindow triggers clean subsurface teardown and surfaceLost");
+        host.disconnect();
+    }
+    host.teardown();
+}
+
+// ============================================================================
+// Test 6: Dirty-flagged server client flushing (zero flushes on idle Qt ticks)
+// ============================================================================
+void testDirtyFlaggedServerClientFlushes() {
+    HostHarness harness(/*advertiseColorManagement=*/true);
+    expect(harness.init(), "MockWaylandCompositor starts for dirty-flagged flush test");
+    if (!harness.hostAdapter) return;
+
+    WaylandSubsurfaceMpvHost host(harness.hostAdapter.get());
+    host.setResizeDebounceMs(10);
+    expect(host.start() && host.isServerRunning(),
+           "WaylandSubsurfaceMpvHost starts for dirty-flagged flush test");
+
+    const int clientFd = host.takeClientSocketFd();
+    MockMpvClient mpvClient;
+    mpvClient.start(clientFd);
+    expect(pumpQtUntil([&]() { return mpvClient.ready.load() && host.isSubsurfaceAttached(); }),
+           "Mock mpv client attaches subsurface for dirty-flagged flush test");
+
+    // Let initial handshake and configure settle completely
+    wl_display_roundtrip(harness.hostDisplay);
+    for (int i = 0; i < 8; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+
+    const uint64_t flushesBeforeIdle = host.serverClientFlushCount();
+    int idleTimerTicks = 0;
+    QTimer idleTicker;
+    idleTicker.setInterval(2);
+    QObject::connect(&idleTicker, &QTimer::timeout, &host, [&]() { ++idleTimerTicks; });
+    idleTicker.start();
+
+    expect(pumpQtUntil([&]() { return idleTimerTicks >= 12; }, 1500),
+           "Idle Qt event-loop ticks execute repeatedly while Wayland host queue is empty");
+    idleTicker.stop();
+    QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+
+    expect(host.serverClientFlushCount() == flushesBeforeIdle,
+           "Idle Qt event-loop cycles with zero pending host Wayland events invoke zero wl_display_flush_clients calls");
+
+    // Queued outbound xdg_toplevel configure must mark dirty and flush promptly
+    host.setViewportGeometry(QRectF(12.0, 8.0, 1366.0, 768.0), 1.0);
+    expect(pumpQtUntil([&]() {
+               return mpvClient.lastWidth.load() == 1366
+                      && mpvClient.lastHeight.load() == 768
+                      && !host.isSyncResizeActive();
+           }, 2000),
+           "Queued xdg_toplevel configure flushes promptly and reaches mock client");
+    const uint64_t flushesAfterConfigure = host.serverClientFlushCount();
+    expect(flushesAfterConfigure > flushesBeforeIdle,
+           "Outbound xdg_toplevel configure increments serverClientFlushCount");
+
+    // Subsequent idle cycles after flush must again invoke zero client flushes
+    for (int i = 0; i < 10; ++i) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 5);
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    expect(host.serverClientFlushCount() == flushesAfterConfigure,
+           "Post-configure idle Qt cycles invoke zero additional wl_display_flush_clients calls");
+
+    // Queued host-to-client Wayland event (wl_surface.frame -> wl_callback.done on hostQueue)
+    // must mark server clients dirty and flush promptly to the mock client
+    const uint64_t flushesBeforeHostEvent = host.serverClientFlushCount();
+    mpvClient.requestFrameCallback.store(true);
+    expect(pumpQtUntil([&]() {
+               wl_display_roundtrip(harness.hostDisplay);
+               return mpvClient.frameCallbackDoneCount.load() >= 1;
+           }, 2000),
+           "Host-to-client wl_callback.done event dispatches through hostQueue and flushes promptly");
+    expect(host.serverClientFlushCount() > flushesBeforeHostEvent,
+           "Dispatched host-to-client Wayland event increments serverClientFlushCount");
+
+    mpvClient.stop();
+    host.teardown();
+}
 #endif // LUMA_HAS_WL_XDG_SHELL
 
 #endif // Q_OS_UNIX && LUMA_HAS_WAYLAND_NATIVE && LUMA_HAS_WAYLAND_SERVER
@@ -1319,13 +1513,15 @@ void testColorManagementForwarding() {
 } // namespace
 
 int main(int argc, char **argv) {
-    QCoreApplication app(argc, argv);
+    QGuiApplication app(argc, argv);
 
 #if defined(Q_OS_UNIX) && defined(LUMA_HAS_WAYLAND_NATIVE) && defined(LUMA_HAS_WAYLAND_SERVER) && defined(LUMA_HAS_WL_XDG_SHELL)
     testSubsurfaceAttachmentPlaceBelowAndEmptyInputRegion();
     testSocketCloexecScmRightsAndFdHygiene();
     testRapidPausedResizeBursts();
     testColorManagementForwarding();
+    testSingleViewportOwnerAndWindowLifecycleHooks();
+    testDirtyFlaggedServerClientFlushes();
 #else
     expect(false, "wayland_subsurface_tests requires Wayland client/server + xdg-shell protocol headers");
 #endif
