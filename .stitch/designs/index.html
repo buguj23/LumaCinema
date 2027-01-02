@@ -232,23 +232,23 @@
 </div>
 </div>
 </section>
-<!-- Dual-Engine Playback Band -->
+<!-- Route A Playback Band -->
 <section class="max-w-7xl mx-auto px-6 mt-24" id="architecture">
 <div class="mb-10">
 <span class="font-label-xs text-label-xs text-primary uppercase tracking-widest">Playback Architecture</span>
-<h2 class="font-headline-lg text-headline-lg text-ink-primary mt-2">Dual-Engine Precision Pipeline</h2>
+<h2 class="font-headline-lg text-headline-lg text-ink-primary mt-2">Route A Precision Pipeline</h2>
 </div>
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-<!-- Card 1: Default Engine -->
+<!-- Card 1: Tier 1 Shipped Engine -->
 <div class="bg-raised-card rounded-xl p-6 specular-rim border border-outline-variant/15 flex flex-col justify-between">
 <div>
 <div class="flex items-center justify-between gap-3 mb-4">
-<span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-label-xs text-label-xs">Default Engine</span>
-<span class="font-label-xs text-label-xs text-status-emerald">Zero-Copy Active</span>
+<span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-label-xs text-label-xs">Tier 1 · Shipped Main</span>
+<span class="font-label-xs text-label-xs text-status-emerald">Active Default</span>
 </div>
 <h3 class="font-headline-md text-headline-md text-ink-primary mb-3">libmpv + Direct HDR (gpu-next)</h3>
 <p class="font-body-md text-body-md text-ink-secondary mb-6">
-              Hardware-accelerated Vulkan/OpenGL scene-graph interop with zero-copy frame presentation, neural GLSL upscaling shaders, and native HDR10, HLG, and Dolby Vision tone mapping.
+              Production libmpv Vulkan/OpenGL scene-graph playback with neural GLSL upscaling shaders, display-sync frame pacing, and HDR10, HLG, and Dolby Vision tone mapping.
             </p>
 </div>
 <div class="pt-4 border-t border-outline-variant/15 grid grid-cols-2 gap-4">
@@ -262,29 +262,29 @@
 </div>
 </div>
 </div>
-<!-- Card 2: Experimental Opt-in -->
+<!-- Card 2: Tier 0 Planned Route A -->
 <div class="bg-raised-card rounded-xl p-6 specular-rim border border-outline-variant/15 flex flex-col justify-between">
 <div>
 <div class="flex items-center justify-between gap-3 mb-4">
-<span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/30 text-ink-secondary font-label-xs text-label-xs">Experimental Opt-in · Default OFF</span>
-<span class="font-label-xs text-label-xs text-ink-muted">LGPL-2.1 Isolated</span>
+<span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/30 text-ink-secondary font-label-xs text-label-xs">Tier 0 · Planned Route A</span>
+<span class="font-label-xs text-label-xs text-ink-muted">Standard Wayland</span>
 </div>
-<h3 class="font-headline-md text-headline-md text-ink-primary mb-3">Native FFmpeg + libplacebo</h3>
+<h3 class="font-headline-md text-headline-md text-ink-primary mb-3">WaylandSubsurfaceMpvHost</h3>
 <p class="font-body-md text-body-md text-ink-secondary mb-4">
-              Isolated <span class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</span> backend with live PQ/HLG tone &amp; gamut mapping and Dolby Vision frame fallback.
+              Planned <span class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">wl_subsurface</span> host driving stock Vulkan <span class="font-label-xs text-label-xs text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">mpv --vo=gpu-next</span> with standard Wayland protocols.
             </p>
 <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-outline-variant/20 mb-6">
-<span class="font-label-xs text-label-xs text-hdr-gold">Current output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode</span>
+<span class="font-label-xs text-label-xs text-hdr-gold">Not yet shipped in main; Tier 1 libmpv remains active default</span>
 </div>
 </div>
 <div class="pt-4 border-t border-outline-variant/15 grid grid-cols-2 gap-4">
 <div>
-<span class="font-label-xs text-label-xs text-ink-tertiary block">Isolation</span>
-<span class="font-body-sm text-body-sm text-ink-primary">dlopen() Boundary</span>
+<span class="font-label-xs text-label-xs text-ink-tertiary block">Wayland Path</span>
+<span class="font-body-sm text-body-sm text-ink-primary">Pure Standard Protocols</span>
 </div>
 <div>
-<span class="font-label-xs text-label-xs text-ink-tertiary block">Tone Mapping</span>
-<span class="font-body-sm text-body-sm text-ink-primary">libplacebo Spline</span>
+<span class="font-label-xs text-label-xs text-ink-tertiary block">Renderer</span>
+<span class="font-body-sm text-body-sm text-ink-primary">Stock mpv gpu-next</span>
 </div>
 </div>
 </div>

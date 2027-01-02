@@ -75,8 +75,7 @@ jobs:
             cmake ninja-build gcc gcc-c++ pkgconf-pkg-config ccache python3 \
             qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtdeclarative-devel \
             qt6-qtmultimedia-devel qt6-qtshadertools-devel \
-            mpv-devel libplacebo-devel libass-devel \
-            libavcodec-free-devel libavformat-free-devel libavutil-free-devel libswresample-free-devel \
+            mpv-devel \
             pipewire-devel alsa-lib-devel \
             vulkan-headers vulkan-loader-devel mesa-libGL-devel mesa-libEGL-devel libdrm-devel \
             wayland-devel wayland-protocols-devel \

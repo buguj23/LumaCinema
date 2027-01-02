@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Verify installed or extracted LumaCinema package trees for native engine and licensing compliance."""
+"""Verify installed or extracted LumaCinema package trees for CamillaDSP and licensing compliance."""
 
 import argparse
 import os
@@ -13,7 +13,6 @@ DEFAULT_EXPECTED_LICENSE = (
     "MIT AND LGPL-2.1-or-later AND LGPL-3.0-or-later AND Apache-2.0 "
     "AND BSD-3-Clause AND CDLA-Permissive-2.0 AND ISC AND LicenseRef-Unicode-3.0"
 )
-HELPER_LIB_NAME = "libluma-placebo-libav.so.1"
 METAINFO_REL_PATH = Path("usr/share/metainfo/io.github.buguj23.LumaCinema.metainfo.xml")
 RUST_NOTICES_HEADER = "LumaCinema Third-Party Rust Crate License Notices"
 DEFAULT_RUST_NOTICES_PATHS = (
@@ -51,76 +50,6 @@ def resolve_under_root(root: Path, candidate: str | Path) -> Path:
         except ValueError:
             return root_resolved / path.relative_to("/")
     return root_resolved / path
-
-
-def find_helper_lib(
-    root: Path,
-    explicit: str | Path | None = None,
-    *,
-    required: bool = True,
-) -> Path | None:
-    """Locate libluma-placebo-libav.so.1 under root."""
-    root_resolved = root.resolve()
-    if explicit is not None:
-        candidate = resolve_under_root(root_resolved, explicit)
-        if not candidate.exists() and not candidate.is_symlink():
-            raise ComplianceError(f"Missing native engine helper library: {candidate}")
-        return candidate
-
-    candidates = [
-        root_resolved / "usr/lib/lumacinema" / HELPER_LIB_NAME,
-        root_resolved / "usr/lib64/lumacinema" / HELPER_LIB_NAME,
-    ]
-    usr_lib = root_resolved / "usr/lib"
-    if usr_lib.is_dir():
-        candidates.extend(sorted(usr_lib.glob(f"*/lumacinema/{HELPER_LIB_NAME}")))
-
-    for candidate in candidates:
-        if candidate.exists() or candidate.is_symlink():
-            return candidate
-
-    if not required:
-        return None
-
-    raise ComplianceError(
-        f"Missing native engine helper library {HELPER_LIB_NAME} under {root_resolved}"
-    )
-
-
-def verify_helper_lib(
-    root: Path,
-    explicit: str | Path | None = None,
-    *,
-    required: bool = True,
-) -> Path | None:
-    """Verify libluma-placebo-libav.so.1 exists (when required) and resolves to a non-empty ELF file."""
-    helper_path = find_helper_lib(root, explicit=explicit, required=required)
-    if helper_path is None:
-        return None
-    try:
-        resolved = helper_path.resolve(strict=True)
-    except OSError as exc:
-        raise ComplianceError(
-            f"Native engine helper library is a broken symlink: {helper_path} ({exc})"
-        ) from exc
-
-    if not resolved.is_file():
-        raise ComplianceError(
-            f"Native engine helper library is not a regular file: {resolved}"
-        )
-
-    size = resolved.stat().st_size
-    if size <= 0:
-        raise ComplianceError(f"Native engine helper library is empty: {resolved}")
-
-    with resolved.open("rb") as fh:
-        magic = fh.read(4)
-    if magic != b"\x7fELF":
-        raise ComplianceError(
-            f"Native engine helper library is not a valid ELF binary: {resolved}"
-        )
-
-    return helper_path
 
 
 def find_camilladsp_bin(root: Path, explicit: str | Path | None = None) -> Path:
@@ -344,8 +273,6 @@ def verify_package_tree(
     camilladsp_version: str,
     camilladsp_commit: str,
     expected_license: str = DEFAULT_EXPECTED_LICENSE,
-    helper_lib: str | Path | None = None,
-    require_native_helper: bool = False,
     camilladsp_bin: str | Path | None = None,
     camilladsp_notice_dir: str | Path | None = None,
     metainfo: str | Path | None = None,
@@ -356,11 +283,6 @@ def verify_package_tree(
     if not root.is_dir():
         raise ComplianceError(f"Package root directory does not exist: {root}")
 
-    helper_path = verify_helper_lib(
-        root,
-        explicit=helper_lib,
-        required=require_native_helper or (helper_lib is not None),
-    )
     cdsp_bin, reported_version = verify_camilladsp_binary(
         root,
         expected_version=camilladsp_version,
@@ -383,7 +305,6 @@ def verify_package_tree(
         explicit_notices=rust_notices,
     )
     return {
-        "helper_lib": str(helper_path) if helper_path is not None else "absent",
         "camilladsp_bin": str(cdsp_bin),
         "camilladsp_version": reported_version,
         "camilladsp_notice_dir": str(notice_dir),
@@ -413,17 +334,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--expected-license",
         default=DEFAULT_EXPECTED_LICENSE,
         help=f"Expected <project_license> value in metainfo.xml (default: {DEFAULT_EXPECTED_LICENSE!r})",
-    )
-    parser.add_argument(
-        "--helper-lib",
-        default=None,
-        help="Optional explicit path to libluma-placebo-libav.so.1",
-    )
-    parser.add_argument(
-        "--require-native-helper",
-        action="store_true",
-        default=False,
-        help="Require frozen opt-in libluma-placebo-libav.so.1 helper library to be present and ELF-valid",
     )
     parser.add_argument(
         "--camilladsp-bin",
@@ -462,8 +372,6 @@ def main(argv: list[str] | None = None) -> int:
             camilladsp_version=args.camilladsp_version,
             camilladsp_commit=args.camilladsp_commit,
             expected_license=args.expected_license,
-            helper_lib=args.helper_lib,
-            require_native_helper=args.require_native_helper,
             camilladsp_bin=args.camilladsp_bin,
             camilladsp_notice_dir=args.camilladsp_notice_dir,
             metainfo=args.metainfo,
@@ -476,7 +384,6 @@ def main(argv: list[str] | None = None) -> int:
 
     print(
         "[OK] Package compliance verified: "
-        f"helper={result['helper_lib']} "
         f"camilladsp={result['camilladsp_bin']} ({result['camilladsp_version']}) "
         f"notices={result['camilladsp_notice_dir']} "
         f"metainfo={result['metainfo']} "

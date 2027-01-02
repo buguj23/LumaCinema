@@ -156,7 +156,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build pkg-config g++ ccache ffmpeg mpv xvfb mesa-vulkan-drivers libgl1-mesa-dri fonts-dejavu-core \
-            libmpv-dev libplacebo-dev libass-dev libavcodec-dev libavformat-dev libavutil-dev libswresample-dev \
+            libmpv-dev \
             libpipewire-0.3-dev libasound2-dev pipewire-bin wireplumber dbus-daemon \
             libvulkan-dev libgl-dev libegl-dev libdrm-dev \
             libwayland-dev wayland-protocols \
@@ -215,7 +215,6 @@ jobs:
           python3 tests/test_color_math.py
           python3 tests/test_e2e_images.py
           python3 tests/test_upscale_shader_regression.py
-          python3 tests/test_hil_native_hdr_checks.py
           python3 tests/test_vector_icons.py
           python3 tests/test_pipewire_snapshot.py
           python3 tests/test_package_compliance.py
@@ -273,13 +272,12 @@ jobs:
         run: |
           /usr/bin/python3 tests/fixtures.py --check
           /usr/bin/python3 tests/dbus_mocks.py --self-test
-      - name: Retain native playback and surface evidence
+      - name: Retain CTest log evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-playback-x86_64
+          name: ctest-log-x86_64
           path: |
-            build-ci-qt612/native-*-evidence/
             build-ci-qt612/Testing/Temporary/LastTest.log
           retention-days: 14
 

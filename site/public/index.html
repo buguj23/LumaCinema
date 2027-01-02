@@ -99,18 +99,18 @@
       </div>
     </section>
 
-    <!-- Route A Three-Tier Playback Matrix -->
+    <!-- Route A Two-Tier Playback Matrix -->
     <section class="max-w-7xl mx-auto px-6 mt-24" id="architecture">
       <div class="flex flex-wrap items-end justify-between gap-4 mb-10">
         <div>
           <span class="font-mono text-[11px] text-primary uppercase tracking-widest">Playback Architecture · Route A</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Route A Three-Tier Playback Matrix</h2>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-2">Route A Two-Tier Playback Matrix</h2>
         </div>
         <span class="px-3 py-1 rounded-full bg-sunken-chrome border border-outline-variant/40 font-mono text-[11px] text-ink-secondary">
           Shipped main Baseline vs. Planned Wayland Subsurface Target
         </span>
       </div>
-      <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
+      <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
           <div>
             <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
@@ -156,32 +156,6 @@
             <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">Sync &amp; Control</span>
               <span class="text-[13px] text-ink-primary">Event-driven IPC + AvSyncArbiter</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="min-w-0 bg-raised-card bento-tile p-6 flex flex-col justify-between">
-          <div>
-            <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
-              <span class="px-2.5 py-1 rounded-full bg-surface-container-high border border-outline-variant/40 text-ink-secondary font-mono text-[11px]">Frozen · Default OFF</span>
-              <span class="font-mono text-[11px] text-ink-tertiary">No New Investment</span>
-            </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">NativeVideoEngine (Frozen)</h3>
-            <p class="text-ink-secondary mb-4 leading-relaxed">
-              <code class="font-mono text-[12px] text-ink-primary">FFmpeg</code> + <code class="font-mono text-[12px] text-ink-primary">libplacebo</code> engine formally frozen under Route A (no new feature investment; not an active HDR-01 flagship). Retains isolated <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</code> (LGPL-2.1, 2 exported symbols) and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.
-            </p>
-            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-outline-variant/60 mb-6">
-              <span class="font-mono text-[11px] text-ink-secondary">Historical baseline output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode (physical HDR scanout not certified)</span>
-            </div>
-          </div>
-          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
-            <div class="min-w-0">
-              <span class="font-mono text-[11px] text-ink-tertiary block">ABI Boundary</span>
-              <span class="text-[13px] text-ink-primary">Dynamic shared object (SOVERSION 1)</span>
-            </div>
-            <div class="min-w-0">
-              <span class="font-mono text-[11px] text-ink-tertiary block">Archived HIL</span>
-              <span class="text-[13px] text-ink-primary">RTX 4060 Vulkan SDR-mapped (51 frames)</span>
             </div>
           </div>
         </div>
@@ -302,7 +276,6 @@
           <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="compliance.html">Compliance</a>
         </nav>
         <div class="flex flex-wrap items-center gap-x-5 gap-y-2">
-          <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema/blob/main/docs/NATIVE_PLACEBO_ENGINE.md" target="_blank" rel="noopener noreferrer">Native Engine</a>
           <a class="text-ink-tertiary hover:text-ink-primary transition-colors" href="https://github.com/buguj23/LumaCinema" target="_blank" rel="noopener noreferrer">GitHub</a>
         </div>
       </div>

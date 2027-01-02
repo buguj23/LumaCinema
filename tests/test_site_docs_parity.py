@@ -38,8 +38,10 @@ SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
 ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
 ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
-NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
+CONFIG_EXT_MD = REPO_ROOT / "docs/CONFIGURATION_EXTENSIONS.md"
+REFS_BOTTOM_MD = REPO_ROOT / "docs/REFERENCES_BOTTOM_LAYER.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
+STITCH_DESIGNS_DIR = REPO_ROOT / ".stitch/designs"
 
 # Official CMake Presets schema version -> minimum CMake (major, minor) required.
 CMAKE_PRESET_SCHEMA_MIN_CMAKE: dict[int, tuple[int, int]] = {
@@ -448,7 +450,8 @@ class TestSiteDocsParity(unittest.TestCase):
             README_MD,
             ARCH_MD,
             ARCH_BOTTOM_MD,
-            NATIVE_ENGINE_MD,
+            CONFIG_EXT_MD,
+            REFS_BOTTOM_MD,
             LICENSING_MD,
             *sorted(SITE_DIR.glob("*.html")),
         ]
@@ -608,26 +611,32 @@ class TestSiteDocsParity(unittest.TestCase):
 
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
-        self.assertIn("hil_hardware_evidence.json", arch_text)
-        self.assertIn("scripts/luma-hil-check.sh --check-native-hdr", arch_text)
-        self.assertIn("Archived Native HDR10-to-SDR HIL Evidence", arch_text)
-        self.assertIn("not active flagship HDR-01 work", arch_text)
+        self.assertIn("--self-test --dump-pipeline-json", arch_text)
         self.assertNotIn(
-            "Experimental Native HDR10 Probe Output",
+            "--check-native-hdr",
             arch_text,
-            "site/public/architecture.html must frame retained HIL evidence as archived frozen-engine baseline",
+            "site/public/architecture.html must not reference removed --check-native-hdr HIL flag",
         )
         self.assertNotIn(
-            ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
+            "libplacebo_native",
             arch_text,
-            "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
+            "site/public/architecture.html must not reference removed libplacebo_native backend",
+        )
+        self.assertNotIn(
+            "Archived Native HDR10-to-SDR HIL Evidence",
+            arch_text,
+            "site/public/architecture.html must not keep archived NativeVideoEngine HIL section",
+        )
+        self.assertNotIn(
+            "--native-video-engine",
+            arch_text,
+            "site/public/architecture.html must not reference removed --native-video-engine flag",
         )
 
     def test_route_a_docs_and_site_parity(self) -> None:
         readme_text = README_MD.read_text(encoding="utf-8")
         arch_md_text = ARCH_MD.read_text(encoding="utf-8")
         arch_bottom_text = ARCH_BOTTOM_MD.read_text(encoding="utf-8")
-        native_md_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
         index_html, _ = self.site_pages["index.html"]
         arch_html, _ = self.site_pages["architecture.html"]
 
@@ -639,31 +648,24 @@ class TestSiteDocsParity(unittest.TestCase):
             arch_bottom_text,
         )
 
-        # 2. Prominent top-level freeze banner in docs/NATIVE_PLACEBO_ENGINE.md
-        native_header = "\n".join(native_md_text.splitlines()[:15])
-        self.assertIn("ROUTE A FREEZE NOTICE", native_header)
-        self.assertIn("NativeVideoEngine", native_header)
-        self.assertIn("no new feature investment", native_header.lower())
-        self.assertNotIn(
-            "HDR-01 remains an experimental, default-off second engine.",
-            native_md_text,
-            "docs/NATIVE_PLACEBO_ENGINE.md must not frame HDR-01 as an active experimental milestone",
+        # 2. Deleted docs/NATIVE_PLACEBO_ENGINE.md must remain removed
+        self.assertFalse(
+            (REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md").exists(),
+            "docs/NATIVE_PLACEBO_ENGINE.md must remain deleted after NativeVideoEngine removal",
         )
 
-        # 3. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
+        # 3. Consistent Route A Tier 0 / Tier 1 playback framing across active docs & site
         mpv_route_a_flags = "--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan"
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
-            ("docs/NATIVE_PLACEBO_ENGINE.md", native_md_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
         ):
             self.assertIn("Route A", text, f"{label} missing Route A architectural framing")
             self.assertIn("Tier 0", text, f"{label} missing Route A Tier 0 entry")
             self.assertIn("Tier 1", text, f"{label} missing Route A Tier 1 entry")
-            self.assertIn("Frozen", text, f"{label} missing Frozen NativeVideoEngine tier")
             self.assertIn(
                 "WaylandSubsurfaceMpvHost",
                 text,
@@ -671,10 +673,8 @@ class TestSiteDocsParity(unittest.TestCase):
             )
             self.assertIn("wl_subsurface", text, f"{label} missing wl_subsurface reference")
             self.assertIn(mpv_route_a_flags, text, f"{label} missing stock Vulkan mpv Route A flags")
-            self.assertIn("NativeVideoEngine", text, f"{label} missing NativeVideoEngine freeze reference")
-            self.assertIn("frozen", text.lower(), f"{label} missing explicit NativeVideoEngine freeze notice")
 
-        # 4. Separate shipped main baseline from planned Route A target and reject pre-Route-A flagship framing
+        # 4. Separate shipped main baseline from planned Route A target and reject pre-Route-A framing
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
@@ -687,6 +687,33 @@ class TestSiteDocsParity(unittest.TestCase):
                 text.lower(),
                 f"{label} must clearly separate planned WaylandSubsurfaceMpvHost from shipped main baseline",
             )
+
+        # 5. Negative regression guards: removed NativeVideoEngine tokens must not reappear
+        removed_native_tokens = (
+            "NativeVideoEngine",
+            "ENABLE_NATIVE_PLACEBO_ENGINE",
+            "libluma-placebo-libav.so.1",
+            "NATIVE_PLACEBO_ENGINE.md",
+        )
+        guarded_files = [
+            README_MD,
+            ARCH_MD,
+            ARCH_BOTTOM_MD,
+            CONFIG_EXT_MD,
+            REFS_BOTTOM_MD,
+            LICENSING_MD,
+            *sorted(SITE_DIR.glob("*.html")),
+            *sorted(STITCH_DESIGNS_DIR.glob("*.html")),
+        ]
+        for path in guarded_files:
+            content = path.read_text(encoding="utf-8")
+            rel = path.relative_to(REPO_ROOT)
+            for token in removed_native_tokens:
+                self.assertNotIn(
+                    token,
+                    content,
+                    f"Removed native engine token {token!r} found in {rel}",
+                )
 
         self.assertNotIn("Dual-Engine Precision Pipeline", index_html)
         self.assertNotIn("DUAL-BACKEND CONTRACT", arch_html)

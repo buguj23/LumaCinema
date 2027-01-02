@@ -204,7 +204,7 @@
 </div>
 <!-- Interactive Filter Pills -->
 <div aria-label="Filter components by license" class="flex flex-wrap items-center gap-1.5" role="group">
-<button class="filter-btn px-3 py-1 rounded-full font-label-xs text-label-xs bg-gold-accent text-on-primary-fixed transition-colors" data-filter="all" type="button">All (10)</button>
+<button class="filter-btn px-3 py-1 rounded-full font-label-xs text-label-xs bg-gold-accent text-on-primary-fixed transition-colors" data-filter="all" type="button">All (9)</button>
 <button class="filter-btn px-3 py-1 rounded-full font-label-xs text-label-xs bg-sunken-chrome text-ink-secondary hover:text-ink-primary specular-rim transition-colors" data-filter="mit" type="button">MIT / ISC</button>
 <button class="filter-btn px-3 py-1 rounded-full font-label-xs text-label-xs bg-sunken-chrome text-ink-secondary hover:text-ink-primary specular-rim transition-colors" data-filter="lgpl" type="button">LGPL-2.1 / 3.0</button>
 <button class="filter-btn px-3 py-1 rounded-full font-label-xs text-label-xs bg-sunken-chrome text-ink-secondary hover:text-ink-primary specular-rim transition-colors" data-filter="gpl" type="button">GPL / MPL</button>
@@ -229,15 +229,9 @@
 <td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">MIT copyright &amp; permission notice</td>
 </tr>
 <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
-<td class="py-3.5 px-5 font-label-xs text-label-xs text-ink-primary">libluma-placebo-libav.so.1</td>
-<td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-label-xs text-label-xs bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1</span></td>
-<td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">Dynamic shared object (2-symbol ABI isolation)</td>
-<td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">Relinkable / replaceable <code class="font-label-xs text-ink-primary">.so</code> boundary</td>
-</tr>
-<tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
 <td class="py-3.5 px-5 font-label-xs text-label-xs text-ink-primary">libplacebo</td>
 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-label-xs text-label-xs bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1</span></td>
-<td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">Dynamic / bundled in helper</td>
+<td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">Runtime GPU renderer for stock <code class="font-label-xs text-ink-primary">mpv --vo=gpu-next</code></td>
 <td class="py-3.5 px-5 font-body-sm text-body-sm text-ink-secondary">LGPL-2.1 notice &amp; source offer</td>
 </tr>
 <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl gpl">
@@ -463,13 +457,13 @@
 <div class="flex items-center justify-between">
 <span class="inline-flex items-center gap-1.5 font-label-xs text-label-xs text-status-emerald">
 <span class="material-symbols-outlined text-[16px]">verified_user</span>
-                NATIVE-OFF GATE
+                ELF ISOLATION GATE
               </span>
 <span class="font-label-xs text-label-xs text-ink-muted">ELF DT_NEEDED</span>
 </div>
-<h3 class="font-headline-md text-headline-md text-ink-primary">Zero Native <code class="font-label-xs text-gold-accent">DT_NEEDED</code></h3>
+<h3 class="font-headline-md text-headline-md text-ink-primary">Zero Direct <code class="font-label-xs text-gold-accent">DT_NEEDED</code></h3>
 <p class="font-body-sm text-body-sm text-ink-secondary">
-              Verifies <code class="font-label-xs text-ink-primary">libmpv</code> default builds have zero direct FFmpeg or <code class="font-label-xs text-ink-primary">libplacebo</code> linkage in the main binary.
+              Verifies <code class="font-label-xs text-ink-primary">libmpv</code> builds have zero direct FFmpeg or <code class="font-label-xs text-ink-primary">libplacebo</code> linkage in the main binary.
             </p>
 </div>
 <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 p-3 flex items-center justify-between gap-2">
@@ -479,24 +473,24 @@
 </button>
 </div>
 </div>
-<!-- Card 2: 2-Symbol Export Check -->
+<!-- Card 2: Rust Notices Gate -->
 <div class="rounded-xl bg-raised-card specular-rim darkroom-shadow p-5 flex flex-col justify-between space-y-4">
 <div class="space-y-3">
 <div class="flex items-center justify-between">
 <span class="inline-flex items-center gap-1.5 font-label-xs text-label-xs text-spec-blue">
 <span class="material-symbols-outlined text-[16px]">hub</span>
-                NATIVE-ON GATE
+                RUST NOTICES GATE
               </span>
-<span class="font-label-xs text-label-xs text-ink-muted">C ABI BOUNDARY</span>
+<span class="font-label-xs text-label-xs text-ink-muted">LOCKFILE PARITY</span>
 </div>
-<h3 class="font-headline-md text-headline-md text-ink-primary">2-Symbol Export Check</h3>
+<h3 class="font-headline-md text-headline-md text-ink-primary">Third-Party Notice Parity</h3>
 <p class="font-body-sm text-body-sm text-ink-secondary">
-              Confirms <code class="font-label-xs text-ink-primary">libluma-placebo-libav.so.1</code> exports only 2 C ABI symbols, preserving a clean LGPL-2.1 relink boundary.
+              Confirms <code class="font-label-xs text-ink-primary">LICENSES/THIRD_PARTY/RUST_CRATES.txt</code> stays synchronized with <code class="font-label-xs text-ink-primary">hub/Cargo.lock</code>.
             </p>
 </div>
 <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 p-3 flex items-center justify-between gap-2">
-<code class="font-label-xs text-label-xs text-ink-secondary truncate tabular-nums">nm -D --defined-only libluma-placebo-libav.so.1</code>
-<button class="text-ink-tertiary hover:text-gold-accent transition-colors shrink-0" onclick="copyCmd(this, 'nm -D --defined-only libluma-placebo-libav.so.1')" title="Copy command" type="button">
+<code class="font-label-xs text-label-xs text-ink-secondary truncate tabular-nums">python3 packaging/ci/generate-rust-notices.py --check-lockfile-only</code>
+<button class="text-ink-tertiary hover:text-gold-accent transition-colors shrink-0" onclick="copyCmd(this, 'python3 packaging/ci/generate-rust-notices.py --check-lockfile-only')" title="Copy command" type="button">
 <span class="material-symbols-outlined text-[16px]">content_copy</span>
 </button>
 </div>

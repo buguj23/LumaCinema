@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Five-Layer Capability Architecture — LumaCinema</title>
-  <meta name="description" content="Explore LumaCinema's five-layer capability-probing Linux media stack and Route A three-tier playback matrix: CapabilityProbe, planned WaylandSubsurfaceMpvHost, shipped libmpv fallback, frozen NativeVideoEngine, PipeWire + CamillaDSP, and Rust luma-hub." />
+  <meta name="description" content="Explore LumaCinema's five-layer capability-probing Linux media stack and Route A two-tier playback architecture: CapabilityProbe, planned WaylandSubsurfaceMpvHost, shipped libmpv fallback, PipeWire + CamillaDSP, and Rust luma-hub." />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Noto+Serif:wght@500;600&display=swap" rel="stylesheet" />
@@ -134,9 +134,9 @@
             <div class="flex-1 min-w-0 space-y-4">
               <div class="flex flex-wrap items-center gap-2 sm:gap-3 min-w-0">
                 <h2 class="font-serif text-[20px] text-ink-primary">IVideoEngine &amp; Route A Playback Matrix</h2>
-                <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">ROUTE A 3-TIER MATRIX</span>
+                <span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-mono text-[11px] text-ink-secondary">ROUTE A 2-TIER MATRIX</span>
               </div>
-              <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
                 <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
                   <div class="flex flex-wrap items-center justify-between gap-2">
                     <span class="font-mono text-[12px] text-primary">Tier 0 · WaylandSubsurfaceMpvHost</span>
@@ -150,13 +150,6 @@
                     <span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-mono text-[11px] text-status-emerald">SHIPPED FALLBACK</span>
                   </div>
                   <p class="text-[13px] text-ink-secondary">Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> baseline (<code class="font-mono text-[12px] text-ink-primary">libmpv</code> embedded OpenGL interop + external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR) and isolated X11 <code class="font-mono text-[12px]">--wid</code> / OpenGL fallback for non-Wayland or constrained environments.</p>
-                </div>
-                <div class="min-w-0 p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
-                  <div class="flex flex-wrap items-center justify-between gap-2">
-                    <span class="font-mono text-[12px] text-ink-secondary">Frozen · NativeVideoEngine</span>
-                    <span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-mono text-[11px] text-ink-tertiary">FROZEN · DEFAULT-OFF</span>
-                  </div>
-                  <p class="text-[13px] text-ink-secondary">Formally frozen under Route A (no new feature investment). Retains isolated <code class="font-mono text-[12px] text-ink-primary">libluma-placebo-libav.so.1</code> (2 exported symbols), historical Rec.709 / BT.1886 / 100 nits SDR CPU decode, and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.</p>
                 </div>
               </div>
             </div>
@@ -263,42 +256,40 @@
       </div>
     </section>
 
-    <section aria-label="Archived Frozen-Engine Baseline HIL Evidence" class="space-y-4">
+    <section aria-label="Pipeline Diagnostics Contract Excerpt" class="space-y-4">
       <div class="flex flex-col sm:flex-row sm:items-end justify-between gap-2">
         <div class="min-w-0">
-          <span class="font-mono text-[11px] text-ink-tertiary">ARCHIVED HISTORICAL BASELINE · FROZEN NATIVE ENGINE (RTX 4060 LAPTOP)</span>
-          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Archived Native HDR10-to-SDR HIL Evidence</h2>
+          <span class="font-mono text-[11px] text-primary">DIAGNOSTIC CONTRACT · SCHEMA VERSION 1</span>
+          <h2 class="font-serif text-[28px] leading-9 font-semibold text-ink-primary mt-1">Self-Test Pipeline Diagnostics Contract</h2>
         </div>
         <p class="min-w-0 text-[13px] text-ink-tertiary">
-          Historical pre-Route-A baseline excerpt from <code class="font-mono text-[12px] text-ink-primary">scripts/luma-hil-check.sh --check-native-hdr</code> (<code class="font-mono text-[12px]">hil_hardware_evidence.json</code>) for the frozen <code class="font-mono text-[12px]">NativeVideoEngine</code>; not active flagship HDR-01 work.
+          Canonical JSON structure emitted by <code class="font-mono text-[12px] text-ink-primary">luma-cinema --self-test --dump-pipeline-json - --self-test-profile probe-only</code> across headless Wayland CI compositors.
         </p>
       </div>
       <div class="bento-tile overflow-hidden bg-theater-backdrop min-w-0">
         <div class="bg-sunken-chrome px-3 py-2 border-b hairline-divider flex items-center justify-between gap-3 min-w-0">
-          <code tabindex="0" role="region" aria-label="Hardware HIL probe CLI command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded">scripts/luma-hil-check.sh --check-native-hdr</code>
+          <code tabindex="0" role="region" aria-label="Self-test pipeline diagnostics CLI command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded">luma-cinema --self-test --dump-pipeline-json - --self-test-profile probe-only</code>
           <button class="inline-flex items-center justify-center gap-1.5 min-w-[44px] min-h-[44px] px-3 py-2 rounded-lg bg-surface-container hover:bg-surface-container-high text-ink-secondary hover:text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-json-btn" data-copy-target="pipeline-json" data-copy-label="pipeline diagnostics JSON" type="button">
             <span class="material-symbols-outlined text-[14px]" aria-hidden="true">content_copy</span>
             <span id="copy-json-label" data-copy-btn-label>Copy JSON</span>
           </button>
         </div>
         <pre tabindex="0" role="region" aria-label="Pipeline diagnostics JSON output" class="p-6 overflow-x-auto font-mono text-[12px] leading-relaxed tabular-nums text-ink-secondary" id="pipeline-json"><code>{
-  "passed": true,
-  "inputKind": "synthetic_fixture",
-  "sourceHdrFormat": "HDR10",
-  "sourceBitDepth": 10,
-  "sourceColor": { "primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc", "range": "tv" },
-  "sceneGraphFrameColor": { "primaries": "bt2020", "transfer": "smpte2084", "matrix": "bt2020nc", "range": "tv" },
-  "engine": "libplacebo_native",
-  "sceneGraphEngine": "libplacebo_native",
-  "interopSyncMode": "shared_vulkan_queue",
-  "deviceName": "NVIDIA GeForce RTX 4060 Laptop GPU",
-  "hardwareDevice": true,
-  "softwareDevice": false,
-  "presentedFrames": 51,
-  "cpuDecode": true,
-  "videoDecoder": { "name": "hevc", "mode": "software" },
-  "outputColorSpace": "rec709_bt1886_100nits_sdr",
-  "physicalHdrActive": false
+  "schemaVersion": 1,
+  "env": { "displayServer": "wayland", "sandboxKind": "none" },
+  "wayland": { "connected": true, "activeProtocols": ["wp_color_management_v1", "wp_viewporter", "wp_presentation"] },
+  "video": {
+    "engine": "libmpv",
+    "surfaceHost": "VideoViewportItem",
+    "fboCopiesPerFrame": 0
+  },
+  "audio": { "backend": "pipewire", "camillaDspAvailable": true },
+  "invariants": {
+    "noDoubleInhibit": true,
+    "noDoubleIcc": true,
+    "zeroGlFinishStall": true,
+    "zeroCrash": true
+  }
 }</code></pre>
       </div>
     </section>

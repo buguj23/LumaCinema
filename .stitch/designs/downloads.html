@@ -429,8 +429,8 @@
 <span class="font-label-xs text-label-xs text-ink-muted">CMake</span>
 </div>
 <div class="bg-sunken-chrome rounded-lg p-3.5 border border-outline-variant/20 relative">
-<pre class="font-label-xs text-label-xs text-ink-primary overflow-x-auto tabular-nums pr-8"><code>cmake -B build -DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code></pre>
-<button class="absolute right-2.5 top-3 text-ink-muted hover:text-primary transition-colors" data-cmd="cmake -B build -DENABLE_NATIVE_PLACEBO_ENGINE=OFF" onclick="copyCmd(this)" title="Copy command" type="button">
+<pre class="font-label-xs text-label-xs text-ink-primary overflow-x-auto tabular-nums pr-8"><code>cmake --preset ci-release &amp;&amp; cmake --build --preset ci-release</code></pre>
+<button class="absolute right-2.5 top-3 text-ink-muted hover:text-primary transition-colors" data-cmd="cmake --preset ci-release &amp;&amp; cmake --build --preset ci-release" onclick="copyCmd(this)" title="Copy command" type="button">
 <span class="material-symbols-outlined text-[16px]">content_copy</span>
 </button>
 </div>

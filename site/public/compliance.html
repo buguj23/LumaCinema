@@ -88,7 +88,7 @@
           <p class="text-[13px] text-ink-tertiary">Dependency boundary map across first-party source, dynamic media engines, and bundled DSP binaries.</p>
         </div>
         <div aria-label="Filter components by license" class="flex flex-wrap items-center gap-1.5" role="group">
-          <button aria-pressed="true" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-primary-container text-on-primary-fixed border border-primary-container transition-colors" data-filter="all" type="button">All (10)</button>
+          <button aria-pressed="true" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-primary-container text-on-primary-fixed border border-primary-container transition-colors" data-filter="all" type="button">All (9)</button>
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="mit" type="button">MIT / ISC / Crates</button>
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="lgpl" type="button">LGPL-2.1 / 3.0</button>
           <button aria-pressed="false" class="filter-btn min-h-[32px] px-3 py-1 bento-pill font-mono text-[11px] bg-sunken-chrome text-ink-secondary hover:text-ink-primary border border-outline-variant transition-colors" data-filter="gpl" type="button">GPL / MPL</button>
@@ -115,15 +115,9 @@
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">MIT copyright &amp; permission notice</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
-                <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libluma-placebo-libav.so.1</td>
-                <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Dynamic shared library (SOVERSION 1, 2 symbols)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Relinkable / replaceable <code class="font-mono text-[11px] text-ink-primary">.so</code> boundary</td>
-              </tr>
-              <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
                 <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libplacebo</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib (Arch AUR / NixOS) or Flatpak bundled</td>
+                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Runtime GPU renderer for stock <code class="font-mono text-[11px]">mpv --vo=gpu-next</code> (Arch AUR / NixOS / Flatpak)</td>
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">LGPL-2.1 notice &amp; pinned source record</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl gpl">
@@ -203,24 +197,24 @@
       <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
           <div class="space-y-3 min-w-0">
-            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-status-emerald"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">verified_user</span>NATIVE-OFF GATE</span><span class="font-mono text-[11px] text-ink-muted">ELF DT_NEEDED</span></div>
-            <h3 class="font-serif text-[20px] text-ink-primary">Zero Native DT_NEEDED</h3>
-            <p class="text-[13px] text-ink-secondary">Verified without <code class="font-mono text-[11px]">libplacebo-dev</code>, <code class="font-mono text-[11px]">libav*-dev</code>, or <code class="font-mono text-[11px]">libass-dev</code> installed via <code class="font-mono text-[11px]">stage-ubuntu-libmpv.sh</code>.</p>
+            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-status-emerald"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">verified_user</span>ELF ISOLATION GATE</span><span class="font-mono text-[11px] text-ink-muted">ELF DT_NEEDED</span></div>
+            <h3 class="font-serif text-[20px] text-ink-primary">Zero Direct Media DT_NEEDED</h3>
+            <p class="text-[13px] text-ink-secondary">Verified in CI without <code class="font-mono text-[11px]">libplacebo-dev</code>, <code class="font-mono text-[11px]">libav*-dev</code>, or <code class="font-mono text-[11px]">libass-dev</code> installed.</p>
           </div>
           <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
             <code class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary truncate tabular-nums">readelf -d luma-cinema | grep -E 'avcodec|placebo'</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="native-off ELF DT_NEEDED check command" aria-label="Copy native-off ELF DT_NEEDED check command" title="Copy native-off ELF DT_NEEDED check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="readelf -d luma-cinema | grep -E 'avcodec|placebo'" data-copy-label="ELF DT_NEEDED isolation check command" aria-label="Copy ELF DT_NEEDED isolation check command" title="Copy ELF DT_NEEDED isolation check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
           <div class="space-y-3 min-w-0">
-            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-spec-blue"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">hub</span>NATIVE-ON GATE</span><span class="font-mono text-[11px] text-ink-muted">C ABI BOUNDARY</span></div>
-            <h3 class="font-serif text-[20px] text-ink-primary">2-Symbol Export Check</h3>
-            <p class="text-[13px] text-ink-secondary">Confirms <code class="font-mono text-[11px] text-ink-primary">libluma-placebo-libav.so.1</code> exports only <code class="font-mono text-[11px]">pl_map_avframe_ex</code> and <code class="font-mono text-[11px]">pl_unmap_avframe</code>.</p>
+            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-spec-blue"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">hub</span>RUST NOTICES GATE</span><span class="font-mono text-[11px] text-ink-muted">LOCKFILE PARITY</span></div>
+            <h3 class="font-serif text-[20px] text-ink-primary">Unified Rust Crate Notices</h3>
+            <p class="text-[13px] text-ink-secondary">Confirms <code class="font-mono text-[11px] text-ink-primary">RUST_CRATES.txt</code> stays in lockstep with <code class="font-mono text-[11px]">hub/Cargo.lock</code> and <code class="font-mono text-[11px]">camilladsp-Cargo.lock</code>.</p>
           </div>
           <div class="rounded-lg bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
-            <code class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary truncate tabular-nums">nm -D --defined-only libluma-placebo-libav.so.1</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy 2-symbol export check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <code class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary truncate tabular-nums">python3 packaging/ci/generate-rust-notices.py --check-lockfile-only</code>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="python3 packaging/ci/generate-rust-notices.py --check-lockfile-only" data-copy-label="Rust notices parity check command" aria-label="Copy Rust notices parity check command" title="Copy Rust notices parity check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">

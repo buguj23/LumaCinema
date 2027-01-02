@@ -75,7 +75,7 @@ later work.
 ## Remaining contracts
 
 Audio bridges/latency/bypass interfaces remain intact; further audio detail is
-deferred by the latest amendment. Native Placebo/subsurface, Navidrome, remote
+deferred by the latest amendment. Wayland subsurface, Navidrome, remote
 progress/subtitle synchronization, lyric rendering and full configuration
 migrations require separate real implementations and validation. Reserved
 interfaces are not advertised as working backends.

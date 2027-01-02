@@ -250,14 +250,14 @@
 <div class="flex flex-wrap items-center justify-between gap-2">
 <div class="flex items-center gap-3">
 <h2 class="font-headline-md text-headline-md text-ink-primary">IVideoEngine</h2>
-<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">DUAL-BACKEND CONTRACT</span>
+<span class="px-2.5 py-0.5 rounded-full bg-sunken-chrome border hairline-divider font-label-xs text-label-xs text-ink-secondary">ROUTE A PLAYBACK CONTRACT</span>
 </div>
 </div>
 <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
 <div class="p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
 <div class="flex items-center justify-between">
 <span class="font-label-xs text-label-xs text-primary">MpvPlayerController</span>
-<span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-label-xs text-label-xs text-status-emerald">DEFAULT</span>
+<span class="px-2 py-0.5 rounded-full bg-status-emerald/10 border border-status-emerald/30 font-label-xs text-label-xs text-status-emerald">TIER 1 · DEFAULT</span>
 </div>
 <p class="font-body-sm text-body-sm text-ink-secondary">
                     Production <code class="font-label-xs text-label-xs text-ink-primary">libmpv</code> backend with Direct HDR <code class="font-label-xs text-label-xs text-ink-primary">gpu-next</code> rendering, hardware-accelerated decode, and full subtitle/chapter parity.
@@ -265,11 +265,11 @@
 </div>
 <div class="p-4 rounded-lg bg-sunken-chrome border hairline-divider space-y-2">
 <div class="flex items-center justify-between">
-<span class="font-label-xs text-label-xs text-ink-secondary">NativeVideoEngine</span>
-<span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-label-xs text-label-xs text-ink-tertiary">EXPERIMENTAL · DEFAULT-OFF</span>
+<span class="font-label-xs text-label-xs text-ink-secondary">WaylandSubsurfaceMpvHost</span>
+<span class="px-2 py-0.5 rounded-full bg-surface-container border hairline-divider font-label-xs text-label-xs text-ink-tertiary">TIER 0 · PLANNED</span>
 </div>
 <p class="font-body-sm text-body-sm text-ink-secondary">
-                    Isolated <code class="font-label-xs text-label-xs text-ink-primary">libluma-placebo-libav.so.1</code> shared object boundary for zero-copy SDR output experimentation.
+                    Planned <code class="font-label-xs text-label-xs text-ink-primary">wl_subsurface</code> host for stock Vulkan <code class="font-label-xs text-label-xs text-ink-primary">mpv --vo=gpu-next</code> on pure standard Wayland.
                   </p>
 </div>
 </div>
@@ -420,7 +420,7 @@
   <span class="text-primary">"schemaVersion"</span>: <span class="text-hdr-gold">1</span>,
   <span class="text-primary">"available"</span>: {
     <span class="text-ink-primary">"displayBackend"</span>: [<span class="text-status-emerald">"wayland"</span>, <span class="text-status-emerald">"x11"</span>, <span class="text-status-emerald">"headless"</span>],
-    <span class="text-ink-primary">"videoEngine"</span>: [<span class="text-status-emerald">"MpvPlayerController"</span>, <span class="text-status-emerald">"NativeVideoEngine"</span>],
+    <span class="text-ink-primary">"videoEngine"</span>: [<span class="text-status-emerald">"MpvPlayerController"</span>],
     <span class="text-ink-primary">"vulkanVideo"</span>: { <span class="text-ink-primary">"hevc"</span>: <span class="text-spec-blue">true</span>, <span class="text-ink-primary">"av1"</span>: <span class="text-spec-blue">true</span> },
     <span class="text-ink-primary">"vaapi"</span>: <span class="text-spec-blue">true</span>
   },
