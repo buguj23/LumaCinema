@@ -171,8 +171,8 @@
               <span class="font-mono text-[11px] text-ink-muted">CMake</span>
             </div>
             <div class="bg-sunken-chrome rounded-lg pl-3 pr-1.5 py-1.5 border border-white/10 flex items-center justify-between gap-2 min-w-0">
-              <pre tabindex="0" role="region" aria-label="C++23 CMake configuration command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON</code></pre>
-              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cmake -S . -B build -G Ninja -DENABLE_NATIVE_PLACEBO_ENGINE=ON" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy C++23 CMake configuration command" type="button">
+              <pre tabindex="0" role="region" aria-label="C++23 CMake configuration command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto px-1.5 py-2 rounded"><code>cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo</code></pre>
+              <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] rounded-md text-ink-muted hover:text-primary hover:bg-surface-container transition-colors shrink-0" data-copy-text="cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo" data-copy-label="C++23 CMake configuration command" aria-label="Copy C++23 CMake configuration command" title="Copy C++23 CMake configuration command" type="button">
                 <span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span>
               </button>
             </div>
@@ -193,7 +193,7 @@
         <div class="bg-sunken-chrome rounded-lg p-4 border border-outline-variant/40 flex items-start gap-3 min-w-0">
           <span class="material-symbols-outlined text-[18px] text-primary shrink-0 mt-0.5" aria-hidden="true">info</span>
           <p class="min-w-0 text-[13px] text-ink-secondary leading-relaxed [overflow-wrap:anywhere]">
-            <span class="text-ink-primary font-medium">Toolchain Note:</span> Building from source requires Qt &ge; 6.7 (Qt 6.12 recommended), CMake &ge; 3.25, Ninja, and Rust &ge; 1.88. On NixOS, run <code class="font-mono text-[11px] text-primary">nix develop</code> for a complete toolchain shell. Pass <code class="font-mono text-[11px] [overflow-wrap:anywhere]">-DENABLE_NATIVE_PLACEBO_ENGINE=OFF</code> to build without FFmpeg/libplacebo/libass dev packages.
+            <span class="text-ink-primary font-medium">Toolchain Note:</span> Building from source requires Qt &ge; 6.7 (Qt 6.12 recommended), CMake &ge; 3.25, Ninja, and Rust &ge; 1.88. On NixOS, run <code class="font-mono text-[11px] text-primary">nix develop</code> for a complete toolchain shell.
           </p>
         </div>
       </div>

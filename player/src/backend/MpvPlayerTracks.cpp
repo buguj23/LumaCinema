@@ -1,9 +1,5 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
-#include "backend/MpvPlayerNative.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVideoEngine.hpp"
-#endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
@@ -44,31 +40,8 @@ namespace luma {
 
 
 void MpvPlayerController::selectAudioTrack(int trackId) {
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected()) {
-        if (trackId < 0 || trackId > m_audioTracks.size()) return;
-        const int stream = trackId == 0 ? -1 : m_audioTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        if (!m_native->engine->selectAudioTrack(stream)) {
-            m_native->pendingAudioSelection = trackId;
-            deferNativeUnsupported(QStringLiteral("audio track"), [this, trackId] { selectAudioTrack(trackId); });
-            return;
-        }
-        m_activeAudioTrack = trackId;
-        emit tracksChanged();
-        return;
-    }
-#endif
     if (trackId < 0 || trackId > m_audioTracks.size()) return;
-    if (nativeTransitionPending()) {
-        const int nativeStream = trackId == 0 ? -1
-            : m_audioTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        deferNativeUnsupported(QStringLiteral("audio track"), [this, nativeStream] {
-            selectAudioTrack(nativeStream < 0 ? 0 : mpvTrackIdForNativeStream(m_audioTracks, nativeStream));
-        });
-        return;
-    }
     if (trackId == m_activeAudioTrack) return;
-    if (deferNativeUnsupported(QStringLiteral("audio track"), [this, trackId] { selectAudioTrack(trackId); })) return;
     IMpvTransport *tx = activeTransport();
     if (!tx) return;
     m_activeAudioTrack = std::max(0, trackId);
@@ -81,31 +54,8 @@ void MpvPlayerController::selectAudioTrack(int trackId) {
 }
 
 void MpvPlayerController::selectSubtitleTrack(int trackId) {
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected()) {
-        if (trackId < 0 || trackId > m_subtitleTracks.size()) return;
-        const int stream = trackId == 0 ? -1 : m_subtitleTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        if (!m_native->engine->selectSubtitleTrack(stream)) {
-            m_native->pendingSubtitleSelection = trackId;
-            deferNativeUnsupported(QStringLiteral("subtitle track"), [this, trackId] { selectSubtitleTrack(trackId); });
-            return;
-        }
-        m_activeSubtitleTrack = trackId;
-        emit tracksChanged();
-        return;
-    }
-#endif
     if (trackId < 0 || trackId > m_subtitleTracks.size()) return;
-    if (nativeTransitionPending()) {
-        const int nativeStream = trackId == 0 ? -1
-            : m_subtitleTracks[trackId - 1].toMap().value(QStringLiteral("nativeStreamIndex")).toInt();
-        deferNativeUnsupported(QStringLiteral("subtitle track"), [this, nativeStream] {
-            selectSubtitleTrack(nativeStream < 0 ? 0 : mpvTrackIdForNativeStream(m_subtitleTracks, nativeStream));
-        });
-        return;
-    }
     if (trackId == m_activeSubtitleTrack) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle track"), [this, trackId] { selectSubtitleTrack(trackId); })) return;
     IMpvTransport *tx = activeTransport();
     if (!tx) return;
     m_activeSubtitleTrack = std::max(0, trackId);
@@ -118,7 +68,6 @@ void MpvPlayerController::selectSubtitleTrack(int trackId) {
 }
 
 void MpvPlayerController::selectSecondarySubtitleTrack(int trackId) {
-    if (deferNativeUnsupported(QStringLiteral("secondary subtitles"), [this, trackId] { selectSecondarySubtitleTrack(trackId); })) return;
     IMpvTransport *tx = activeTransport();
     if (!tx) return;
     if (trackId <= 0) tx->setPropertyString(QStringLiteral("secondary-sid"), QStringLiteral("no"));
@@ -131,7 +80,6 @@ void MpvPlayerController::selectSecondarySubtitleTrack(int trackId) {
 }
 
 void MpvPlayerController::addExternalSubtitle(const QString &path, bool asSecondary) {
-    if (deferNativeUnsupported(QStringLiteral("external subtitles"), [this, path, asSecondary] { addExternalSubtitle(path, asSecondary); })) return;
     if (path.trimmed().isEmpty()) return;
     QString target = path.trimmed();
     if (target.startsWith(QStringLiteral("file://"))) {
@@ -178,7 +126,6 @@ void MpvPlayerController::addExternalSubtitle(const QString &path, bool asSecond
 void MpvPlayerController::setSubDelay(double sec) {
     const double clamped = std::clamp(sec, -30.0, 30.0);
     if (qFuzzyCompare(m_subDelay + 100.0, clamped + 100.0)) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle timing offset"), [this, clamped] { setSubDelay(clamped); })) return;
     m_subDelay = clamped;
     if (auto *tx = activeTransport()) {
         tx->setPropertyDouble(QStringLiteral("sub-delay"), m_subDelay);
@@ -192,7 +139,6 @@ void MpvPlayerController::adjustSubDelay(double delta) { setSubDelay(m_subDelay 
 void MpvPlayerController::setAudioDelay(double sec) {
     const double clamped = std::clamp(sec, -10.0, 10.0);
     if (qFuzzyCompare(m_audioDelay + 100.0, clamped + 100.0)) return;
-    if (deferNativeUnsupported(QStringLiteral("audio timing offset"), [this, clamped] { setAudioDelay(clamped); })) return;
     m_audioDelay = clamped;
     if (auto *tx = activeTransport()) {
         tx->setPropertyDouble(QStringLiteral("audio-delay"), m_audioDelay);
@@ -206,7 +152,6 @@ void MpvPlayerController::adjustAudioDelay(double delta) { setAudioDelay(m_audio
 void MpvPlayerController::setSubScale(double scale) {
     const double clamped = std::clamp(scale, 0.4, 2.5);
     if (qFuzzyCompare(m_subScale, clamped)) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle scale"), [this, clamped] { setSubScale(clamped); })) return;
     m_subScale = clamped;
     if (auto *tx = activeTransport()) {
         tx->setPropertyDouble(QStringLiteral("sub-scale"), m_subScale);
@@ -218,7 +163,6 @@ void MpvPlayerController::setSubScale(double scale) {
 void MpvPlayerController::setSubPos(int pos) {
     const int clamped = std::clamp(pos, 10, 100);
     if (m_subPos == clamped) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle position"), [this, clamped] { setSubPos(clamped); })) return;
     m_subPos = clamped;
     if (auto *tx = activeTransport()) {
         tx->setPropertyInt64(QStringLiteral("sub-pos"), m_subPos);
@@ -228,7 +172,6 @@ void MpvPlayerController::setSubPos(int pos) {
 
 void MpvPlayerController::setSubFont(const QString &fontFamily) {
     if (m_subFont == fontFamily) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle font"), [this, fontFamily] { setSubFont(fontFamily); })) return;
     m_subFont = fontFamily;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -237,7 +180,6 @@ void MpvPlayerController::setSubFont(const QString &fontFamily) {
 void MpvPlayerController::setSubColor(const QString &hexColor) {
     const QString normalized = hexColor.trimmed();
     if (m_subColor == normalized || normalized.isEmpty()) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle color"), [this, normalized] { setSubColor(normalized); })) return;
     m_subColor = normalized;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -246,7 +188,6 @@ void MpvPlayerController::setSubColor(const QString &hexColor) {
 void MpvPlayerController::setSubBorderSize(double px) {
     const double clamped = std::clamp(px, 0.0, 6.0);
     if (qFuzzyCompare(m_subBorderSize + 1.0, clamped + 1.0)) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle border style"), [this, clamped] { setSubBorderSize(clamped); })) return;
     m_subBorderSize = clamped;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -255,7 +196,6 @@ void MpvPlayerController::setSubBorderSize(double px) {
 void MpvPlayerController::setSubBgOpacity(double opacity) {
     const double clamped = std::clamp(opacity, 0.0, 0.9);
     if (qFuzzyCompare(m_subBgOpacity + 1.0, clamped + 1.0)) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle background style"), [this, clamped] { setSubBgOpacity(clamped); })) return;
     m_subBgOpacity = clamped;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -263,7 +203,6 @@ void MpvPlayerController::setSubBgOpacity(double opacity) {
 
 void MpvPlayerController::setSubAssPreserve(bool preserve) {
     if (m_subAssPreserve == preserve) return;
-    if (deferNativeUnsupported(QStringLiteral("ASS subtitle style override"), [this, preserve] { setSubAssPreserve(preserve); })) return;
     m_subAssPreserve = preserve;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -272,7 +211,6 @@ void MpvPlayerController::setSubAssPreserve(bool preserve) {
 
 void MpvPlayerController::setSecondarySubPos(const QString &posMode) {
     if (m_secondarySubPos == posMode) return;
-    if (deferNativeUnsupported(QStringLiteral("secondary subtitle position"), [this, posMode] { setSecondarySubPos(posMode); })) return;
     m_secondarySubPos = posMode;
     applySubtitleStyle();
     emit timingOffsetChanged();
@@ -287,7 +225,6 @@ void MpvPlayerController::setSeekStepSec(int sec) {
 
 void MpvPlayerController::setAspectMode(const QString &mode) {
     if (m_aspectMode == mode) return;
-    if (deferNativeUnsupported(QStringLiteral("aspect mode"), [this, mode] { setAspectMode(mode); })) return;
     m_aspectMode = mode;
     if (auto *tx = activeTransport()) {
         tx->setPropertyBool(QStringLiteral("keepaspect"), mode != QStringLiteral("stretch"));
@@ -304,7 +241,6 @@ void MpvPlayerController::setAspectMode(const QString &mode) {
 void MpvPlayerController::setVideoZoom(double zoom) {
     const double clamped = std::clamp(zoom, -0.5, 1.5);
     if (qFuzzyCompare(m_videoZoom + 2.0, clamped + 2.0)) return;
-    if (deferNativeUnsupported(QStringLiteral("video zoom"), [this, clamped] { setVideoZoom(clamped); })) return;
     m_videoZoom = clamped;
     if (auto *tx = activeTransport()) {
         tx->setPropertyDouble(QStringLiteral("video-zoom"), m_videoZoom);
@@ -316,7 +252,6 @@ void MpvPlayerController::setVideoZoom(double zoom) {
 void MpvPlayerController::setVideoRotate(int deg) {
     const int norm = ((deg % 360) + 360) % 360;
     if (m_videoRotate == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("video rotation"), [this, norm] { setVideoRotate(norm); })) return;
     m_videoRotate = norm;
     if (auto *tx = activeTransport()) {
         tx->setPropertyInt64(QStringLiteral("video-rotate"), m_videoRotate);
@@ -345,7 +280,6 @@ void MpvPlayerController::setScreenshotDir(const QString &dir) {
 
 void MpvPlayerController::setDeinterlace(bool enabled) {
     if (m_deinterlace == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("deinterlacing"), [this, enabled] { setDeinterlace(enabled); })) return;
     m_deinterlace = enabled;
     if (auto *tx = activeTransport()) {
         tx->setPropertyString(QStringLiteral("deinterlace"), enabled ? QStringLiteral("yes") : QStringLiteral("no"));
@@ -357,7 +291,6 @@ void MpvPlayerController::setDeinterlace(bool enabled) {
 void MpvPlayerController::setBrightness(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_brightness == c) return;
-    if (deferNativeUnsupported(QStringLiteral("brightness adjustment"), [this, c] { setBrightness(c); })) return;
     m_brightness = c;
     if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("brightness"), c);
     emit pictureChanged();
@@ -366,7 +299,6 @@ void MpvPlayerController::setBrightness(int v) {
 void MpvPlayerController::setContrast(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_contrast == c) return;
-    if (deferNativeUnsupported(QStringLiteral("contrast adjustment"), [this, c] { setContrast(c); })) return;
     m_contrast = c;
     if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("contrast"), c);
     emit pictureChanged();
@@ -375,7 +307,6 @@ void MpvPlayerController::setContrast(int v) {
 void MpvPlayerController::setSaturation(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_saturation == c) return;
-    if (deferNativeUnsupported(QStringLiteral("saturation adjustment"), [this, c] { setSaturation(c); })) return;
     m_saturation = c;
     if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("saturation"), c);
     emit pictureChanged();
@@ -384,7 +315,6 @@ void MpvPlayerController::setSaturation(int v) {
 void MpvPlayerController::setHue(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_hue == c) return;
-    if (deferNativeUnsupported(QStringLiteral("hue adjustment"), [this, c] { setHue(c); })) return;
     m_hue = c;
     if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("hue"), c);
     emit pictureChanged();
@@ -393,7 +323,6 @@ void MpvPlayerController::setHue(int v) {
 void MpvPlayerController::setGammaAdjust(int v) {
     const int c = std::clamp(v, -100, 100);
     if (m_gammaAdjust == c) return;
-    if (deferNativeUnsupported(QStringLiteral("gamma adjustment"), [this, c] { setGammaAdjust(c); })) return;
     m_gammaAdjust = c;
     if (auto *tx = activeTransport()) tx->setPropertyInt64(QStringLiteral("gamma"), c);
     emit pictureChanged();
@@ -427,7 +356,6 @@ void MpvPlayerController::frameStepBackward() {
 void MpvPlayerController::setSubCodepage(const QString &cp) {
     const QString clean = cp.trimmed().isEmpty() ? QStringLiteral("auto") : cp.trimmed();
     if (m_subCodepage == clean) return;
-    if (deferNativeUnsupported(QStringLiteral("subtitle codepage"), [this, clean] { setSubCodepage(clean); })) return;
     m_subCodepage = clean;
     if (auto *tx = activeTransport()) {
         tx->setPropertyString(QStringLiteral("sub-codepage"), m_subCodepage);
@@ -440,7 +368,6 @@ void MpvPlayerController::setSubCodepage(const QString &cp) {
 void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
     const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("ja,jpn,zh,chi,en,eng") : langs.trimmed();
     if (m_preferredAudioLang == clean) return;
-    if (deferNativeUnsupported(QStringLiteral("preferred audio language"), [this, clean] { setPreferredAudioLang(clean); })) return;
     m_preferredAudioLang = clean;
     if (auto *tx = activeTransport()) tx->setPropertyString(QStringLiteral("alang"), m_preferredAudioLang);
     emit audioStateChanged();
@@ -449,7 +376,6 @@ void MpvPlayerController::setPreferredAudioLang(const QString &langs) {
 void MpvPlayerController::setPreferredSubLang(const QString &langs) {
     const QString clean = langs.trimmed().isEmpty() ? QStringLiteral("zh,chi,chs,cht,zho,en,eng") : langs.trimmed();
     if (m_preferredSubLang == clean) return;
-    if (deferNativeUnsupported(QStringLiteral("preferred subtitle language"), [this, clean] { setPreferredSubLang(clean); })) return;
     m_preferredSubLang = clean;
     if (auto *tx = activeTransport()) tx->setPropertyString(QStringLiteral("slang"), m_preferredSubLang);
     emit timingOffsetChanged();
@@ -480,7 +406,6 @@ void MpvPlayerController::setRemoteCacheMB(int mb) {
 }
 
 void MpvPlayerController::prevChapter() {
-    if (nativePlaybackSelected()) { selectChapter(std::max(0, m_chapterIndex - 1)); return; }
     IMpvTransport *tx = activeTransport();
     if (!tx) return;
     if (m_chapters.size() > 1 || tx->isIpcTransport()) {
@@ -492,7 +417,6 @@ void MpvPlayerController::prevChapter() {
 }
 
 void MpvPlayerController::nextChapter() {
-    if (nativePlaybackSelected()) { selectChapter(std::min(static_cast<int>(m_chapters.size()) - 1, m_chapterIndex + 1)); return; }
     IMpvTransport *tx = activeTransport();
     if (!tx) return;
     if (m_chapters.size() > 1 || tx->isIpcTransport()) {
@@ -504,13 +428,6 @@ void MpvPlayerController::nextChapter() {
 }
 
 void MpvPlayerController::selectChapter(int index) {
-    if (nativePlaybackSelected()) {
-        if (index >= 0 && index < m_chapters.size()) {
-            m_chapterIndex = index;
-            seekAbsolute(m_chapters[index].toMap().value(QStringLiteral("time")).toDouble());
-        }
-        return;
-    }
     IMpvTransport *tx = activeTransport();
     if (!tx || index < 0 || (!tx->isIpcTransport() && index >= m_chapters.size())) return;
     tx->setPropertyInt64(QStringLiteral("chapter"), index);
@@ -646,7 +563,6 @@ void MpvPlayerController::resetAbLoopSilent() {
 }
 
 void MpvPlayerController::cycleAbLoop() {
-    if (deferNativeUnsupported(QStringLiteral("A-B loop"), [this] { cycleAbLoop(); })) return;
     IMpvTransport *tx = activeTransport();
     if (!tx || !hasMedia() || m_isLiveStream) return;
     auto fmtTime = [](double sec) -> QString {

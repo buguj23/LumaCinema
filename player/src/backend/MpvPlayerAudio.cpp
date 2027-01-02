@@ -1,9 +1,5 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
-#include "backend/MpvPlayerNative.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVideoEngine.hpp"
-#endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
@@ -68,18 +64,11 @@ StreamAudioSpec MpvPlayerController::buildCurrentStreamAudioSpec() const {
 void MpvPlayerController::selectAudioDevice(const QString &deviceName) {
     const QString norm = deviceName.trimmed().isEmpty() ? QStringLiteral("auto") : deviceName.trimmed();
     if (m_activeAudioDevice == norm) return;
-    if ((norm.startsWith(QLatin1String("alsa")) || norm.startsWith(QLatin1String("pulse")))
-        && deferNativeUnsupported(QStringLiteral("non-PipeWire audio device"), [this, deviceName] { selectAudioDevice(deviceName); })) return;
     m_activeAudioDevice = norm;
     if (m_pipewire) {
         m_pipewire->setSelectedSink(norm);
     }
     const QString mpvDev = AudioOutputArbiter::normalizeDeviceUri(m_activeAudioDevice);
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        if (nativePlaybackSelected()) m_native->engine->setAudioTarget(norm.startsWith(QLatin1String("pipewire/")) ? norm.mid(9) : norm);
-    } else
-#endif
     if (auto *tx = activeTransport()) {
         if (tx->isIpcTransport() || !m_pipewire) {
             tx->setPropertyString(QStringLiteral("audio-device"), mpvDev);
@@ -94,21 +83,6 @@ void MpvPlayerController::applyPipeWireAudioConfig() {
     if (!m_pipewire) return;
     const StreamAudioSpec audioSpec = buildCurrentStreamAudioSpec();
     m_pipewire->setCurrentStreamSpec(audioSpec);
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        const bool requiresMpvAudio = (m_pipewire->sessionMode() != QLatin1String("standard-pcm")
-                                       || m_pipewire->passthroughEnabled()
-                                       || m_pipewire->camillaDspEnabled()
-                                       || !m_pipewire->buildMpvAudioFilter().isEmpty()
-                                       || !m_pipewire->buildMpvResamplerOption().isEmpty());
-        if (requiresMpvAudio) {
-            deferNativeUnsupported(QStringLiteral("audio DSP/exclusive/passthrough"),
-                                   [this] { applyPipeWireAudioConfig(); });
-            return;
-        }
-        m_lastAudioRoute = m_pipewire->planCurrentRoute();
-        m_lastDspCompile = m_pipewire->compileCurrentDsp();
-        return;
-    }
     IMpvTransport *tx = activeTransport();
     if (!hasMedia() && !tx) {
         m_lastAudioRoute = m_pipewire->planCurrentRoute();
@@ -227,7 +201,7 @@ void MpvPlayerController::onAlsaDevicePauseReleased(int /*cardIndex*/) {
 
 void MpvPlayerController::onAlsaDevicePreempted(int /*cardIndex*/) {
     m_alsaDetachedForPause = true;
-    if (m_mpv && !m_directHdrActive && !nativePlaybackSelected() && !nativeTransitionPending()) {
+    if (m_mpv && !m_directHdrActive) {
         flushProgress();
         int pauseFlag = 1;
         mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pauseFlag);
@@ -317,7 +291,6 @@ void MpvPlayerController::clearPreQueuedEntries(bool clearMpvPlaylist) {
 void MpvPlayerController::syncGaplessPreQueue() {
     if (m_preQueuedTransitionPending) return;
     const bool eligibleMode = m_mpv && !m_directHdrActive
-                              && !nativePlaybackSelected() && !nativeTransitionPending()
                               && hasMedia() && m_isAudioOnly && !m_isLiveStream
                               && m_lastSyncDecision.usePlaylistPreQueue
                               && m_autoPlayNext && !m_autoPlaySuppressedForCurrent

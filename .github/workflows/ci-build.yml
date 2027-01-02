@@ -173,7 +173,7 @@ jobs:
           player_bin="build-ci-qt612/player/luma-cinema"
           test -x "$player_bin"
           if compgen -G "build-ci-qt612/player/libluma-placebo-libav.so*" > /dev/null; then
-            echo "[FAIL] Unexpected libluma-placebo-libav helper built in default frozen configuration" >&2
+            echo "[FAIL] Unexpected libluma-placebo-libav helper built" >&2
             exit 1
           fi
           needed="$(readelf -d "$player_bin" | awk '/\(NEEDED\)/ { print }')"
@@ -215,7 +215,6 @@ jobs:
           python3 tests/test_color_math.py
           python3 tests/test_e2e_images.py
           python3 tests/test_upscale_shader_regression.py
-          python3 tests/test_hil_native_hdr_checks.py
           python3 tests/test_vector_icons.py
           python3 tests/test_pipewire_snapshot.py
           python3 tests/test_package_compliance.py
@@ -273,13 +272,12 @@ jobs:
         run: |
           /usr/bin/python3 tests/fixtures.py --check
           /usr/bin/python3 tests/dbus_mocks.py --self-test
-      - name: Retain native playback and surface evidence
+      - name: Retain CTest execution logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: native-playback-x86_64
+          name: ctest-logs-x86_64
           path: |
-            build-ci-qt612/native-*-evidence/
             build-ci-qt612/Testing/Temporary/LastTest.log
           retention-days: 14
 
