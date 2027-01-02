@@ -117,15 +117,15 @@
               <span class="px-2.5 py-1 rounded-full bg-primary-container/15 border border-primary-container/30 text-primary font-mono text-[11px]">Tier 0 · Route A Target</span>
               <span class="font-mono text-[11px] text-hdr-gold">Planned Milestone</span>
             </div>
-            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3">WaylandSubsurfaceMpvHost</h3>
+            <h3 class="font-serif text-[20px] leading-7 font-medium text-ink-primary mb-3 [overflow-wrap:anywhere]">WaylandSubsurfaceMpvHost</h3>
             <p class="text-ink-secondary mb-4 leading-relaxed">
               Target primary single-window Wayland path hosting unmodified stock Vulkan <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">mpv 0.42+ --vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan</code> inside a <code class="font-mono text-[12px] text-ink-primary">wl_subsurface</code> beneath the transparent Qt Quick matte Bento UI.
             </p>
-            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-hdr-gold/30 mb-6">
+            <div class="px-3 py-2 bento-control bg-sunken-chrome border border-hdr-gold/30 mb-6">
               <span class="font-mono text-[11px] text-hdr-gold">Planned Route A milestone — not yet shipped in main</span>
             </div>
           </div>
-          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+          <div class="pt-4 border-t hairline-divider grid grid-cols-2 gap-4">
             <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">Surface Contract</span>
               <span class="text-[13px] text-ink-primary">Pure Wayland wl_subsurface</span>
@@ -148,7 +148,7 @@
               Currently shipped <code class="font-mono text-[12px] text-ink-primary">main</code> playback path (<code class="font-mono text-[12px] text-ink-primary">VulkanRingInterop</code> embedded OpenGL interop + external <code class="font-mono text-[12px] text-ink-primary">gpu-next</code> Direct HDR) and isolated X11 <code class="font-mono text-[12px] text-ink-primary">--wid</code> / OpenGL fallback for non-Wayland or constrained environments, with neural GLSL shaders and optical-flow interpolation.
             </p>
           </div>
-          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+          <div class="pt-4 border-t hairline-divider grid grid-cols-2 gap-4">
             <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">Color Pipeline</span>
               <span class="text-[13px] text-ink-primary">Oklab + Spline / BT.2390</span>
@@ -170,11 +170,11 @@
             <p class="text-ink-secondary mb-4 leading-relaxed">
               <code class="font-mono text-[12px] text-ink-primary">FFmpeg</code> + <code class="font-mono text-[12px] text-ink-primary">libplacebo</code> engine formally frozen under Route A (no new feature investment; not an active HDR-01 flagship). Retains isolated <code class="font-mono text-[12px] text-ink-primary bg-sunken-chrome px-1.5 py-0.5 rounded">libluma-placebo-libav.so.1</code> (LGPL-2.1, 2 exported symbols) and entry-scoped <code class="font-mono text-[12px]">mpv</code> fallback.
             </p>
-            <div class="px-3 py-2 rounded-lg bg-sunken-chrome border border-outline-variant/60 mb-6">
+            <div class="px-3 py-2 bento-control bg-sunken-chrome border border-outline-variant/60 mb-6">
               <span class="font-mono text-[11px] text-ink-secondary">Historical baseline output: Rec.709 / BT.1886 / 100 nits SDR via CPU decode (physical HDR scanout not certified)</span>
             </div>
           </div>
-          <div class="pt-4 border-t border-white/10 grid grid-cols-2 gap-4">
+          <div class="pt-4 border-t hairline-divider grid grid-cols-2 gap-4">
             <div class="min-w-0">
               <span class="font-mono text-[11px] text-ink-tertiary block">ABI Boundary</span>
               <span class="text-[13px] text-ink-primary">Dynamic shared object (SOVERSION 1)</span>
@@ -241,7 +241,7 @@
           </p>
           <div class="bg-sunken-chrome bento-control pl-3.5 pr-2 py-2 border border-outline-variant/60 flex items-center justify-between gap-3 min-w-0">
             <code id="install-cmd" tabindex="0" role="region" aria-label="Local install command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-primary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded">git clone https://github.com/buguj23/LumaCinema.git &amp;&amp; cd LumaCinema &amp;&amp; ./scripts/install-local.sh</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-3.5 py-2 rounded-lg bg-surface-container-high hover:bg-surface-bright text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-install-btn" data-copy-target="install-cmd" data-copy-label="local install command" aria-label="Copy local install command" type="button">
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] px-3.5 py-2 bento-control bg-surface-container-high hover:bg-surface-bright text-ink-primary font-mono text-[11px] transition-colors shrink-0" id="copy-install-btn" data-copy-target="install-cmd" data-copy-label="local install command" aria-label="Copy local install command" type="button">
               <span data-copy-btn-label>Copy</span>
             </button>
           </div>
@@ -256,7 +256,7 @@
               Canonical <code class="font-mono text-[12px] text-ink-primary">io.github.buguj23.LumaCinema</code> sandboxed deliverable (<code class="font-mono text-[12px] text-ink-primary">LumaCinema-x86_64.flatpak</code>) with <code class="font-mono text-[12px] text-ink-primary">codecs-extra</code>, Vulkan/Wayland/PipeWire, Landlock, and <code class="font-mono text-[12px] text-ink-primary">org.freedesktop.portal.Secret</code>.
             </p>
           </div>
-          <div class="pt-4 border-t border-white/10 flex items-center justify-between">
+          <div class="pt-4 border-t hairline-divider flex items-center justify-between">
             <span class="font-mono text-[11px] text-ink-tertiary">Flatpak Runtime</span>
             <span class="font-mono text-[11px] text-ink-primary">org.kde.Platform//6.12</span>
           </div>
@@ -286,7 +286,7 @@
   </main>
 
   <!-- Honest Status & Licensing Footer -->
-  <footer class="bg-canvas-background border-t border-white/10">
+  <footer class="bg-canvas-background border-t hairline-divider">
     <div class="flex flex-col md:flex-row justify-between items-start md:items-center w-full max-w-7xl mx-auto px-6 py-8 gap-6">
       <div class="max-w-xl">
         <p class="text-[13px] text-ink-primary mb-2">&copy; 2026 LumaCinema Contributors &middot; First-party source licensed under MIT.</p>

@@ -126,6 +126,66 @@ function assert(condition, failures, message) {
   }
 }
 
+const MATTE_SURFACE_TOKENS = [
+  "--theater-backdrop",
+  "--surface-container-lowest",
+  "--canvas-background",
+  "--sunken-chrome",
+  "--input-background",
+  "--raised-card",
+  "--surface-container-low",
+  "--surface-container",
+  "--surface-container-high",
+  "--surface-container-highest",
+  "--surface-bright",
+];
+
+const FOREGROUND_AND_ACCENT_TOKENS = [
+  "--ink-primary",
+  "--ink-secondary",
+  "--ink-tertiary",
+  "--ink-muted",
+  "--primary",
+  "--primary-container",
+  "--gold-accent",
+  "--status-emerald",
+  "--audio-emerald",
+  "--spec-blue",
+  "--hdr-gold",
+  "--dolby-violet",
+  "--error-red",
+];
+
+function parseHexToRgb(hex) {
+  const cleaned = (hex || "").trim().replace(/^#/, "");
+  if (!/^[0-9a-f]{6}$/i.test(cleaned)) {
+    return null;
+  }
+  return {
+    r: Number.parseInt(cleaned.slice(0, 2), 16) / 255,
+    g: Number.parseInt(cleaned.slice(2, 4), 16) / 255,
+    b: Number.parseInt(cleaned.slice(4, 6), 16) / 255,
+  };
+}
+
+function relativeLuminance(rgb) {
+  const linearize = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
+  return 0.2126 * linearize(rgb.r) + 0.7152 * linearize(rgb.g) + 0.0722 * linearize(rgb.b);
+}
+
+function contrastRatio(hexA, hexB) {
+  const rgbA = parseHexToRgb(hexA);
+  const rgbB = parseHexToRgb(hexB);
+  if (!rgbA || !rgbB) {
+    return 0;
+  }
+  const lA = relativeLuminance(rgbA);
+  const lB = relativeLuminance(rgbB);
+  const lighter = Math.max(lA, lB);
+  const darker = Math.min(lA, lB);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
 async function run() {
   const { screenshotsDir } = parseArgs(process.argv.slice(2));
   if (screenshotsDir) {
@@ -245,6 +305,29 @@ async function run() {
             (await toggle.getAttribute("aria-expanded")) === "true",
             failures,
             `[${entry.file} @ ${vp.name}] Mobile toggle aria-expanded did not become true`
+          );
+
+          // Mobile nav scroll cap (viewport-bounded max-height + overflow-y: auto)
+          const mobileNavScrollCap = await panel.evaluate((el) => {
+            const style = getComputedStyle(el);
+            return {
+              hasMaxHClass: el.classList.contains("max-h-[calc(100vh-5.5rem)]"),
+              hasOverflowClass: el.classList.contains("overflow-y-auto"),
+              maxHeight: style.maxHeight,
+              maxHeightPx: Number.parseFloat(style.maxHeight || "0"),
+              overflowY: style.overflowY,
+              innerHeight: window.innerHeight,
+            };
+          });
+          assert(
+            mobileNavScrollCap.hasMaxHClass &&
+              mobileNavScrollCap.hasOverflowClass &&
+              mobileNavScrollCap.overflowY === "auto" &&
+              mobileNavScrollCap.maxHeight !== "none" &&
+              mobileNavScrollCap.maxHeightPx > 0 &&
+              mobileNavScrollCap.maxHeightPx <= mobileNavScrollCap.innerHeight,
+            failures,
+            `[${entry.file} @ ${vp.name}] Mobile nav panel missing viewport scroll cap: ${JSON.stringify(mobileNavScrollCap)}`
           );
 
           // Zero horizontal overflow while open
@@ -425,6 +508,39 @@ async function run() {
       await page.goto(url, { waitUntil: "networkidle" });
 
       // 5. Skip link first-Tab visibility, Enter focus transfer to #main-content & next Tab into main
+      // 4b. Token contrast (>= 4.5:1 across all matte surfaces) & zero border-white/10 regressions
+      const tokenSnapshot = await page.evaluate(
+        ({ surfaces, foregrounds }) => {
+          const rootStyle = getComputedStyle(document.documentElement);
+          const read = (names) =>
+            Object.fromEntries(names.map((n) => [n, rootStyle.getPropertyValue(n).trim()]));
+          const borderWhiteHits = Array.from(document.querySelectorAll("*"))
+            .filter((el) => el.classList && el.classList.contains("border-white/10"))
+            .map((el) => `${el.tagName.toLowerCase()}${el.id ? "#" + el.id : ""}`);
+          return {
+            surfaces: read(surfaces),
+            foregrounds: read(foregrounds),
+            borderWhiteHits,
+          };
+        },
+        { surfaces: MATTE_SURFACE_TOKENS, foregrounds: FOREGROUND_AND_ACCENT_TOKENS }
+      );
+      assert(
+        tokenSnapshot.borderWhiteHits.length === 0,
+        failures,
+        `[${entry.file}] Found disallowed border-white/10 elements: ${tokenSnapshot.borderWhiteHits.join(", ")}`
+      );
+      for (const [fgName, fgHex] of Object.entries(tokenSnapshot.foregrounds)) {
+        for (const [bgName, bgHex] of Object.entries(tokenSnapshot.surfaces)) {
+          const ratio = contrastRatio(fgHex, bgHex);
+          assert(
+            ratio >= 4.5,
+            failures,
+            `[${entry.file}] Token contrast ${fgName} (${fgHex}) on ${bgName} (${bgHex}) is ${ratio.toFixed(2)}:1 (< 4.5:1)`
+          );
+        }
+      }
+
       const skipLink = page.locator('a.skip-link[href="#main-content"]');
       assert((await skipLink.count()) === 1, failures, `[${entry.file}] Missing skip link to #main-content`);
       assert(
@@ -891,6 +1007,41 @@ async function run() {
         );
         const colHeaders = await page.locator('#inventory table th[scope="col"]').count();
         assert(colHeaders === 4, failures, `[compliance.html] Expected 4 <th scope="col">, got ${colHeaders}`);
+
+        // Verify dark-mode matte outline-variant table row dividers (never Tailwind default #e5e7eb)
+        const tableDividerAudit = await page.evaluate(() => {
+          const tbody = document.getElementById("inventory-body");
+          if (!tbody) {
+            return { found: false, hasDivideOutline: false, rows: [] };
+          }
+          const rows = Array.from(tbody.querySelectorAll("tr")).slice(1).map((tr, idx) => {
+            const style = getComputedStyle(tr);
+            return {
+              rowIndex: idx + 1,
+              borderTopWidth: Number.parseFloat(style.borderTopWidth || "0"),
+              borderTopColor: style.borderTopColor,
+            };
+          });
+          return {
+            found: true,
+            hasDivideOutline: tbody.classList.contains("divide-outline-variant"),
+            rows,
+          };
+        });
+        assert(
+          tableDividerAudit.found && tableDividerAudit.hasDivideOutline,
+          failures,
+          `[compliance.html] #inventory-body missing divide-outline-variant class`
+        );
+        for (const r of tableDividerAudit.rows) {
+          assert(
+            r.borderTopWidth >= 1 &&
+              r.borderTopColor === "rgb(78, 69, 58)" &&
+              r.borderTopColor !== "rgb(229, 231, 235)",
+            failures,
+            `[compliance.html] #inventory-body row #${r.rowIndex} has invalid divider border: ${JSON.stringify(r)}`
+          );
+        }
 
         // Verify previously exposed decorative icons in ABI isolation & pre-tag checklist carry aria-hidden="true"
         const complianceDecorIcons = await page.evaluate(() => {
