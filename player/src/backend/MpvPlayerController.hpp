@@ -624,6 +624,8 @@ public:
     AvSyncArbiter *syncArbiter() { return &m_syncArbiter; }
     DecodePolicyEngine *decodePolicy() { return &m_decodePolicy; }
     uint64_t decodedFrameCount() const;
+    bool captureDirectVideoFrame(const QString &outputPath, int timeoutMs = 3000);
+    QRectF videoViewportGeometryInWindow() const;
     bool canUseWaylandSubsurface() const { return m_directLauncher && m_directLauncher->canUseWaylandSubsurface(); }
     WaylandSubsurfaceMpvHost *subsurfaceHost() const { return m_directLauncher ? m_directLauncher->subsurfaceHost() : nullptr; }
     void syncDirectSubsurfaceGeometry(const QRectF &logicalRect, double devicePixelRatio, bool visible) {

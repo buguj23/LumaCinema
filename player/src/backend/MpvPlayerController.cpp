@@ -317,11 +317,18 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 emit playbackStateChanged();
             }
         }
-        if (t.value(QStringLiteral("eofReached")).toBool() && !m_eofReported && hasMedia()) {
-            m_eofReached = true;
-            m_eofReported = true;
-            emit playbackStateChanged();
-            emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
+        if (t.contains(QStringLiteral("eofReached"))) {
+            const bool eof = t.value(QStringLiteral("eofReached")).toBool();
+            if (eof && !m_eofReported && hasMedia()) {
+                m_eofReached = true;
+                m_eofReported = true;
+                emit playbackStateChanged();
+                emit playbackFinished(m_currentPath, m_duration, m_duration, m_currentSourceId);
+            } else if (!eof && (m_eofReached || m_eofReported)) {
+                m_eofReached = false;
+                m_eofReported = false;
+                emit playbackStateChanged();
+            }
         }
         bool mediaInfoDirty = false;
         if (t.contains(QStringLiteral("hwdecCurrent"))) {
@@ -365,7 +372,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
                 m_hasVideoFrame = true;
                 emit videoFrameChanged();
             }
-            if (!m_firstFrameEmittedForLoad) {
+            if (!m_firstFrameEmittedForLoad && m_directLauncher->estimatedFrameNumber() > 0) {
                 m_firstFrameEmittedForLoad = true;
                 emit firstFrameRendered();
             }
@@ -1172,6 +1179,17 @@ uint64_t MpvPlayerController::decodedFrameCount() const {
     if (!m_mpv) return rendered;
     const uint64_t mpvCount = m_estimatedFrameNumber.load(std::memory_order_relaxed);
     return std::max(rendered, mpvCount);
+}
+
+bool MpvPlayerController::captureDirectVideoFrame(const QString &outputPath, int timeoutMs) {
+    if (!m_directHdrActive || !m_directLauncher) {
+        return false;
+    }
+    return m_directLauncher->captureWindowScreenshotSync(outputPath, timeoutMs);
+}
+
+QRectF MpvPlayerController::videoViewportGeometryInWindow() const {
+    return m_viewportItem ? m_viewportItem->currentWindowGeometry() : QRectF();
 }
 
 VideoStreamSpec MpvPlayerController::buildCurrentVideoStreamSpec() const {
