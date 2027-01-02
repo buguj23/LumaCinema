@@ -606,6 +606,9 @@ public:
     void setSpeedAsync(double spd);
     bool captureWindowScreenshotSync(const QString &outputPath, int timeoutMs = 3000);
 
+    static QString sanitizeHeaderValue(const QString &raw);
+    static QByteArray buildHeaderConfigPayload(const QStringList &httpHeaders);
+
     // Lightweight deterministic test hooks for unit tests
     using MpvProbeFn = std::function<QString(QString *diagOut, MpvVersion *verOut)>;
     static void setMpvProbeFnForTest(MpvProbeFn fn);
@@ -634,7 +637,6 @@ private:
                              const QString &mpvBin,
                              MpvVersion mpvVer,
                              QString *errorOut = nullptr);
-    static QString sanitizeHeaderValue(const QString &raw);
     static bool writePrivateFile0600(const QString &path, const QByteArray &data);
     void handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data);
     void resetPlaybackTelemetry();

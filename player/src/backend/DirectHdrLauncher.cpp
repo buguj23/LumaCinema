@@ -1,4 +1,5 @@
 #include "backend/DirectHdrLauncher.hpp"
+#include "backend/MpvAsyncHelpers.hpp"
 #include "backend/MpvIpcProtocol.hpp"
 #include "core/HwDecRouter.hpp"
 #include "core/UrlSanitizer.hpp"
@@ -222,11 +223,11 @@ void DirectHdrLauncher::attachProcessForTest(QProcess *proc) {
 }
 
 QString DirectHdrLauncher::sanitizeHeaderValue(const QString &raw) {
-    QString out = raw;
-    out.remove(QLatin1Char('\r'));
-    out.remove(QLatin1Char('\n'));
-    out.remove(QChar(0));
-    return out.trimmed();
+    return MpvAsyncHelpers::sanitizeHttpHeaderValue(raw, 4096);
+}
+
+QByteArray DirectHdrLauncher::buildHeaderConfigPayload(const QStringList &httpHeaders) {
+    return MpvAsyncHelpers::formatMpvHeaderConfigPayload(httpHeaders);
 }
 
 bool DirectHdrLauncher::writePrivateFile0600(const QString &path, const QByteArray &data) {
@@ -362,18 +363,14 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     if (p.softwareRenderer) m_hwdecReason = QStringLiteral("Software Vulkan renderer; using CPU decode");
     const QString effectiveHwdec = route.hwdecOption;
 
-    // Pass remote HTTP auth headers strictly via atomic 0600 temp include file
+    // Pass remote HTTP auth/IPTV headers strictly via atomic 0600 temp include file
+    // using structured `http-header-fields-append="..."` lines so commas cannot split headers.
     QString headerCfgPath;
     if (!p.httpHeaders.isEmpty()) {
-        QStringList cleanHdrs;
-        for (const QString &h : p.httpHeaders) {
-            const QString c = sanitizeHeaderValue(h);
-            if (!c.isEmpty()) cleanHdrs << c;
-        }
-        if (!cleanHdrs.isEmpty()) {
+        const QByteArray payload = buildHeaderConfigPayload(p.httpHeaders);
+        if (!payload.isEmpty()) {
             const QString candidatePath =
                 runtimeDir + QStringLiteral("/lumacinema-direct-%1-%2-hdr.conf").arg(pid).arg(gen);
-            const QByteArray payload = ("http-header-fields=" + cleanHdrs.join(QLatin1Char(',')) + "\n").toUtf8();
             if (writePrivateFile0600(candidatePath, payload)) {
                 m_headerCfgPath = candidatePath;
                 headerCfgPath = candidatePath;

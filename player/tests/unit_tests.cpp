@@ -5129,6 +5129,52 @@ void testBoundedSynchronousTeardown() {
                "DirectHdrLauncher::buildLaunchArgs emits embedded Wayland subsurface Vulkan HDR flags");
     }
 
+    // 1c. IPTV HTTP header sanitization & structured Direct HDR / libmpv header formatting
+    {
+        const QString dirtyUa = QStringLiteral("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)\r\nX-Injected: 1")
+                                + QChar(0) + QChar(0x07) + QChar(0x1B) + QChar(0x7F);
+        const QString dirtyRef = QStringLiteral("https://example.invalid/,X-Comma-Marker: 1\r\nX-Ref: 2") + QChar(0);
+
+        const QString cleanUa = MpvAsyncHelpers::sanitizeHttpHeaderValue(dirtyUa);
+        expect(cleanUa == QStringLiteral("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)X-Injected: 1"),
+               "MpvAsyncHelpers::sanitizeHttpHeaderValue strips CR/LF/NUL/control chars while preserving valid commas");
+
+        const QString directClean = DirectHdrLauncher::sanitizeHeaderValue(dirtyRef);
+        expect(directClean == QStringLiteral("https://example.invalid/,X-Comma-Marker: 1X-Ref: 2"),
+               "DirectHdrLauncher::sanitizeHeaderValue strips CR/LF/NUL/control chars");
+
+        const QStringList liveHdrs = MpvAsyncHelpers::buildLiveChannelHeaders(dirtyUa, dirtyRef);
+        expect(liveHdrs.size() == 2
+                   && liveHdrs[0].startsWith(QStringLiteral("User-Agent: Mozilla/5.0"))
+                   && liveHdrs[0].contains(QStringLiteral("(KHTML, like Gecko)"))
+                   && liveHdrs[1].startsWith(QStringLiteral("Referer: https://example.invalid/")),
+               "MpvAsyncHelpers::buildLiveChannelHeaders builds sanitized User-Agent and Referer entries");
+
+        // Invalid header names or empty values are dropped
+        const QStringList mixed = {
+            QStringLiteral("User-Agent: Mozilla/5.0 (KHTML, like Gecko)"),
+            QStringLiteral("Referer: https://example.invalid/,X-Comma-Marker: 1"),
+            QStringLiteral("Bad Header: value"),
+            QStringLiteral("NoColonLine"),
+            QStringLiteral("EmptyVal:   \r\n\t"),
+            QStringLiteral("X-Quoted: a\"b\\c"),
+        };
+        const QByteArray cfgPayload = DirectHdrLauncher::buildHeaderConfigPayload(mixed);
+        const QString cfgText = QString::fromUtf8(cfgPayload);
+        const QStringList lines = cfgText.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+        expect(lines.size() == 4
+                   && lines[0] == QStringLiteral("http-header-fields=")
+                   && lines[1] == QStringLiteral("http-header-fields-append=\"User-Agent: Mozilla/5.0 (KHTML, like Gecko)\"")
+                   && lines[2] == QStringLiteral("http-header-fields-append=\"Referer: https://example.invalid/,X-Comma-Marker: 1\"")
+                   && lines[3] == QStringLiteral("http-header-fields-append=\"X-Quoted: a\\\"b\\\\c\""),
+               "DirectHdrLauncher::buildHeaderConfigPayload emits structured http-header-fields-append entries preventing comma splitting");
+
+        // Max length cap enforced cleanly
+        const QString oversized(700, QLatin1Char('Z'));
+        expect(MpvAsyncHelpers::sanitizeHttpHeaderValue(oversized).size() == 512,
+               "MpvAsyncHelpers::sanitizeHttpHeaderValue enforces default 512-char length cap");
+    }
+
     // 2. CamillaDspManager::stop(true) signals terminate() on all tracked children and waits against one shared deadline
     {
         QTemporaryDir tmpDir;
