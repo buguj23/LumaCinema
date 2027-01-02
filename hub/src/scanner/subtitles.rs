@@ -463,35 +463,45 @@ fn match_and_score_subtitle(
     Some(score)
 }
 
+/// Filters a single parent directory's cached filenames to `SUB_EXTS` with precomputed
+/// lowercase stems and extensions, sorted by `stem_lower` for binary-search prefix lookup.
+pub fn build_parent_subtitle_entries(
+    parent: &Path,
+    entries: &HashSet<String>,
+) -> Vec<IndexedSubtitleEntry> {
+    let mut subs = Vec::new();
+    for name in entries {
+        let p = Path::new(name);
+        let Some(ext) = p.extension().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(&ext_lower) = SUB_EXTS.iter().find(|&&s| ext.eq_ignore_ascii_case(s)) else {
+            continue;
+        };
+        let stem_lower = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        subs.push(IndexedSubtitleEntry {
+            path: parent.join(name),
+            stem_lower,
+            ext_lower: ext_lower.to_string(),
+        });
+    }
+    subs.sort_unstable_by(|a, b| a.stem_lower.cmp(&b.stem_lower));
+    subs
+}
+
 /// Builds a per-parent subtitle index from `dir_cache`, filtering filenames to `SUB_EXTS`
-/// once per parent directory with precomputed lowercase stems and extensions.
+/// once per parent directory with precomputed lowercase stems and extensions sorted by `stem_lower`.
+#[allow(dead_code)]
 pub fn build_subtitle_index(
     dir_cache: &HashMap<PathBuf, HashSet<String>>,
 ) -> HashMap<PathBuf, Vec<IndexedSubtitleEntry>> {
     let mut index = HashMap::with_capacity(dir_cache.len());
     for (parent, entries) in dir_cache {
-        let mut subs = Vec::new();
-        for name in entries {
-            let p = Path::new(name);
-            let ext_lower = p
-                .extension()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if !SUB_EXTS.contains(&ext_lower.as_str()) {
-                continue;
-            }
-            let stem_lower = p
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            subs.push(IndexedSubtitleEntry {
-                path: parent.join(name),
-                stem_lower,
-                ext_lower,
-            });
-        }
+        let subs = build_parent_subtitle_entries(parent, entries);
         if !subs.is_empty() {
             index.insert(parent.clone(), subs);
         }
@@ -500,7 +510,7 @@ pub fn build_subtitle_index(
 }
 
 /// Discovers matching sidecar subtitle files alongside a media file using a prebuilt
-/// per-parent subtitle index (zero `read_dir` or `stat()` syscalls).
+/// per-parent subtitle index sorted by `stem_lower` (zero `read_dir` or `stat()` syscalls).
 pub fn discover_sidecar_subtitles_from_index(
     media_path: &Path,
     subtitle_index: &HashMap<PathBuf, Vec<IndexedSubtitleEntry>>,
@@ -514,16 +524,26 @@ pub fn discover_sidecar_subtitles_from_index(
     let Some(stem) = media_path.file_stem().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let stem_lower = stem.to_ascii_lowercase();
+    let stem_lower: std::borrow::Cow<'_, str> = if stem.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Owned(stem.to_ascii_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(stem)
+    };
+    let start = entries.partition_point(|entry| entry.stem_lower.as_str() < stem_lower.as_ref());
     let mut matches: Vec<(i32, PathBuf)> = Vec::new();
-    for entry in entries {
+    for entry in &entries[start..] {
+        if !entry.stem_lower.starts_with(stem_lower.as_ref()) {
+            break;
+        }
         if let Some(score) =
-            match_and_score_subtitle(&stem_lower, &entry.stem_lower, &entry.ext_lower)
+            match_and_score_subtitle(stem_lower.as_ref(), &entry.stem_lower, &entry.ext_lower)
         {
             matches.push((score, entry.path.clone()));
         }
     }
-    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    if matches.len() > 1 {
+        matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    }
     matches.into_iter().map(|(_, p)| p).collect()
 }
 
@@ -999,5 +1019,261 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefix_range_lookup_handles_delimiters_case_and_rejects_non_delimiter_extensions() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "luma_sub_prefix_range_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let files = [
+            // Media files
+            "Ep1.mkv",
+            "My.Show_S01-E01.mkv",
+            // Exact, delimiter-suffixed, and case-varied matches for Ep1
+            "ep1.srt",
+            "EP1.zh.srt",
+            "ep1-en.ass",
+            "ep1_sc.vtt", // ASCII '_' (95) sorts AFTER '0' (48), so ep10 sits between ep1. and ep1_
+            "Ep1_CHT.ASS",
+            // Non-delimiter extensions for Ep1 that MUST be rejected
+            "ep10.srt",
+            "ep10.zh.srt",
+            "ep10_chs.ass",
+            "ep1a.srt",
+            "ep1b.zh.ass",
+            // Surrounding unrelated stems
+            "ep0.srt",
+            "ep2.zh.srt",
+            "aaa.srt",
+            "zzz.ass",
+            // Stems that themselves contain '.', '_', '-'
+            "My.Show_S01-E01.srt",
+            "my.show_s01-e01.zh.ass",
+            "MY.SHOW_S01-E01_en.srt",
+            "My.Show_S01-E01-chs.vtt",
+            // Non-delimiter extensions for My.Show_S01-E01 that MUST be rejected
+            "My.Show_S01-E010.srt",
+            "My.Show_S01-E01x.zh.ass",
+        ];
+
+        let mut cached_names = HashSet::new();
+        for name in files {
+            std::fs::write(dir.join(name), b"dummy").unwrap();
+            cached_names.insert(name.to_string());
+        }
+
+        let mut dir_cache = HashMap::new();
+        dir_cache.insert(dir.clone(), cached_names);
+        let subtitle_index = build_subtitle_index(&dir_cache);
+
+        // Verify the indexed entries are sorted by stem_lower.
+        let indexed = subtitle_index.get(&dir).unwrap();
+        assert!(
+            indexed
+                .windows(2)
+                .all(|w| w[0].stem_lower <= w[1].stem_lower),
+            "build_subtitle_index must return entries sorted by stem_lower"
+        );
+
+        let ep1_path = dir.join("Ep1.mkv");
+        let ep1_direct = discover_sidecar_subtitles(&ep1_path);
+        let ep1_cached = discover_sidecar_subtitles_from_index(&ep1_path, &subtitle_index);
+        assert_eq!(ep1_cached, ep1_direct);
+        let ep1_names: Vec<String> = ep1_cached
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(ep1_names.len(), 5);
+        assert!(ep1_names.contains(&"ep1.srt".to_string()));
+        assert!(ep1_names.contains(&"EP1.zh.srt".to_string()));
+        assert!(ep1_names.contains(&"ep1-en.ass".to_string()));
+        assert!(ep1_names.contains(&"ep1_sc.vtt".to_string()));
+        assert!(ep1_names.contains(&"Ep1_CHT.ASS".to_string()));
+        assert!(!ep1_names.iter().any(|n| n.starts_with("ep10")));
+        assert!(!ep1_names.iter().any(|n| n.starts_with("ep1a")));
+        assert!(!ep1_names.iter().any(|n| n.starts_with("ep1b")));
+
+        let delim_path = dir.join("My.Show_S01-E01.mkv");
+        let delim_direct = discover_sidecar_subtitles(&delim_path);
+        let delim_cached = discover_sidecar_subtitles_from_index(&delim_path, &subtitle_index);
+        assert_eq!(delim_cached, delim_direct);
+        assert_eq!(delim_cached.len(), 4);
+        assert!(!delim_cached.iter().any(|p| {
+            p.file_name().unwrap().to_string_lossy().contains("E010")
+                || p.file_name().unwrap().to_string_lossy().contains("E01x")
+        }));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn benchmark_1000_media_2000_subtitles_sorted_binary_search_vs_linear_rebuild() {
+        let run_bench = |media_count: usize| -> (
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+            std::time::Duration,
+            usize,
+        ) {
+            let dir = PathBuf::from(format!("/virtual/anime_flat_{media_count}"));
+            let chunk_size = super::super::SCAN_SYNC_CHUNK_SIZE;
+
+            let mut cached_names = HashSet::with_capacity(media_count * 3);
+            let mut media_paths = Vec::with_capacity(media_count);
+            for i in 0..media_count {
+                let stem = format!(
+                    "[SubGroup] Frieren Beyond Journeys End - S01E{i:04} (BDRip 1080p HEVC FLAC)"
+                );
+                let media_name = format!("{stem}.mkv");
+                let sub_zh = format!("{stem}.zh.ass");
+                let sub_en = format!("{stem}.en.srt");
+                media_paths.push(dir.join(&media_name));
+                cached_names.insert(media_name);
+                cached_names.insert(sub_zh);
+                cached_names.insert(sub_en);
+            }
+
+            let mut dir_cache = HashMap::new();
+            dir_cache.insert(dir.clone(), cached_names);
+
+            // Baseline: simulate pre-fix chunked scan rebuilding unsorted index per 256-item chunk
+            // and linearly scanning all 2*media_count subtitle entries for each media item.
+            let baseline_start = std::time::Instant::now();
+            let mut baseline_lookup_elapsed = std::time::Duration::ZERO;
+            let mut baseline_results: Vec<Vec<PathBuf>> = Vec::with_capacity(media_count);
+            for chunk in media_paths.chunks(chunk_size) {
+                let mut unsorted_index: HashMap<PathBuf, Vec<IndexedSubtitleEntry>> =
+                    HashMap::with_capacity(dir_cache.len());
+                for (parent, entries) in &dir_cache {
+                    let mut subs = Vec::new();
+                    for name in entries {
+                        let p = Path::new(name);
+                        let ext_lower = p
+                            .extension()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        if !SUB_EXTS.contains(&ext_lower.as_str()) {
+                            continue;
+                        }
+                        let stem_lower = p
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        subs.push(IndexedSubtitleEntry {
+                            path: parent.join(name),
+                            stem_lower,
+                            ext_lower,
+                        });
+                    }
+                    if !subs.is_empty() {
+                        unsorted_index.insert(parent.clone(), subs);
+                    }
+                }
+
+                let lookup_start = std::time::Instant::now();
+                for mp in chunk {
+                    let stem_lower = mp
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap()
+                        .to_ascii_lowercase();
+                    let entries = unsorted_index.get(mp.parent().unwrap()).unwrap();
+                    let mut matches: Vec<(i32, PathBuf)> = Vec::new();
+                    for entry in entries {
+                        if let Some(score) = match_and_score_subtitle(
+                            &stem_lower,
+                            &entry.stem_lower,
+                            &entry.ext_lower,
+                        ) {
+                            matches.push((score, entry.path.clone()));
+                        }
+                    }
+                    matches.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                    baseline_results.push(matches.into_iter().map(|(_, p)| p).collect());
+                }
+                baseline_lookup_elapsed += lookup_start.elapsed();
+            }
+            let baseline_elapsed = baseline_start.elapsed();
+
+            // Post-fix: lazy per-parent sorted index built once across chunks + binary-search lookup.
+            let postfix_start = std::time::Instant::now();
+            let mut postfix_lookup_elapsed = std::time::Duration::ZERO;
+            let mut subtitle_index: HashMap<PathBuf, Vec<IndexedSubtitleEntry>> = HashMap::new();
+            let mut postfix_results: Vec<Vec<PathBuf>> = Vec::with_capacity(media_count);
+            let mut index_builds = 0usize;
+            for chunk in media_paths.chunks(chunk_size) {
+                for mp in chunk {
+                    if let Some(parent) = mp.parent()
+                        && !subtitle_index.contains_key(parent)
+                        && let Some(entries) = dir_cache.get(parent)
+                    {
+                        subtitle_index.insert(
+                            parent.to_path_buf(),
+                            build_parent_subtitle_entries(parent, entries),
+                        );
+                        index_builds += 1;
+                    }
+                    let lookup_start = std::time::Instant::now();
+                    postfix_results
+                        .push(discover_sidecar_subtitles_from_index(mp, &subtitle_index));
+                    postfix_lookup_elapsed += lookup_start.elapsed();
+                }
+            }
+            let postfix_elapsed = postfix_start.elapsed();
+
+            assert_eq!(postfix_results.len(), media_count);
+            assert_eq!(postfix_results, baseline_results);
+            assert!(postfix_results.iter().all(|v| v.len() == 2));
+
+            (
+                baseline_elapsed,
+                postfix_elapsed,
+                baseline_lookup_elapsed,
+                postfix_lookup_elapsed,
+                index_builds,
+            )
+        };
+
+        let (base_250, post_250, _, _, builds_250) = run_bench(250);
+        let (base_1000, post_1000, base_lookup_1000, post_lookup_1000, builds_1000) =
+            run_bench(1000);
+
+        let total_speedup = base_1000.as_secs_f64() / post_1000.as_secs_f64().max(1e-9);
+        let lookup_speedup =
+            base_lookup_1000.as_secs_f64() / post_lookup_1000.as_secs_f64().max(1e-9);
+        let base_growth = base_1000.as_secs_f64() / base_250.as_secs_f64().max(1e-9);
+        let post_growth = post_1000.as_secs_f64() / post_250.as_secs_f64().max(1e-9);
+
+        eprintln!(
+            "[bench-1000x2000] total: baseline={:.2}ms vs postfix={:.2}ms ({:.1}x) | \
+             lookup: baseline={:.2}ms vs postfix={:.2}ms ({:.1}x) | \
+             4x-size growth: baseline={:.1}x vs postfix={:.1}x | builds={}",
+            base_1000.as_secs_f64() * 1000.0,
+            post_1000.as_secs_f64() * 1000.0,
+            total_speedup,
+            base_lookup_1000.as_secs_f64() * 1000.0,
+            post_lookup_1000.as_secs_f64() * 1000.0,
+            lookup_speedup,
+            base_growth,
+            post_growth,
+            builds_1000
+        );
+
+        assert_eq!(builds_250, 1);
+        assert_eq!(builds_1000, 1);
+        assert!(
+            post_1000 < base_1000,
+            "expected post-fix 1000x2000 runtime ({post_1000:?}) to beat baseline ({base_1000:?})"
+        );
     }
 }
