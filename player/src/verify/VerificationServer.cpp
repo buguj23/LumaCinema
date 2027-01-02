@@ -11,6 +11,7 @@
 #include <QGuiApplication>
 #include <QImage>
 #include <QJsonDocument>
+#include <QPainter>
 #include <QPointer>
 #include <QTimer>
 #include <QMouseEvent>
@@ -159,7 +160,35 @@ QJsonObject VerificationServer::captureCompositedFrame(const QJsonObject &params
         return out;
     }
 
-    const QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
+    QImage rgb = img.convertToFormat(QImage::Format_RGBA8888);
+    if (m_player && m_player->videoHoleActive()) {
+        const QString directTmp = m_sandboxDir + QStringLiteral("/.direct_frame_%1.png")
+                                      .arg(QCoreApplication::applicationPid());
+        QFile::remove(directTmp);
+        if (m_player->captureDirectVideoFrame(directTmp, 5000)) {
+            const QImage videoImg(directTmp);
+            QFile::remove(directTmp);
+            if (!videoImg.isNull()) {
+                QImage composited(rgb.size(), QImage::Format_RGBA8888);
+                composited.fill(Qt::black);
+                QPainter painter(&composited);
+                QRectF targetRect(QPointF(0.0, 0.0), QSizeF(rgb.size()));
+                const QRectF logicalVp = m_player->videoViewportGeometryInWindow();
+                if (logicalVp.width() > 1.0 && logicalVp.height() > 1.0) {
+                    const qreal dpr = m_window->effectiveDevicePixelRatio() > 0.0
+                                          ? m_window->effectiveDevicePixelRatio()
+                                          : 1.0;
+                    targetRect = QRectF(logicalVp.x() * dpr, logicalVp.y() * dpr,
+                                        logicalVp.width() * dpr, logicalVp.height() * dpr);
+                }
+                painter.drawImage(targetRect, videoImg);
+                painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+                painter.drawImage(0, 0, rgb);
+                painter.end();
+                rgb = std::move(composited);
+            }
+        }
+    }
     const bool saved = rgb.save(savePath, "PNG");
 
     double lumaSum = 0.0, linLumaSum = 0.0, leftLuma = 0.0, rightLuma = 0.0;

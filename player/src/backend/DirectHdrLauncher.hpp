@@ -598,6 +598,7 @@ public:
     void setVolumeAsync(double vol);
     void setMutedAsync(bool mute);
     void setSpeedAsync(double spd);
+    bool captureWindowScreenshotSync(const QString &outputPath, int timeoutMs = 3000);
 
     // Lightweight deterministic test hooks for unit tests
     using MpvProbeFn = std::function<QString(QString *diagOut, MpvVersion *verOut)>;
@@ -645,7 +646,11 @@ private:
     double m_containerFps = 0.0;
     double m_estimatedVfFps = 0.0;
     double m_observedTimePos = -1.0;
+    double m_lastCountedTimePos = -1.0;
+    bool m_reanchorTimePosOnNextSample = false;
+    bool m_screenshotInFlight = false;
     double m_lastSyncedPos = -1.0;
+    QString m_recentStderr;
     uint64_t m_launchGen = 0;
     DirectEmbedMode m_embedMode = DirectEmbedMode::ExternalWindow;
     bool m_active = false;
