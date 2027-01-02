@@ -1,4 +1,5 @@
 #include "audio/PipeWireController.hpp"
+#include "audio/PipeWireInit.hpp"
 
 #include <pipewire/pipewire.h>
 #include <spa/utils/dict.h>
@@ -445,8 +446,7 @@ void PipeWireController::applyAsyncProbeResult(const AudioProbeResult &result) {
 
 void PipeWireController::startHotplugLoop() {
     if (!m_hotplug) return;
-    static std::once_flag pwInitOnce;
-    std::call_once(pwInitOnce, []() { pw_init(nullptr, nullptr); });
+    ensurePipeWireInitialized();
     m_hotplug->emitter = m_emitter;
     m_hotplug->initialSyncDone = false;
     m_hotplug->initialSyncSeq = 0;

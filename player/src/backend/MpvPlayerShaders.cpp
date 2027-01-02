@@ -206,102 +206,56 @@ void MpvPlayerController::applyCinemaToneCurve() {
     tx->setPropertyString("gamut-mapping-mode", voGpuGm);
 }
 
-bool MpvPlayerController::probeMvtoolsAvailable() {
-    // LNX-10: Check BOTH libmvtools.so (Debian/Fedora) AND mvtools.so (Arch/CachyOS official package)
-    // across standard, multiarch, ~/.local, and Python site-packages VapourSynth plugin dirs!
-    if (QStandardPaths::findExecutable(QStringLiteral("vspipe")).isEmpty()) return false;
-    QStringList pluginDirs = {
-        QStringLiteral("/usr/lib/vapoursynth"),
-        QStringLiteral("/usr/lib64/vapoursynth"),
-        QStringLiteral("/usr/local/lib/vapoursynth"),
-        QDir::homePath() + QStringLiteral("/.local/lib/vapoursynth"),
-    };
-    const QDir usrLib(QStringLiteral("/usr/lib"));
-    for (const QString &multi : usrLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
-        pluginDirs << usrLib.filePath(multi + QStringLiteral("/vapoursynth"));
-    }
-    for (const QString &pyDir : usrLib.entryList({QStringLiteral("python3*")}, QDir::Dirs)) {
-        pluginDirs.prepend(usrLib.filePath(pyDir + QStringLiteral("/site-packages/vapoursynth/plugins")));
-    }
-    static const QStringList kMvNames = {
-        QStringLiteral("/libmvtools.so"),
-        QStringLiteral("/mvtools.so"),
-    };
-    for (const QString &dir : pluginDirs) {
-        for (const QString &name : kMvNames) {
-            if (QFileInfo(dir + name).isFile()) return true;
-        }
-    }
-    return false;
-}
-
-bool MpvPlayerController::probeRifeAvailable() {
-    if (QStandardPaths::findExecutable(QStringLiteral("vspipe")).isEmpty()) return false;
-    QStringList pluginRoots = {
-        QStringLiteral("/usr/lib/vapoursynth"),
-        QStringLiteral("/usr/local/lib/vapoursynth"),
-        QStringLiteral("/usr/lib64/vapoursynth"),
-        QDir::homePath() + QStringLiteral("/.local/lib/vapoursynth"),
-    };
-    const QDir pyLib(QStringLiteral("/usr/lib"));
-    for (const QString &multi : pyLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
-        pluginRoots << pyLib.filePath(multi + QStringLiteral("/vapoursynth"));
-    }
-    for (const QString &pyDir : pyLib.entryList({QStringLiteral("python3*")}, QDir::Dirs)) {
-        pluginRoots.prepend(pyLib.filePath(pyDir + QStringLiteral("/site-packages/vapoursynth/plugins")));
-    }
-
-    // Must match the exact ONNX files and NCNN directories loaded by shaders/luma_rife_interp.vpy
-    static const QStringList kOnnxModels = {
-        QStringLiteral("/models/rife_v2/rife_v4.26.onnx"),
-        QStringLiteral("/models/rife_v2/rife_v4.26_heavy.onnx"),
-        QStringLiteral("/models/rife_v2/rife_v4.25_lite.onnx"),
-        QStringLiteral("/models/rife_v2/rife_v4.25.onnx"),
-    };
-    static const QStringList kNcnnModels = {
-        QStringLiteral("/models/rife-v4.26_ensembleFalse"),
-        QStringLiteral("/models/rife-v4.25-lite_ensembleFalse"),
-        QStringLiteral("/models/rife-v4.25_ensembleFalse"),
-    };
-
-    bool hasMlrtPlugin = false;
-    bool hasOnnxModel = false;
-    bool hasNcnnPlugin = false;
-    bool hasNcnnModel = false;
-
-    for (const QString &root : pluginRoots) {
-        if (QFileInfo(root + QStringLiteral("/libvstrt.so")).isFile()
-            || QFileInfo(root + QStringLiteral("/libvsort.so")).isFile()) {
-            hasMlrtPlugin = true;
-        }
-        for (const QString &rel : kOnnxModels) {
-            if (QFileInfo(root + rel).isFile()) {
-                hasOnnxModel = true;
-                break;
-            }
-        }
-        if (QFileInfo(root + QStringLiteral("/librife.so")).isFile()) {
-            hasNcnnPlugin = true;
-        }
-        for (const QString &rel : kNcnnModels) {
-            if (QFileInfo(root + rel).isDir()) {
-                hasNcnnModel = true;
-                break;
-            }
-        }
-        if ((hasMlrtPlugin && hasOnnxModel) || (hasNcnnPlugin && hasNcnnModel)) {
-            return true;
-        }
-    }
-    return false;
-}
-
 namespace {
 QMutex g_nvofPathCacheMutex;
 bool g_nvofPathCached = false;
 QString g_nvofPathCachedEnvKey;
 QString g_nvofPathCachedResult;
 int g_nvofResolveScanCount = 0;
+std::atomic<int> g_vsFsScanCount{0};
+std::atomic<int> g_customShaderScanCount{0};
+
+struct VapourSynthFsScanResult {
+    bool hasVspipe = false;
+    bool mvtoolsFast = false;
+    bool rifeFast = false;
+    bool nvofFast = false;
+    QString nvofPluginPath;
+};
+
+QString resolveShaderAssetPathOnWorker(const QString &appDir, const QString &filename) {
+    const QStringList candidates = {
+        appDir + QStringLiteral("/shaders/") + filename,
+        appDir + QStringLiteral("/../share/lumacinema/shaders/") + filename,
+        appDir + QStringLiteral("/../../shaders/") + filename,
+        QStringLiteral("/usr/share/lumacinema/shaders/") + filename,
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo::exists(c)) {
+            return QFileInfo(c).canonicalFilePath();
+        }
+    }
+    return {};
+}
+
+QStringList scanCustomShadersDir(const QString &dirPath) {
+    g_customShaderScanCount.fetch_add(1, std::memory_order_relaxed);
+    QStringList found;
+    const QDir dir(dirPath);
+    if (dir.exists()) {
+        const QFileInfoList entries = dir.entryInfoList(
+            {QStringLiteral("*.glsl"), QStringLiteral("*.hook")},
+            QDir::Files | QDir::Readable,
+            QDir::Name | QDir::IgnoreCase);
+        for (const QFileInfo &fi : entries) {
+            if (MpvPlayerController::isSafeShaderFilename(fi.fileName())
+                && fi.fileName().compare(QStringLiteral("luma_direct_pipeline.glsl"), Qt::CaseInsensitive) != 0) {
+                found << fi.fileName();
+            }
+        }
+    }
+    return found;
+}
 } // namespace
 
 int MpvPlayerController::nvofResolveScanCountForTest() {
@@ -315,6 +269,22 @@ void MpvPlayerController::clearNvofPluginPathCacheForTest() {
     g_nvofPathCachedEnvKey.clear();
     g_nvofPathCachedResult.clear();
     g_nvofResolveScanCount = 0;
+}
+
+int MpvPlayerController::vapourSynthFsScanCountForTest() {
+    return g_vsFsScanCount.load(std::memory_order_acquire);
+}
+
+void MpvPlayerController::resetVapourSynthFsScanCountForTest() {
+    g_vsFsScanCount.store(0, std::memory_order_release);
+}
+
+int MpvPlayerController::customShaderScanCountForTest() {
+    return g_customShaderScanCount.load(std::memory_order_acquire);
+}
+
+void MpvPlayerController::resetCustomShaderScanCountForTest() {
+    g_customShaderScanCount.store(0, std::memory_order_release);
 }
 
 QString MpvPlayerController::resolveNvofPluginPath() {
@@ -371,22 +341,11 @@ QString MpvPlayerController::resolveNvofPluginPath() {
     return resolved;
 }
 
-bool MpvPlayerController::probeNvofAvailable() const {
-    if (QStandardPaths::findExecutable(QStringLiteral("vspipe")).isEmpty()) return false;
-    if (!QFileInfo::exists(shaderPath(QStringLiteral("luma_nvof_interp.vpy")))) return false;
-    if (resolveNvofPluginPath().isEmpty()) return false;
-    // LNX-10: Never report NVOF "ready" on AMD/Intel or GPUs lacking VK_NV_optical_flow!
-    if (m_vulkan && m_vulkan->initialized()) {
-        const bool isNv = m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
-        if (!isNv || !m_vulkan->supportsNvOpticalFlow()) {
-            return false;
-        }
-    }
-    return true;
-}
-
 void MpvPlayerController::ensureVapourSynthProbed() {
     probeVapourSynthCapabilitiesAsync();
+    if (m_customShadersScanned && !m_customShadersScanned->load(std::memory_order_acquire)) {
+        refreshCustomShadersAsync();
+    }
 }
 
 void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
@@ -396,22 +355,11 @@ void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
         return;
     }
 
-    // LNX-10: Verify in an isolated background subprocess that:
-    // 1. mpv actually has the `vapoursynth` video filter compiled in (Debian/Ubuntu official mpv does NOT!)
-    // 2. VapourSynth plugins load cleanly without broken shared-lib ABI (e.g. missing libLLVM.so.x)
-    const QString vspipe = QStandardPaths::findExecutable(QStringLiteral("vspipe"));
-    if (vspipe.isEmpty()) {
-        m_vsProbeState->store(2, std::memory_order_release);
-        return;
-    }
-
-    const QString nvofSo = resolveNvofPluginPath();
-    const bool rifeFast = m_rifeAvailable;
-    const bool nvofFast = m_nvofAvailable;
+    const QString appDir = QCoreApplication::instance() ? QCoreApplication::applicationDirPath() : QString();
     auto emitter = m_emitter;
     auto probeState = m_vsProbeState;
 
-    std::thread([emitter, probeState, nvofSo, rifeFast, nvofFast]() {
+    std::thread([emitter, probeState, appDir]() {
         struct DoneGuard {
             std::shared_ptr<std::atomic<int>> state;
             ~DoneGuard() {
@@ -421,6 +369,110 @@ void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
             }
         } doneGuard{probeState};
 
+        // Single consolidated filesystem scan (1x vspipe lookup + 1x /usr/lib multiarch & Python enumeration).
+        g_vsFsScanCount.fetch_add(1, std::memory_order_relaxed);
+        VapourSynthFsScanResult fs;
+        const QString vspipe = QStandardPaths::findExecutable(QStringLiteral("vspipe"));
+        if (vspipe.isEmpty()) {
+            emitter->post([](MpvPlayerController *self) {
+                self->m_vsNvofPluginReady = false;
+                if (self->m_mvtoolsAvailable || self->m_rifeAvailable || self->m_nvofAvailable) {
+                    self->m_mvtoolsAvailable = false;
+                    self->m_rifeAvailable = false;
+                    self->m_nvofAvailable = false;
+                    emit self->enhanceChanged();
+                }
+            });
+            return;
+        }
+        fs.hasVspipe = true;
+
+        QStringList pluginRoots = {
+            QStringLiteral("/usr/lib/vapoursynth"),
+            QStringLiteral("/usr/local/lib/vapoursynth"),
+            QStringLiteral("/usr/lib64/vapoursynth"),
+            QDir::homePath() + QStringLiteral("/.local/lib/vapoursynth"),
+        };
+        const QDir usrLib(QStringLiteral("/usr/lib"));
+        for (const QString &multi : usrLib.entryList({QStringLiteral("*-linux-*")}, QDir::Dirs)) {
+            pluginRoots << usrLib.filePath(multi + QStringLiteral("/vapoursynth"));
+        }
+        for (const QString &pyDir : usrLib.entryList({QStringLiteral("python3*")}, QDir::Dirs)) {
+            pluginRoots.prepend(usrLib.filePath(pyDir + QStringLiteral("/site-packages/vapoursynth/plugins")));
+        }
+
+        // LNX-10: Check BOTH libmvtools.so (Debian/Fedora) AND mvtools.so (Arch/CachyOS official package)
+        static const QStringList kMvNames = {
+            QStringLiteral("/libmvtools.so"),
+            QStringLiteral("/mvtools.so"),
+        };
+        // Must match the exact ONNX files and NCNN directories loaded by shaders/luma_rife_interp.vpy
+        static const QStringList kOnnxModels = {
+            QStringLiteral("/models/rife_v2/rife_v4.26.onnx"),
+            QStringLiteral("/models/rife_v2/rife_v4.26_heavy.onnx"),
+            QStringLiteral("/models/rife_v2/rife_v4.25_lite.onnx"),
+            QStringLiteral("/models/rife_v2/rife_v4.25.onnx"),
+        };
+        static const QStringList kNcnnModels = {
+            QStringLiteral("/models/rife-v4.26_ensembleFalse"),
+            QStringLiteral("/models/rife-v4.25-lite_ensembleFalse"),
+            QStringLiteral("/models/rife-v4.25_ensembleFalse"),
+        };
+
+        bool hasMlrtPlugin = false;
+        bool hasOnnxModel = false;
+        bool hasNcnnPlugin = false;
+        bool hasNcnnModel = false;
+
+        for (const QString &root : pluginRoots) {
+            if (!fs.mvtoolsFast) {
+                for (const QString &name : kMvNames) {
+                    if (QFileInfo(root + name).isFile()) {
+                        fs.mvtoolsFast = true;
+                        break;
+                    }
+                }
+            }
+            if (!fs.rifeFast) {
+                if (!hasMlrtPlugin
+                    && (QFileInfo(root + QStringLiteral("/libvstrt.so")).isFile()
+                        || QFileInfo(root + QStringLiteral("/libvsort.so")).isFile())) {
+                    hasMlrtPlugin = true;
+                }
+                if (!hasOnnxModel) {
+                    for (const QString &rel : kOnnxModels) {
+                        if (QFileInfo(root + rel).isFile()) {
+                            hasOnnxModel = true;
+                            break;
+                        }
+                    }
+                }
+                if (!hasNcnnPlugin && QFileInfo(root + QStringLiteral("/librife.so")).isFile()) {
+                    hasNcnnPlugin = true;
+                }
+                if (!hasNcnnModel) {
+                    for (const QString &rel : kNcnnModels) {
+                        if (QFileInfo(root + rel).isDir()) {
+                            hasNcnnModel = true;
+                            break;
+                        }
+                    }
+                }
+                if ((hasMlrtPlugin && hasOnnxModel) || (hasNcnnPlugin && hasNcnnModel)) {
+                    fs.rifeFast = true;
+                }
+            }
+        }
+
+        const QString nvofScript = resolveShaderAssetPathOnWorker(appDir, QStringLiteral("luma_nvof_interp.vpy"));
+        if (!nvofScript.isEmpty()) {
+            fs.nvofPluginPath = resolveNvofPluginPath();
+            fs.nvofFast = !fs.nvofPluginPath.isEmpty();
+        }
+
+        // LNX-10: Verify in an isolated background subprocess that:
+        // 1. mpv actually has the `vapoursynth` video filter compiled in (Debian/Ubuntu official mpv does NOT!)
+        // 2. VapourSynth plugins load cleanly without broken shared-lib ABI (e.g. missing libLLVM.so.x)
         bool mpvHasVs = true;
         const QString mpvBin = QStandardPaths::findExecutable(QStringLiteral("mpv"));
         if (!mpvBin.isEmpty()) {
@@ -433,6 +485,7 @@ void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
         }
         if (!mpvHasVs) {
             emitter->post([](MpvPlayerController *self) {
+                self->m_vsNvofPluginReady = false;
                 if (self->m_mvtoolsAvailable || self->m_rifeAvailable || self->m_nvofAvailable) {
                     self->m_mvtoolsAvailable = false;
                     self->m_rifeAvailable = false;
@@ -443,46 +496,51 @@ void MpvPlayerController::probeVapourSynthCapabilitiesAsync() {
             return;
         }
 
+        bool mvReal = fs.mvtoolsFast;
+        bool rifeReal = fs.rifeFast;
+        bool nvofReal = fs.nvofFast;
+
         const QString pyBin = QFileInfo(QStringLiteral("/usr/bin/python3")).isExecutable()
                                   ? QStringLiteral("/usr/bin/python3")
                                   : QStandardPaths::findExecutable(QStringLiteral("python3"));
-        if (pyBin.isEmpty()) return;
+        if (!pyBin.isEmpty()) {
+            static const QString pyScript = QStringLiteral(
+                "import json, os, sys\n"
+                "res = {'ok': False, 'mv': False, 'rife': False, 'nvof': False}\n"
+                "try:\n"
+                "    import vapoursynth as vs\n"
+                "    c = vs.core\n"
+                "    res['ok'] = True\n"
+                "    res['mv'] = hasattr(c, 'mv')\n"
+                "    res['rife'] = hasattr(c, 'rife') or hasattr(c, 'trt') or hasattr(c, 'ort')\n"
+                "    p = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+                "    if p and os.path.isfile(p):\n"
+                "        try:\n"
+                "            if not hasattr(c, 'nvof'): c.std.LoadPlugin(path=p)\n"
+                "            res['nvof'] = hasattr(c, 'nvof') and hasattr(c.nvof, 'Interpolate')\n"
+                "        except Exception:\n"
+                "            res['nvof'] = False\n"
+                "except Exception:\n"
+                "    pass\n"
+                "print(json.dumps(res))\n");
 
-        static const QString pyScript = QStringLiteral(
-            "import json, os, sys\n"
-            "res = {'ok': False, 'mv': False, 'rife': False, 'nvof': False}\n"
-            "try:\n"
-            "    import vapoursynth as vs\n"
-            "    c = vs.core\n"
-            "    res['ok'] = True\n"
-            "    res['mv'] = hasattr(c, 'mv')\n"
-            "    res['rife'] = hasattr(c, 'rife') or hasattr(c, 'trt') or hasattr(c, 'ort')\n"
-            "    p = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-            "    if p and os.path.isfile(p):\n"
-            "        try:\n"
-            "            if not hasattr(c, 'nvof'): c.std.LoadPlugin(path=p)\n"
-            "            res['nvof'] = hasattr(c, 'nvof') and hasattr(c.nvof, 'Interpolate')\n"
-            "        except Exception:\n"
-            "            res['nvof'] = False\n"
-            "except Exception:\n"
-            "    pass\n"
-            "print(json.dumps(res))\n");
-
-        QProcess py;
-        py.start(pyBin, {QStringLiteral("-c"), pyScript, nvofSo});
-        if (!py.waitForFinished(2500) || py.exitStatus() != QProcess::NormalExit) {
-            return;
+            QProcess py;
+            py.start(pyBin, {QStringLiteral("-c"), pyScript, fs.nvofPluginPath});
+            if (py.waitForFinished(2500) && py.exitStatus() == QProcess::NormalExit) {
+                const QJsonDocument doc = QJsonDocument::fromJson(py.readAllStandardOutput().trimmed());
+                if (doc.isObject()) {
+                    const QJsonObject obj = doc.object();
+                    if (obj.value(QStringLiteral("ok")).toBool()) {
+                        mvReal = obj.value(QStringLiteral("mv")).toBool();
+                        rifeReal = fs.rifeFast && obj.value(QStringLiteral("rife")).toBool();
+                        nvofReal = fs.nvofFast && obj.value(QStringLiteral("nvof")).toBool();
+                    }
+                }
+            }
         }
-        const QJsonDocument doc = QJsonDocument::fromJson(py.readAllStandardOutput().trimmed());
-        if (!doc.isObject()) return;
-        const QJsonObject obj = doc.object();
-        if (!obj.value(QStringLiteral("ok")).toBool()) return;
-
-        const bool mvReal = obj.value(QStringLiteral("mv")).toBool();
-        const bool rifeReal = rifeFast && obj.value(QStringLiteral("rife")).toBool();
-        const bool nvofReal = nvofFast && obj.value(QStringLiteral("nvof")).toBool();
 
         emitter->post([mvReal, rifeReal, nvofReal](MpvPlayerController *self) {
+            self->m_vsNvofPluginReady = nvofReal;
             bool nvofFinal = nvofReal;
             if (self->m_vulkan && self->m_vulkan->initialized()) {
                 const bool isNv = self->m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
@@ -1130,22 +1188,10 @@ bool MpvPlayerController::loadShaderExtension(const QString &manifestPath) {
     return true;
 }
 
-void MpvPlayerController::refreshCustomShaders() {
-    QStringList found;
-    const QDir dir(customShadersDir());
-    if (dir.exists()) {
-        const QFileInfoList entries = dir.entryInfoList(
-            {QStringLiteral("*.glsl"), QStringLiteral("*.hook")},
-            QDir::Files | QDir::Readable,
-            QDir::Name | QDir::IgnoreCase);
-        for (const QFileInfo &fi : entries) {
-            if (isSafeShaderFilename(fi.fileName())
-                && fi.fileName().compare(QStringLiteral("luma_direct_pipeline.glsl"), Qt::CaseInsensitive) != 0) {
-                found << fi.fileName();
-            }
-        }
+void MpvPlayerController::applyDiscoveredCustomShaders(const QStringList &found) {
+    if (m_customShadersScanned) {
+        m_customShadersScanned->store(true, std::memory_order_release);
     }
-
     QStringList prunedActive;
     for (const QString &name : m_activeCustomShaders) {
         if (found.contains(name)) {
@@ -1164,6 +1210,25 @@ void MpvPlayerController::refreshCustomShaders() {
     if (availChanged || activeChanged) {
         emit customShadersChanged();
     }
+}
+
+void MpvPlayerController::refreshCustomShaders() {
+    applyDiscoveredCustomShaders(scanCustomShadersDir(customShadersDir()));
+}
+
+void MpvPlayerController::refreshCustomShadersAsync() {
+    const QString dirPath = customShadersDir();
+    auto emitter = m_emitter;
+    auto scanned = m_customShadersScanned;
+    std::thread([emitter, scanned, dirPath]() {
+        const QStringList found = scanCustomShadersDir(dirPath);
+        if (scanned) {
+            scanned->store(true, std::memory_order_release);
+        }
+        emitter->post([found](MpvPlayerController *self) {
+            self->applyDiscoveredCustomShaders(found);
+        });
+    }).detach();
 }
 
 void MpvPlayerController::toggleCustomShader(const QString &name) {

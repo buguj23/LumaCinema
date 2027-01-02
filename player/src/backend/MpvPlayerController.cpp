@@ -586,17 +586,15 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     }
     if (m_vulkan) {
         connect(m_vulkan, &VulkanTelemetry::telemetryChanged, this, [this]() {
-            const bool nvofNow = probeNvofAvailable();
+            if (!m_vsNvofPluginReady || !m_vulkan || !m_vulkan->initialized()) return;
+            const bool isNv = m_vulkan->primaryGpuName().contains(QStringLiteral("NVIDIA"), Qt::CaseInsensitive);
+            const bool nvofNow = isNv && m_vulkan->supportsNvOpticalFlow();
             if (m_nvofAvailable != nvofNow) {
                 m_nvofAvailable = nvofNow;
                 emit enhanceChanged();
             }
         });
     }
-    m_mvtoolsAvailable = probeMvtoolsAvailable();
-    m_rifeAvailable = probeRifeAvailable();
-    m_nvofAvailable = probeNvofAvailable();
-    refreshCustomShaders();
 }
 
 MpvPlayerController::~MpvPlayerController() {
@@ -650,8 +648,6 @@ bool MpvPlayerController::openMedia(const MediaOpenRequest &request) {
     for (const QString &header : request.httpHeaders) {
         if (header.contains(QLatin1Char('\r')) || header.contains(QLatin1Char('\n'))) return false;
     }
-    ensureInitialized();
-    if (!m_mpv) return false;
     setMuted(request.muted);
     if (externalDirectWindowActive()) {
         loadMediaDirectHdr(request.targetUri, request.startPositionSec, request.displayTitle,
@@ -766,11 +762,14 @@ void MpvPlayerController::syncTimers() {
 }
 
 void MpvPlayerController::ensureInitialized() {
+    const bool hadMpv = (m_mpv != nullptr);
     if (!m_mpv) {
         initMpv();
     }
     if (!m_engineActive) {
         m_engineActive = true;
+        emit engineStateChanged();
+    } else if (!hadMpv && m_mpv) {
         emit engineStateChanged();
     }
 }
@@ -828,6 +827,7 @@ void MpvPlayerController::initMpv() {
     mpv_set_option_string(m_mpv, "sub-scale", QByteArray::number(m_subScale, 'f', 2).constData());
     mpv_set_option_string(m_mpv, "sub-pos", QByteArray::number(m_subPos).constData());
     mpv_set_option_string(m_mpv, "replaygain", m_replayGainMode.toUtf8().constData());
+    mpv_set_option_string(m_mpv, "mute", m_muted ? "yes" : "no");
 
     applyHwDecRouting(QString());
 
@@ -998,7 +998,6 @@ void MpvPlayerController::attachViewport(QObject *viewportObj) {
         setRenderContextReady(false);
         return;
     }
-    ensureInitialized();
     if (m_waylandBridge) {
         m_viewportItem->setScanoutFormatHints(m_waylandBridge->waylandCapabilities().dmabufFormats);
     }
