@@ -3290,7 +3290,6 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
     let thumb_dir = base.join("thumbs");
     std::fs::create_dir_all(&thumb_dir).unwrap();
     let db = LibraryDb::open(&base.join("library.db")).unwrap();
-    let mcp = test_mcp_info();
 
     // Mock Jellyfin server: 200ms delay on both /Items and /RemoteSearch/Subtitles
     let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3429,7 +3428,6 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
         .to_string(),
         &db,
         &thumb_dir,
-        &mcp,
     )
     .await;
     assert_eq!(set_resp["result"]["ok"], true);
@@ -3450,7 +3448,7 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
 
     // 1. Both providers delayed by 200ms -> parallel fan-out finishes in < 320ms
     let started = std::time::Instant::now();
-    let resp = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    let resp = dispatch_rpc(&req_json, &db, &thumb_dir).await;
     let elapsed = started.elapsed();
 
     assert!(
@@ -3476,7 +3474,7 @@ async fn subtitles_search_runs_providers_concurrently_with_deterministic_order()
     // 2. Make OpenSubtitles finish much faster (20ms) than Jellyfin (200ms):
     //    providers metadata order and sorted candidate IDs must remain identical.
     os_delay_ms.store(20, Ordering::Relaxed);
-    let resp2 = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    let resp2 = dispatch_rpc(&req_json, &db, &thumb_dir).await;
     assert_eq!(resp2["result"]["ok"], true);
     let provider_ids2: Vec<&str> = resp2["result"]["providers"]
         .as_array()

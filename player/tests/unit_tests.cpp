@@ -4539,13 +4539,30 @@ void testCamillaDspTimerGating() {
                "CamillaDspManager detects PipeWire module destroy while m_routeTimer is stopped and emits processError");
     }
 
-    // 2. WebSocket telemetry poll timer pauses while playback is paused and resumes with immediate pollTelemetry()
+    // 2. WebSocket telemetry poll timer is gated strictly on DSP telemetry UI visibility
+    //    and batches GetState/GetProcessingLoad/GetBufferLevel into one socket flush
     {
         QTcpServer wsServer;
         expect(wsServer.listen(QHostAddress::LocalHost, 0),
                "Mock CamillaDSP WebSocket loopback server listens cleanly");
 
+        auto sendServerTextFrame = [](QTcpSocket *sock, const QByteArray &payload) {
+            QByteArray frame;
+            frame.append(static_cast<char>(0x81)); // FIN=1, text, unmasked server->client
+            const quint64 len = static_cast<quint64>(payload.size());
+            if (len < 126u) {
+                frame.append(static_cast<char>(len));
+            } else {
+                frame.append(static_cast<char>(126u));
+                frame.append(static_cast<char>((len >> 8) & 0xFFu));
+                frame.append(static_cast<char>(len & 0xFFu));
+            }
+            frame.append(payload);
+            sock->write(frame);
+        };
+
         QList<QByteArray> receivedCmds;
+        QList<int> batchFrameCounts;
         QObject::connect(&wsServer, &QTcpServer::newConnection, &wsServer, [&]() {
             while (QTcpSocket *sock = wsServer.nextPendingConnection()) {
                 auto buf = std::make_shared<QByteArray>();
@@ -4578,10 +4595,23 @@ void testCamillaDspTimerGating() {
                     }
                     uint8_t op = 0;
                     QByteArray payload;
+                    int framesThisRead = 0;
                     while (CamillaDspManager::tryParseWebSocketFrame(*buf, &op, &payload)) {
                         if (op == 0x1u) {
                             receivedCmds.append(payload);
+                            ++framesThisRead;
+                            if (payload == QByteArrayLiteral("\"GetState\"")) {
+                                sendServerTextFrame(sock, QByteArrayLiteral(R"({"GetState":{"result":"Ok","value":"Running"}})"));
+                            } else if (payload == QByteArrayLiteral("\"GetProcessingLoad\"")) {
+                                sendServerTextFrame(sock, QByteArrayLiteral(R"({"GetProcessingLoad":{"result":"Ok","value":12.5}})"));
+                            } else if (payload == QByteArrayLiteral("\"GetBufferLevel\"")) {
+                                sendServerTextFrame(sock, QByteArrayLiteral(R"({"GetBufferLevel":{"result":"Ok","value":512}})"));
+                            }
                         }
+                    }
+                    if (framesThisRead > 0) {
+                        batchFrameCounts.append(framesThisRead);
+                        sock->flush();
                     }
                 });
             }
@@ -4598,37 +4628,45 @@ void testCamillaDspTimerGating() {
                "CamillaDspManager keeps m_pollTimer stopped when playback and telemetry UI are inactive");
 
         const int cmdsAfterHandshake = receivedCmds.size();
-        QElapsedTimer idleWait;
-        idleWait.start();
-        while (idleWait.elapsed() < 180) {
+        // Active playback alone (with DSP telemetry UI closed) must NOT start m_pollTimer or send frames
+        wsMgr.setPlaybackActive(true);
+        expect(!wsMgr.isPollTimerActiveForTest(),
+               "CamillaDspManager keeps m_pollTimer stopped during playback when DSP telemetry UI is closed");
+        QElapsedTimer playbackWait;
+        playbackWait.start();
+        while (playbackWait.elapsed() < 180) {
             QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
         expect(receivedCmds.size() == cmdsAfterHandshake,
-               "CamillaDspManager sends zero periodic WS telemetry polls while paused");
+               "CamillaDspManager sends zero periodic WS telemetry frames during playback when DSP UI is closed");
 
-        // Resuming playback starts m_pollTimer and immediately polls telemetry
-        wsMgr.setPlaybackActive(true);
-        expect(wsMgr.isPollTimerActiveForTest(),
-               "CamillaDspManager starts m_pollTimer when playback becomes active");
-        expect(waitUntil([&]() { return receivedCmds.size() >= cmdsAfterHandshake + 3; }, 500),
-               "CamillaDspManager triggers an immediate pollTelemetry() when playback resumes");
-
-        // Pausing stops m_pollTimer again
-        wsMgr.setPlaybackActive(false);
-        expect(!wsMgr.isPollTimerActiveForTest(),
-               "CamillaDspManager stops m_pollTimer when playback pauses");
-
-        const int cmdsAfterPause = receivedCmds.size();
-        // DSP telemetry UI active also resumes m_pollTimer with immediate poll
+        // Opening DSP telemetry UI starts m_pollTimer, immediately sends all 3 commands in one flush, and updates status
+        const int cmdsBeforeUiOpen = receivedCmds.size();
+        const int batchesBeforeUiOpen = batchFrameCounts.size();
         wsMgr.setTelemetryUiActive(true);
         expect(wsMgr.isPollTimerActiveForTest(),
                "CamillaDspManager starts m_pollTimer when DSP telemetry UI is active");
-        expect(waitUntil([&]() { return receivedCmds.size() >= cmdsAfterPause + 3; }, 500),
-               "CamillaDspManager triggers immediate pollTelemetry() when DSP telemetry UI opens");
+        expect(waitUntil([&]() {
+                   return receivedCmds.size() >= cmdsBeforeUiOpen + 3
+                          && wsMgr.status().stateString == QStringLiteral("Running")
+                          && std::abs(wsMgr.status().processingLoadPct - 12.5) < 0.01
+                          && wsMgr.status().bufferLevelFrames == 512;
+               }, 500),
+               "CamillaDspManager triggers immediate batched pollTelemetry() and updates status when DSP UI opens");
+        expect(receivedCmds.at(cmdsBeforeUiOpen) == QByteArrayLiteral("\"GetState\"")
+                   && receivedCmds.at(cmdsBeforeUiOpen + 1) == QByteArrayLiteral("\"GetProcessingLoad\"")
+                   && receivedCmds.at(cmdsBeforeUiOpen + 2) == QByteArrayLiteral("\"GetBufferLevel\""),
+               "CamillaDspManager sends GetState, GetProcessingLoad, and GetBufferLevel in order");
+        expect(batchFrameCounts.size() > batchesBeforeUiOpen
+                   && batchFrameCounts.at(batchesBeforeUiOpen) == 3,
+               "CamillaDspManager coalesces all 3 telemetry frames into a single socket flush");
+
+        // Closing DSP telemetry UI stops m_pollTimer immediately even while playback stays active
         wsMgr.setTelemetryUiActive(false);
         expect(!wsMgr.isPollTimerActiveForTest(),
-               "CamillaDspManager stops m_pollTimer when DSP telemetry UI closes while paused");
+               "CamillaDspManager stops m_pollTimer when DSP telemetry UI closes even during active playback");
+        wsMgr.setPlaybackActive(false);
 
         wsMgr.stop(true);
     }
@@ -4758,6 +4796,118 @@ void testHubClientWatchdogIdleAndTrafficReset() {
            "HubClient::setBackgroundIdle(false) restarts m_watchdogTimer");
     expect(waitUntil([&]() { return pingCount >= pingsBeforeResume + 1; }, 1000),
            "HubClient::setBackgroundIdle(false) triggers one immediate liveness hub.ping on resume");
+}
+
+void testHubClientThumbPollBackgroundIdle() {
+    const QString sockPath = UrlSanitizer::privateRuntimeDir() +
+                             QStringLiteral("/luma-ctest-thumb-idle-%1.sock").arg(QCoreApplication::applicationPid());
+    QLocalServer::removeServer(sockPath);
+
+    QLocalServer srv;
+    expect(srv.listen(sockPath), "Mock Unix RPC server (thumb poll background idle) listens cleanly");
+
+    int serverPendingThumbs = 3;
+    int thumbStatusCalls = 0;
+    QPointer<QLocalSocket> activeServerSock;
+
+    QObject::connect(&srv, &QLocalServer::newConnection, &srv, [&]() {
+        while (QLocalSocket *c = srv.nextPendingConnection()) {
+            activeServerSock = c;
+            QObject::connect(c, &QLocalSocket::readyRead, c, [&, c]() {
+                while (c->canReadLine()) {
+                    const QByteArray raw = c->readLine();
+                    const QJsonObject req = QJsonDocument::fromJson(raw).object();
+                    const QString method = req.value(QStringLiteral("method")).toString();
+                    const int id = req.value(QStringLiteral("id")).toInt();
+                    QJsonObject result{{QStringLiteral("ok"), true}};
+                    if (method == QStringLiteral("hub.ping")) {
+                        result.insert(QStringLiteral("version"), QStringLiteral("0.6.0-test"));
+                        result.insert(QStringLiteral("itemCount"), 1);
+                        result.insert(QStringLiteral("pendingThumbs"), serverPendingThumbs);
+                    } else if (method == QStringLiteral("library.thumb_status")) {
+                        ++thumbStatusCalls;
+                        result.insert(QStringLiteral("pending"), serverPendingThumbs);
+                    } else if (method == QStringLiteral("library.list")) {
+                        result.insert(QStringLiteral("items"), QJsonArray{});
+                        result.insert(QStringLiteral("total"), 0);
+                        result.insert(QStringLiteral("hasMore"), false);
+                    } else if (method == QStringLiteral("library.artwork_by_paths")) {
+                        result.insert(QStringLiteral("items"), QJsonArray{});
+                    }
+                    QJsonObject env;
+                    env[QStringLiteral("jsonrpc")] = QStringLiteral("2.0");
+                    env[QStringLiteral("id")] = id;
+                    env[QStringLiteral("result")] = result;
+                    QByteArray out = QJsonDocument(env).toJson(QJsonDocument::Compact);
+                    out.append('\n');
+                    c->write(out);
+                    c->flush();
+                }
+            });
+        }
+    });
+
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 2000) -> bool {
+        QElapsedTimer timer;
+        timer.start();
+        while (!pred() && timer.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return pred();
+    };
+
+    HubClient client(nullptr);
+    client.setSocketPath(sockPath);
+    client.setPingTimeoutForTest(250);
+    client.setWatchdogIntervalForTest(5000);
+    client.setThumbPollIntervalForTest(40);
+
+    // 1. Initial connect with pendingThumbs=3 starts m_thumbPollTimer
+    client.ping();
+    expect(waitUntil([&]() { return client.connected() && client.pendingThumbs() == 3 && thumbStatusCalls >= 1; }),
+           "HubClient starts thumbnail polling when pendingThumbs > 0 in foreground");
+    expect(client.isThumbPollTimerActiveForTest(),
+           "HubClient m_thumbPollTimer is active when foreground and pendingThumbs > 0");
+
+    // 2. setBackgroundIdle(true) stops m_thumbPollTimer with zero thumb_status RPCs over multiple intervals
+    client.setBackgroundIdle(true);
+    expect(!client.isThumbPollTimerActiveForTest(),
+           "HubClient::setBackgroundIdle(true) stops m_thumbPollTimer");
+    const int callsAtIdleStart = thumbStatusCalls;
+    QElapsedTimer idleWait;
+    idleWait.start();
+    while (idleWait.elapsed() < 200) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(thumbStatusCalls == callsAtIdleStart,
+           "HubClient sends zero library.thumb_status RPCs while background-idle");
+
+    // 3. Thumbnail jobs reported while background-idle record m_pendingThumbs without starting m_thumbPollTimer
+    serverPendingThumbs = 5;
+    client.ping();
+    expect(waitUntil([&]() { return client.pendingThumbs() == 5; }, 1000),
+           "HubClient records m_pendingThumbs reported during background idle");
+    expect(!client.isThumbPollTimerActiveForTest(),
+           "HubClient::startThumbPolling() does not start m_thumbPollTimer while background-idle");
+    const int callsAfterIdleReport = thumbStatusCalls;
+    idleWait.restart();
+    while (idleWait.elapsed() < 160) {
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 15);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    expect(thumbStatusCalls == callsAfterIdleReport,
+           "HubClient keeps zero library.thumb_status RPCs after pending thumbs reported in background idle");
+
+    // 4. setBackgroundIdle(false) resumes m_thumbPollTimer and immediately polls library.thumb_status
+    serverPendingThumbs = 0;
+    const int callsBeforeResume = thumbStatusCalls;
+    client.setBackgroundIdle(false);
+    expect(waitUntil([&]() { return thumbStatusCalls >= callsBeforeResume + 1 && client.pendingThumbs() == 0; }, 1000),
+           "HubClient::setBackgroundIdle(false) triggers immediate library.thumb_status check and clears pendingThumbs");
+    expect(!client.isThumbPollTimerActiveForTest(),
+           "HubClient stops m_thumbPollTimer once resumed poll reports pending == 0");
 }
 
 void testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch() {
@@ -6775,6 +6925,7 @@ int main(int argc, char *argv[]) {
     testHubClientInPlaceRpcCachePatching();
     testCamillaDspTimerGating();
     testHubClientWatchdogIdleAndTrafficReset();
+    testHubClientThumbPollBackgroundIdle();
     testDirectHdrDeferredProbeNegativeCacheAndAsyncLaunch();
     testBoundedSynchronousTeardown();
     testHubClientProgressSignalDecoupling();
