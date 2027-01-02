@@ -179,8 +179,9 @@ int main(int argc, char *argv[]) {
 
     QGuiApplication app(argc, argv);
     const int pixmapCacheLimitKiB = luma::DesktopBridge::configurePixmapCacheLimit(app.devicePixelRatio());
-    qInfo().noquote() << "[LumaCinema] Bounded QPixmapCache limit:" << pixmapCacheLimitKiB
-                      << "KiB (DPR=" << app.devicePixelRatio() << ")";
+    qInfo().noquote() << "[LumaCinema] Bounded pixmap cache limit:" << pixmapCacheLimitKiB
+                      << "KiB (DPR=" << app.devicePixelRatio()
+                      << ", QML_PIXMAP_CACHE_SIZE=" << qEnvironmentVariable("QML_PIXMAP_CACHE_SIZE") << ")";
     std::shared_ptr<luma::NativeVulkanContext> nativeVulkanContext;
 #ifdef Q_OS_UNIX
     luma::UnixSignalGuard unixSignalGuard(app);
@@ -366,6 +367,7 @@ int main(int argc, char *argv[]) {
             }
             idleInhibit.setWindow(win);
             verifyServer.setWindow(win);
+            desktop.setWindow(win);
             mprisWindow = win;
 
             if (cli.selfTestMode && cli.selfTestProfile != QLatin1String("probe-only") && !cli.firstMedia.isEmpty()) {
