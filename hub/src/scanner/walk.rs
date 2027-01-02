@@ -317,6 +317,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
     let mut seen_virtual_paths: HashSet<String> = HashSet::new();
     let mut needs_thumb_set: HashSet<String> = HashSet::new();
     let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut nfo_cache = nfo::NfoCache::new();
     let mut pending_subtitle_updates: Vec<SubtitleBatchUpdate> =
         Vec::with_capacity(crate::db::SUBTITLE_BATCH_TX_SIZE);
     let mut subtitle_stats = SubtitleIndexStats::default();
@@ -343,6 +344,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                        seen_virtual_paths: &mut HashSet<String>,
                        flushed_audio_hashes: Option<&mut HashSet<u64>>,
                        dir_cache: &mut HashMap<PathBuf, HashSet<String>>,
+                       nfo_cache: &mut nfo::NfoCache,
                        pending_subtitle_updates: &mut Vec<SubtitleBatchUpdate>,
                        subtitle_stats: &mut SubtitleIndexStats,
                        pending_jobs: &mut Vec<PendingEnrichJob>,
@@ -405,6 +407,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
         );
         if dir_cache.len() >= DIR_ARTWORK_CACHE_LIMIT {
             dir_cache.clear();
+            nfo_cache.clear();
         }
 
         // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
@@ -641,6 +644,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                     &mut seen_virtual_paths,
                     Some(&mut flushed_audio_hashes),
                     &mut dir_cache,
+                    &mut nfo_cache,
                     &mut pending_subtitle_updates,
                     &mut subtitle_stats,
                     &mut pending_jobs,
@@ -685,7 +689,14 @@ fn scan_directory_with_limits_and_subtitle_stats(
             .unwrap_or(0);
         let (mut poster_path, backdrop_path, clearlogo_path) =
             find_local_artwork_cached(path, file_name, &mut dir_cache);
-        let nfo_meta = nfo::find_and_parse_nfo_in_root(path, Some(root), file_name, is_extra);
+        let nfo_meta = nfo::find_and_parse_nfo_cached(
+            path,
+            Some(root),
+            file_name,
+            is_extra,
+            &dir_cache,
+            &mut nfo_cache,
+        );
         // For TV episodes (`SxxExx` or `<episodedetails>`), keep the series title intact
         // (`<showtitle>` / `tvshow.nfo` > parsed filename series name) so MediaLibraryModel
         // groups all episodes of the show cleanly instead of splitting by per-episode title!
@@ -761,6 +772,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                 &mut seen_virtual_paths,
                 Some(&mut flushed_audio_hashes),
                 &mut dir_cache,
+                &mut nfo_cache,
                 &mut pending_subtitle_updates,
                 &mut subtitle_stats,
                 &mut pending_jobs,
@@ -778,6 +790,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
         &mut seen_virtual_paths,
         None,
         &mut dir_cache,
+        &mut nfo_cache,
         &mut pending_subtitle_updates,
         &mut subtitle_stats,
         &mut pending_jobs,
