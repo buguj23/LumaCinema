@@ -30,14 +30,18 @@ REPO_ROOT = TESTS_DIR.parent
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(0, str(TESTS_DIR))
 
+import benchmark_mpv_compare as bmc  # noqa: E402
 import benchmark_utils as bu  # noqa: E402
 import performance_stress as ps  # noqa: E402
 
 SCHEMA_PATH = TESTS_DIR / "benchmark_schema.json"
 STRESS_TEMPLATE = TESTS_DIR / "baselines/stress_template.json"
 HIL_TEMPLATE = TESTS_DIR / "baselines/hil_template.json"
+MPV_CMP_BASELINE = TESTS_DIR / "baselines/mpv_comparison_rtx4060_wayland.json"
 HIL_SCRIPT = REPO_ROOT / "scripts/luma-hil-check.sh"
 STRESS_SCRIPT = TESTS_DIR / "performance_stress.py"
+MPV_COMPARE_SCRIPT = TESTS_DIR / "benchmark_mpv_compare.py"
+MPV_COMPARE_WRAPPER = REPO_ROOT / "scripts/benchmark-vs-mpv.py"
 
 
 class SchemaAndTemplatesTests(unittest.TestCase):
@@ -358,6 +362,159 @@ class CliAndShellSafetyTests(unittest.TestCase):
             self.assertTrue(hil_base.is_file())
             errs = bu.validate_benchmark_document(json.loads(hil_base.read_text(encoding="utf-8")))
             self.assertEqual(errs, [], f"HIL host-only baseline invalid: {errs}")
+
+
+class MpvComparisonHarnessTests(unittest.TestCase):
+    def test_committed_mpv_comparison_baseline_is_non_template_and_valid(self) -> None:
+        self.assertTrue(MPV_CMP_BASELINE.is_file(), "Missing committed non-template mpv_comparison baseline")
+        doc = json.loads(MPV_CMP_BASELINE.read_text(encoding="utf-8"))
+        self.assertEqual(doc["harness"], "mpv_comparison")
+        self.assertFalse(doc["template"], "Committed baseline must have template=false")
+        errs = bu.validate_benchmark_document(doc, SCHEMA_PATH)
+        self.assertEqual(errs, [], f"Committed mpv_comparison baseline failed validation: {errs}")
+        self.assertEqual(bu.find_home_path_leaks(doc), [])
+
+    def test_mpv_comparison_schema_rejects_invalid_and_path_leaks(self) -> None:
+        base = json.loads(MPV_CMP_BASELINE.read_text(encoding="utf-8"))
+
+        missing_metrics = copy.deepcopy(base)
+        del missing_metrics["metrics"]["mpv_comparison"]
+        self.assertTrue(any("metrics.mpv_comparison" in e for e in bu.validate_benchmark_document(missing_metrics)))
+
+        empty_entries = copy.deepcopy(base)
+        empty_entries["metrics"]["mpv_comparison"]["entries"] = []
+        self.assertTrue(any("entries" in e for e in bu.validate_benchmark_document(empty_entries)))
+
+        bad_source = copy.deepcopy(base)
+        bad_source["metrics"]["mpv_comparison"]["source_kind"] = "private_nas"
+        self.assertTrue(any("source_kind" in e for e in bu.validate_benchmark_document(bad_source)))
+
+        leaked = copy.deepcopy(base)
+        leaked["metrics"]["mpv_comparison"]["entries"][0]["clip"] = "/home/alice/videos/secret_clip.mkv"
+        errs = bu.validate_benchmark_document(leaked)
+        self.assertTrue(any("personal home path leak" in e for e in errs), f"Expected home path leak error, got: {errs}")
+
+    def test_sanitizer_redacts_home_paths_in_json_and_markdown(self) -> None:
+        self.assertEqual(bmc.sanitize_clip_label("/home/alice/Videos/4K_HDR_Test.mkv"), "4K_HDR_Test.mkv")
+        self.assertEqual(bmc.sanitize_clip_label("/home/bob/clips/a|b\nc.mp4"), "a_b_c.mp4")
+        self.assertNotIn("/home/", bu.redact_home_paths("error loading /home/alice/private/clip.mkv"))
+
+        host = bu.collect_host_metadata(
+            gpu_device="llvmpipe (LLVM 17.0.6, 256 bits)",
+            renderer="llvmpipe",
+            is_software_rasterizer=True,
+            software_decode=True,
+            qt_version="6.12.1",
+            display_session="wayland",
+        )
+        entries = [
+            {
+                "clip": bmc.sanitize_clip_label("/home/alice/private_samples/hdr10_clip.mkv"),
+                "player": "mpv",
+                "mode": "vulkan",
+                "cold_start_ms": 95.0,
+                "first_frame_ms": 420.0,
+                "rss_peak_mb": 210.5,
+                "pss_peak_mb": 165.2,
+                "cpu_percent": 45.0,
+                "rapl_avg_watts": None,
+                "rapl_status": "unavailable",
+                "gpu_power_watts": None,
+                "gpu_util_percent": None,
+                "gpu_telemetry_status": "unavailable",
+                "measured_fps": 24.0,
+                "dropped_frames": 0,
+                "p50_frame_ms": None,
+                "p99_frame_ms": None,
+                "active_decode": "software",
+                "is_software_decode": True,
+                "exit_code": 0,
+            },
+            {
+                "clip": bmc.sanitize_clip_label("/home/alice/private_samples/hdr10_clip.mkv"),
+                "player": "LumaCinema",
+                "mode": "embedded",
+                "cold_start_ms": 480.0,
+                "first_frame_ms": 310.0,
+                "rss_peak_mb": 420.0,
+                "pss_peak_mb": 340.0,
+                "cpu_percent": 82.0,
+                "rapl_avg_watts": None,
+                "rapl_status": "unavailable",
+                "gpu_power_watts": None,
+                "gpu_util_percent": None,
+                "gpu_telemetry_status": "unavailable",
+                "measured_fps": 24.0,
+                "dropped_frames": 0,
+                "p50_frame_ms": 41.6,
+                "p99_frame_ms": 48.2,
+                "active_decode": "software",
+                "is_software_decode": True,
+                "exit_code": 0,
+            },
+        ]
+        doc = bmc.build_comparison_document(
+            host=host,
+            source_kind="user_media_dir",
+            window_size="1280x720",
+            duration_sec=5.0,
+            luma_version="LumaCinema 0.7.0",
+            mpv_version="mpv 0.42.0",
+            entries=entries,
+            telemetry_availability={"rapl": "unavailable", "gpu_power": "unavailable", "vapoursynth": "unavailable"},
+            notes=["Loaded from /home/alice/private_samples for local test."],
+        )
+        self.assertEqual(bu.validate_benchmark_document(doc, SCHEMA_PATH), [])
+        serialized = json.dumps(doc)
+        self.assertNotIn("/home/alice", serialized)
+        self.assertIn("hdr10_clip.mkv", serialized)
+        self.assertTrue(doc["metrics"]["mpv_comparison"]["software_labeled"])
+
+        md = bmc.render_markdown_report(doc)
+        self.assertNotIn("/home/alice", md)
+        self.assertIn("hdr10_clip.mkv", md)
+        self.assertIn("llvmpipe", md)
+        self.assertIn("software decode", md)
+        self.assertIn("unavailable", md)
+        self.assertIn("Honest Boundary Notes", md)
+
+    def test_optional_gpu_and_vapoursynth_telemetry_unavailable_fallback(self) -> None:
+        with mock.patch("shutil.which", return_value=None):
+            gpu = bmc.read_nvidia_smi_sample()
+            self.assertEqual(gpu["status"], "unavailable")
+            self.assertIsNone(gpu["power_watts"])
+            self.assertIsNone(gpu["util_percent"])
+
+            with mock.patch("importlib.util.find_spec", return_value=None):
+                self.assertEqual(bmc.detect_vapoursynth_status(), "unavailable")
+
+    def test_mpv_compare_cli_help_dry_run_and_render_markdown(self) -> None:
+        for script in (MPV_COMPARE_SCRIPT, MPV_COMPARE_WRAPPER):
+            help_res = subprocess.run([sys.executable, str(script), "--help"], capture_output=True, text=True, check=True)
+            for flag in ("--media-dir", "--write-baseline", "--markdown", "--render-markdown", "--dry-run"):
+                self.assertIn(flag, help_res.stdout)
+
+            dry_res = subprocess.run(
+                [sys.executable, str(script), "--dry-run", "--media-dir", "/home/alice/private_clips"],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            self.assertNotIn("/home/alice", dry_res.stdout)
+            plan = json.loads(dry_res.stdout)
+            self.assertEqual(plan["harness"], "mpv_comparison")
+            self.assertEqual(plan["source_kind"], "user_media_dir")
+            self.assertTrue(plan["media_dir_supplied"])
+
+        render_res = subprocess.run(
+            [sys.executable, str(MPV_COMPARE_SCRIPT), "--render-markdown", str(MPV_CMP_BASELINE)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("| Workload | Player / Mode |", render_res.stdout)
+        self.assertIn("4K HEVC HDR10 100M", render_res.stdout)
+        self.assertNotIn("/home/", render_res.stdout)
 
 
 if __name__ == "__main__":

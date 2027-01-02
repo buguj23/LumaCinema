@@ -100,7 +100,6 @@ Window {
         } else if (route === "iptv") {
             Hub.refreshIptv("", "")
         } else if (route === "settings") {
-            Hub.refreshMcpInfo()
             Hub.refreshCacheStats()
         }
     }
@@ -657,7 +656,6 @@ Window {
         else if (cmdId === "theme_light") { Theme.applyThemePreference("light", Desktop.systemDark); Hub.setSetting("themePreference", "light"); Hub.setSetting("darkMode", "0") }
         else if (cmdId === "route_settings_shortcuts") { win.activeSettingsSection = "shortcuts"; win.currentRoute = "settings" }
         else if (cmdId === "route_settings_hw") { win.activeSettingsSection = "library"; win.currentRoute = "settings" }
-        else if (cmdId === "route_settings_ai") { win.activeSettingsSection = "ai"; win.currentRoute = "settings" }
     }
 
     // Window-level Cinema Keyboard Shortcuts
@@ -1394,7 +1392,9 @@ Window {
                     height: 2; radius: 1; color: "#28ffffff"
                     Rectangle {
                         height: parent.height; radius: 1; color: "#f3f2ef"
-                        width: parent.width * (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0)
+                        width: miniPlayerPill.visible
+                               ? parent.width * (Player.duration > 0 ? Math.min(1.0, Math.max(0.0, Player.position / Player.duration)) : 0)
+                               : 0
                     }
                 }
 
@@ -1426,9 +1426,11 @@ Window {
                         }
                         Text {
                             width: parent.width
-                            text: (Player.paused ? "暂停中 · " : (Player.isAudioOnly ? "后台无损播放 · " : "播放中 · "))
-                                  + Theme.formatTime(Player.position)
-                                  + (Player.duration > 0 ? (" / " + Theme.formatTime(Player.duration)) : "")
+                            text: !miniPlayerPill.visible
+                                  ? ""
+                                  : ((Player.paused ? "暂停中 · " : (Player.isAudioOnly ? "后台无损播放 · " : "播放中 · "))
+                                     + Theme.formatTime(Player.positionSeconds)
+                                     + (Player.duration > 0 ? (" / " + Theme.formatTime(Player.duration)) : ""))
                             color: "#9aa2b1"; font.family: Theme.fontMono; font.pixelSize: 10
                             elide: Text.ElideRight
                         }

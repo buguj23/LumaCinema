@@ -93,7 +93,7 @@ Item {
 
     function computeEndingAtLabel(tick) {
         if (!Player.hasMedia || Player.duration <= 30 || Player.isLiveStream) return ""
-        var remSec = Math.max(0, (Player.duration - Player.position) / Math.max(0.25, Player.speed))
+        var remSec = Math.max(0, (Player.duration - Player.positionSeconds) / Math.max(0.25, Player.speed))
         var remMin = Math.max(1, Math.round(remSec / 60))
         var finish = new Date(Date.now() + remSec * 1000)
         var hh = String(finish.getHours()).padStart(2, "0")
@@ -116,8 +116,8 @@ Item {
                                                   && Player.hasNextInQueue
                                                   && Player.autoPlayNext
                                                   && Player.duration > 40
-                                                  && (Player.duration - Player.position) <= 15.0
-                                                  && (Player.duration - Player.position) > 0.4
+                                                  && (Player.duration - Player.positionSeconds) <= 15.0
+                                                  && (Player.duration - Player.positionSeconds) > 0.4
                                                   && nextEpDismissedForPath !== Player.currentPath
                                                   && activeDrawer === ""
 
@@ -216,6 +216,31 @@ Item {
         }
     }
 
+    function syncPlaybackAmbient() {
+        const cur = Player.currentPath || ""
+        if (cur.length === 0) {
+            Theme.resetAmbientToDefault()
+            return
+        }
+        const catalog = (Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems : Hub.libraryItems
+        if (catalog) {
+            for (let i = 0; i < catalog.length; ++i) {
+                const it = catalog[i]
+                if (it && it.path === cur) {
+                    Theme.setAmbientOrDefault(it.accentColor)
+                    return
+                }
+            }
+        }
+        Theme.resetAmbientToDefault()
+    }
+
+    onForegroundChanged: {
+        if (playerRoot.foreground && Player.currentPath.length > 0) {
+            playerRoot.syncPlaybackAmbient()
+        }
+    }
+
     Connections {
         target: Player
         function onHdrSplashTriggered(tag) {
@@ -228,6 +253,7 @@ Item {
             if (Player.currentPath !== playerRoot.watchedPath) {
                 playerRoot.watchedPath = Player.currentPath
                 playerRoot.watchedSeconds = 0.0
+                playerRoot.syncPlaybackAmbient()
                 if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
                 }
@@ -236,11 +262,11 @@ Item {
                 playerRoot.ticketCueVisible = false
             }
         }
-        function onPositionChanged() {
+        function onPositionSecondsChanged() {
             var minWatch = Math.min(30.0, Player.duration * 0.5)
             if (!Player.isLiveStream && !Player.isAudioOnly && Player.duration >= 15.0 &&
                 playerRoot.watchedSeconds >= minWatch &&
-                Player.position >= Player.duration * 0.90 &&
+                Player.positionSeconds >= Player.duration * 0.90 &&
                 Player.currentPath.length > 0 &&
                 Player.currentPath !== playerRoot.ticketCueShownForPath) {
                 playerRoot.ticketCueShownForPath = Player.currentPath
@@ -1027,6 +1053,7 @@ Item {
                 }
                 Text {
                     text: {
+                        if (!endingAtPlaque.shown && !endingAtPlaque.visible) return ""
                         var base = playerRoot.computeEndingAtLabel(playerRoot.pausedClockTick)
                         return playerRoot.midnightMode ? ("深夜放映 · " + base) : base
                     }
@@ -1272,7 +1299,9 @@ Item {
                 anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
                 anchors.margins: 12; spacing: 8
                 Text {
-                    text: "即将自动播放下一集 · " + Math.max(1, Math.ceil(Player.duration - Player.position)) + "s"
+                    text: nextEpCard.visible
+                          ? ("即将自动播放下一集 · " + Math.max(1, Math.ceil(Player.duration - Player.positionSeconds)) + "s")
+                          : ""
                     color: "#93c5fd"; font.family: Theme.fontMono; font.pixelSize: 10; font.weight: Font.Bold
                 }
                 Text {

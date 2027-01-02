@@ -111,7 +111,6 @@ public:
     Q_INVOKABLE void cancelMomentum();
     Q_INVOKABLE void startExtraction(int ticketIdx);
     Q_INVOKABLE void cancelExtraction();
-    Q_INVOKABLE void wakeAnimation();
 
 signals:
     void darkThemeChanged();

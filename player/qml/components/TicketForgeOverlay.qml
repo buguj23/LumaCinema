@@ -1,5 +1,6 @@
 pragma ComponentBehavior: Bound
 import QtQuick
+import QtQuick.Shapes
 import LumaCinema
 import QtQuick.Layouts
 
@@ -646,50 +647,81 @@ Item {
         }
     }
 
-    // Faint warm golden-brass astronomical calibration astrolabe (cached once in GPU texture!)
-    Canvas {
+    // Faint warm golden-brass astronomical calibration astrolabe (native scene-graph primitives, zero Canvas/FBO)
+    Item {
         id: astrolabeBg
         anchors.centerIn: parent
         width: Math.min(parent.width, parent.height) * 0.92
         height: width
         opacity: forge.stage === "fly_out" ? Math.max(0.0, 0.34 * (1.0 - forge.flyProgress * 2.2)) : (forge.stage === "pick_film" ? 0.16 : 0.34)
-        layer.enabled: true
-        layer.smooth: true
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 360 } }
 
         property real dialAngle: 0.0
-        // Static architectural brass astrolabe cached in GPU texture (0% idle CPU on 240Hz displays!)
         rotation: 0
 
-        onPaint: {
-            var ctx = getContext("2d")
-            ctx.clearRect(0, 0, width, height)
-            var cx = width * 0.5, cy = height * 0.5
-            var rOuter = width * 0.46
-            var rMid = width * 0.36
-            var rInner = width * 0.25
+        // Outer optical ring
+        Rectangle {
+            anchors.centerIn: parent
+            width: parent.width * 0.92
+            height: width
+            radius: width * 0.5
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.rgba(214 / 255, 177 / 255, 102 / 255, 0.22)
+        }
 
-            ctx.strokeStyle = "rgba(214, 177, 102, 0.22)"
-            ctx.lineWidth = 1
-            ctx.beginPath(); ctx.arc(cx, cy, rOuter, 0, Math.PI * 2); ctx.stroke()
+        // Dashed middle calibration ring
+        Shape {
+            anchors.fill: parent
+            ShapePath {
+                fillColor: "transparent"
+                strokeColor: Qt.rgba(214 / 255, 177 / 255, 102 / 255, 0.13)
+                strokeWidth: 1
+                strokeStyle: ShapePath.DashLine
+                dashPattern: [4, 8]
+                PathAngleArc {
+                    centerX: astrolabeBg.width * 0.5
+                    centerY: astrolabeBg.height * 0.5
+                    radiusX: astrolabeBg.width * 0.36
+                    radiusY: astrolabeBg.height * 0.36
+                    startAngle: 0
+                    sweepAngle: 360
+                }
+            }
+        }
 
-            ctx.strokeStyle = "rgba(214, 177, 102, 0.13)"
-            ctx.setLineDash([4, 8])
-            ctx.beginPath(); ctx.arc(cx, cy, rMid, 0, Math.PI * 2); ctx.stroke()
-            ctx.setLineDash([])
+        // Inner optical ring
+        Rectangle {
+            anchors.centerIn: parent
+            width: parent.width * 0.50
+            height: width
+            radius: width * 0.5
+            color: "transparent"
+            border.width: 1
+            border.color: Qt.rgba(214 / 255, 177 / 255, 102 / 255, 0.18)
+        }
 
-            ctx.strokeStyle = "rgba(214, 177, 102, 0.18)"
-            ctx.beginPath(); ctx.arc(cx, cy, rInner, 0, Math.PI * 2); ctx.stroke()
-
-            // 24 brass vernier ticks around the outer optical ring
-            for (let i = 0; i < 24; ++i) {
-                let a = (i / 24.0) * Math.PI * 2
-                let len = (i % 6 === 0) ? 14 : 6
-                ctx.strokeStyle = (i % 6 === 0) ? "rgba(232, 198, 122, 0.42)" : "rgba(214, 177, 102, 0.20)"
-                ctx.beginPath()
-                ctx.moveTo(cx + Math.cos(a) * (rOuter - len), cy + Math.sin(a) * (rOuter - len))
-                ctx.lineTo(cx + Math.cos(a) * rOuter, cy + Math.sin(a) * rOuter)
-                ctx.stroke()
+        // 24 brass vernier ticks around the outer optical ring
+        Repeater {
+            model: 24
+            Item {
+                id: astrolabeTick
+                required property int index
+                readonly property bool isMajor: (index % 6) === 0
+                readonly property real tickLen: isMajor ? 14 : 6
+                anchors.centerIn: parent
+                width: astrolabeBg.width * 0.92
+                height: 1
+                rotation: index * 15
+                Rectangle {
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    width: astrolabeTick.tickLen
+                    height: 1
+                    color: astrolabeTick.isMajor
+                           ? Qt.rgba(232 / 255, 198 / 255, 122 / 255, 0.42)
+                           : Qt.rgba(214 / 255, 177 / 255, 102 / 255, 0.20)
+                }
             }
         }
     }

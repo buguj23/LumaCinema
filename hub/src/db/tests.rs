@@ -4218,6 +4218,105 @@ fn migration_v14_scrubs_control_chars_from_legacy_iptv_headers_and_reads_sanitiz
 }
 
 #[test]
+fn iptv_m3u_import_chunks_writes_and_preserves_parsing_and_fts5() {
+    let (db, path) = temp_db("iptv_m3u_chunked");
+
+    // Empty / comment-only playlists must not acquire the writer lock or open transactions.
+    db.reset_iptv_channel_write_tx_count();
+    assert_eq!(
+        db.import_m3u_content("#EXTM3U\n# just a comment\n")
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.iptv_channel_write_tx_count(), 0);
+
+    // Build 600 channels covering BOM stripping, file:// logo blocking, #EXTGRP, #EXTVLCOPT,
+    // #KODIPROP URL decoding, fallback channel numbering, and FTS5 searchable titles.
+    let mut m3u =
+        String::from("\u{feff}#EXTM3U x-tvg-url=\"https://epg.example.com/playlist.xml\"\n");
+    // Channel 1: file:// logo blocked, #EXTGRP override, #KODIPROP URL-decoded UA & Referer
+    m3u.push_str(
+        "#EXTINF:-1 tvg-id=\"ch_0000\" tvg-logo=\"file:///etc/passwd\" group-title=\"OrigGrp\" catchup=\"append\",Alpha News\n\
+         #EXTGRP:OverrideGrp\n\
+         #KODIPROP:inputstream.adaptive.stream_headers=User-Agent=Luma%20Agent%2F1.0&Referer=https%3A%2F%2Fref.example%2Fwatch\n\
+         http://tv.example/ch/0.m3u8\n",
+    );
+    // Channel 2: bare URL without #EXTINF -> fallback channel name "频道 2" and default group "默认分组"
+    m3u.push_str("http://tv.example/ch/1.m3u8\n");
+    // Channels 3..=600
+    for i in 2..600 {
+        let title = if i == 555 {
+            "星辰影院4K".to_string()
+        } else {
+            format!("Channel {i:04}")
+        };
+        m3u.push_str(&format!(
+            "#EXTINF:-1 tvg-id=\"ch_{i:04}\" tvg-logo=\"https://img.example/{i}.png\" group-title=\"Group{}\",{title}\n\
+             #EXTVLCOPT:http-user-agent=VLC/{i}\n\
+             #EXTVLCOPT:http-referrer=https://origin.example/{i}\n\
+             http://tv.example/ch/{i}.m3u8\n",
+            i % 5
+        ));
+    }
+
+    db.reset_iptv_channel_write_tx_count();
+    let imported = db.import_m3u_content(&m3u).unwrap();
+    assert_eq!(imported, 600);
+    let expected_txs = 600usize.div_ceil(IPTV_CHANNEL_BATCH_TX_SIZE);
+    assert!(
+        expected_txs >= 3,
+        "Expected at least 3 chunks for 600 channels"
+    );
+    assert_eq!(db.iptv_channel_write_tx_count(), expected_txs);
+
+    let (all_channels, _, total) = db.list_iptv(None, None, 1000, 0).unwrap();
+    assert_eq!(total, 600);
+    assert_eq!(all_channels.len(), 600);
+
+    // Verify channel 0 semantics: file:// logo blocked, #EXTGRP applied, #KODIPROP decoded
+    let ch0 = &all_channels[0];
+    assert_eq!(ch0.name, "Alpha News");
+    assert_eq!(ch0.group_name, "OverrideGrp");
+    assert_eq!(ch0.logo_url, "");
+    assert_eq!(ch0.user_agent, "Luma Agent/1.0");
+    assert_eq!(ch0.referrer, "https://ref.example/watch");
+    assert_eq!(ch0.tvg_id, "ch_0000");
+    assert_eq!(ch0.epg_url, "https://epg.example.com/playlist.xml");
+    assert_eq!(ch0.catchup, "append");
+
+    // Verify channel 1 bare URL fallback numbering and reset group
+    let ch1 = &all_channels[1];
+    assert_eq!(ch1.name, "频道 2");
+    assert_eq!(ch1.group_name, "默认分组");
+    assert_eq!(ch1.user_agent, "");
+    assert_eq!(ch1.referrer, "");
+
+    // Verify FTS5 search works across chunked imports
+    let (hits, _, hit_total) = db.list_iptv(None, Some("星辰影院"), 20, 0).unwrap();
+    assert_eq!(hit_total, 1);
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].tvg_id, "ch_0555");
+    assert_eq!(hits[0].logo_url, "https://img.example/555.png");
+    assert_eq!(hits[0].user_agent, "VLC/555");
+    assert_eq!(hits[0].referrer, "https://origin.example/555");
+
+    // Verify ON CONFLICT(url) DO UPDATE preserves existing non-empty logo_url/tvg_id/epg_url/catchup
+    let merge_m3u = "#EXTM3U\n\
+                     #EXTINF:-1 group-title=\"UpdatedGrp\",星辰影院4K Pro\n\
+                     http://tv.example/ch/555.m3u8\n";
+    assert_eq!(db.import_m3u_content(merge_m3u).unwrap(), 1);
+    let (merged, _, _) = db.list_iptv(None, Some("星辰影院4K Pro"), 10, 0).unwrap();
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].group_name, "UpdatedGrp");
+    assert_eq!(merged[0].logo_url, "https://img.example/555.png");
+    assert_eq!(merged[0].tvg_id, "ch_0555");
+    assert_eq!(merged[0].epg_url, "https://epg.example.com/playlist.xml");
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
 fn migration_v12_to_v13_replaces_single_column_indexes_with_composite_sort_indexes() {
     let path = std::env::temp_dir().join(format!("luma-mig-v12-v13-{}.db", std::process::id()));
     cleanup_db(&path);
@@ -4313,6 +4412,117 @@ fn migration_v12_to_v13_replaces_single_column_indexes_with_composite_sort_index
     }
 
     drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn iptv_epg_replace_chunks_writes_and_filters_invalid_programs() {
+    let (db, path) = temp_db("iptv_epg_chunked");
+    let now_utc = 1_767_200_000i64;
+    let source_a = "https://epg.example.com/feed_a.xml";
+    let source_b = "https://epg.example.com/feed_b.xml";
+
+    // Seed an unrelated feed that must survive source_a replacement, plus an expired row.
+    let initial_b = vec![
+        EpgProgram {
+            tvg_id: "other_ch".into(),
+            start_utc: now_utc + 100,
+            end_utc: now_utc + 3600,
+            title: "Keep Me".into(),
+            description: String::new(),
+        },
+        EpgProgram {
+            tvg_id: "expired_ch".into(),
+            start_utc: now_utc - 7200,
+            end_utc: now_utc - 3600,
+            title: "Expired".into(),
+            description: String::new(),
+        },
+    ];
+    assert_eq!(
+        db.replace_iptv_epg_programs(source_b, &initial_b, now_utc)
+            .unwrap(),
+        1
+    );
+
+    // Build 3,500 valid programs + 50 expired + 50 inverted (end <= start)
+    let mut programs = Vec::with_capacity(3600);
+    for i in 0..3500i64 {
+        let ch = i % 50;
+        let slot = i / 50;
+        programs.push(EpgProgram {
+            tvg_id: format!("ch_{ch:03}"),
+            start_utc: now_utc + slot * 1800,
+            end_utc: now_utc + (slot + 1) * 1800,
+            title: format!("Program {i}"),
+            description: format!("Desc {i}"),
+        });
+    }
+    for i in 0..50i64 {
+        programs.push(EpgProgram {
+            tvg_id: format!("exp_{i}"),
+            start_utc: now_utc - 3600,
+            end_utc: now_utc - 1,
+            title: "Expired".into(),
+            description: String::new(),
+        });
+        programs.push(EpgProgram {
+            tvg_id: format!("inv_{i}"),
+            start_utc: now_utc + 3600,
+            end_utc: now_utc + 3600,
+            title: "Invalid".into(),
+            description: String::new(),
+        });
+    }
+
+    db.reset_iptv_epg_write_tx_count();
+    let inserted = db
+        .replace_iptv_epg_programs(source_a, &programs, now_utc)
+        .unwrap();
+    assert_eq!(inserted, 3500);
+    // 1 delete transaction + ceil(3500 / 1000) = 4 insert transactions = 5 total (>= 4).
+    let expected_txs = 1 + 3500usize.div_ceil(EPG_PROGRAM_BATCH_TX_SIZE);
+    assert!(expected_txs >= 4);
+    assert_eq!(db.iptv_epg_write_tx_count(), expected_txs);
+
+    let count_a: i64 = db
+        .lock_reader()
+        .query_row(
+            "SELECT COUNT(*) FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let count_b: i64 = db
+        .lock_reader()
+        .query_row(
+            "SELECT COUNT(*) FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_b],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count_a, 3500);
+    assert_eq!(count_b, 1);
+
+    // Replacing with only expired entries performs 1 delete tx and leaves 0 rows for source_a.
+    db.reset_iptv_epg_write_tx_count();
+    assert_eq!(
+        db.replace_iptv_epg_programs(source_a, &[], now_utc)
+            .unwrap(),
+        0
+    );
+    assert_eq!(db.iptv_epg_write_tx_count(), 1);
+    let count_a_after: i64 = db
+        .lock_reader()
+        .query_row(
+            "SELECT COUNT(*) FROM iptv_epg_programs WHERE source_url = ?1",
+            params![source_a],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(count_a_after, 0);
+
     drop(db);
     cleanup_db(&path);
 }
@@ -4678,6 +4888,86 @@ fn composite_sort_indexes_avoid_temp_btree_and_epg_full_scan() {
         )
         .unwrap();
     assert_eq!(remaining_b, 1);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn iptv_epg_replace_allows_concurrent_foreground_write_without_stall() {
+    let (db, path) = temp_db("iptv_epg_concurrent_fg");
+    let now_utc = 1_767_200_000i64;
+
+    // Seed one channel so we can exercise both set_setting and toggle_iptv_fav as foreground writes.
+    assert_eq!(
+        db.import_m3u_content("#EXTM3U\n#EXTINF:-1,FG Test\nhttp://tv.example/fg.m3u8\n")
+            .unwrap(),
+        1
+    );
+    let (chs, _, _) = db.list_iptv(None, None, 10, 0).unwrap();
+    let ch_id = chs[0].id;
+
+    let mut programs = Vec::with_capacity(20_000);
+    for i in 0..20_000i64 {
+        let ch = i % 200;
+        let slot = i / 200;
+        programs.push(EpgProgram {
+            tvg_id: format!("bench_ch_{ch:03}"),
+            start_utc: now_utc + slot * 1800,
+            end_utc: now_utc + (slot + 1) * 1800,
+            title: format!("Bench Program {i}"),
+            description: format!("Benchmark description payload for program {i}"),
+        });
+    }
+
+    db.reset_iptv_epg_write_tx_count();
+    let db_bg = db.clone();
+    let bg_handle = std::thread::spawn(move || {
+        let start = Instant::now();
+        let inserted = db_bg
+            .replace_iptv_epg_programs("https://epg.example.com/bench.xml", &programs, now_utc)
+            .unwrap();
+        (inserted, start.elapsed())
+    });
+
+    // Wait until the background EPG replacement has started and committed its initial delete tx.
+    let wait_start = Instant::now();
+    while db.iptv_epg_write_tx_count() < 1 {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(5),
+            "Timed out waiting for background EPG replacement to begin"
+        );
+        std::thread::yield_now();
+    }
+
+    let fg_start = Instant::now();
+    db.set_setting("iptv_fg_probe", "responsive").unwrap();
+    let fav_state = db.toggle_iptv_fav(ch_id).unwrap();
+    let fg_elapsed = fg_start.elapsed();
+    let tx_count_at_fg_done = db.iptv_epg_write_tx_count();
+
+    let (inserted, epg_elapsed) = bg_handle.join().unwrap();
+    let final_tx_count = db.iptv_epg_write_tx_count();
+
+    assert_eq!(inserted, 20_000);
+    assert_eq!(
+        final_tx_count,
+        1 + 20_000usize.div_ceil(EPG_PROGRAM_BATCH_TX_SIZE)
+    );
+    assert!(fav_state);
+    assert_eq!(
+        db.get_setting("iptv_fg_probe").as_deref(),
+        Some("responsive")
+    );
+    assert!(
+        tx_count_at_fg_done < final_tx_count,
+        "Foreground write should complete between EPG chunks before full refresh ends \
+         (fg_done at tx {tx_count_at_fg_done}/{final_tx_count}, fg={fg_elapsed:?}, epg={epg_elapsed:?})"
+    );
+    assert!(
+        fg_elapsed < Duration::from_millis(50),
+        "Foreground write stalled during 20,000-row EPG refresh: fg={fg_elapsed:?}, epg={epg_elapsed:?}"
+    );
 
     drop(db);
     cleanup_db(&path);

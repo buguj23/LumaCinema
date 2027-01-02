@@ -20,158 +20,195 @@ pub(crate) fn sanitize_iptv_header_value(raw: &str) -> String {
     trimmed[..end].trim_end().to_string()
 }
 
-impl LibraryDb {
-    // IPTV M3U channels (batched transaction, safe comma parsing, tvg-logo, EPG tvg-id/x-tvg-url/catchup, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
-    pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        let mut imported = 0usize;
-        let mut playlist_epg_url = String::new();
-        let mut pending_name = String::new();
-        let mut pending_group = String::from("默认分组");
-        let mut pending_logo = String::new();
-        let mut pending_ua = String::new();
-        let mut pending_ref = String::new();
-        let mut pending_tvg_id = String::new();
-        let mut pending_epg_url = String::new();
-        let mut pending_catchup = String::new();
+struct ParsedM3uChannel {
+    name: String,
+    group_name: String,
+    url: String,
+    logo_url: String,
+    user_agent: String,
+    referrer: String,
+    tvg_id: String,
+    epg_url: String,
+    catchup: String,
+}
 
-        {
-            let mut stmt = tx.prepare_cached(
-                "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer, tvg_id, epg_url, catchup) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
-                 ON CONFLICT(url) DO UPDATE SET \
-                 name = excluded.name, group_name = excluded.group_name, \
-                 logo_url = CASE WHEN excluded.logo_url != '' THEN excluded.logo_url ELSE iptv_channels.logo_url END, \
-                 user_agent = excluded.user_agent, referrer = excluded.referrer, \
-                 tvg_id = CASE WHEN excluded.tvg_id != '' THEN excluded.tvg_id ELSE iptv_channels.tvg_id END, \
-                 epg_url = CASE WHEN excluded.epg_url != '' THEN excluded.epg_url ELSE iptv_channels.epg_url END, \
-                 catchup = CASE WHEN excluded.catchup != '' THEN excluded.catchup ELSE iptv_channels.catchup END"
-            )?;
+fn parse_m3u_channels(content: &str) -> Vec<ParsedM3uChannel> {
+    let mut channels = Vec::new();
+    let mut playlist_epg_url = String::new();
+    let mut pending_name = String::new();
+    let mut pending_group = String::from("默认分组");
+    let mut pending_logo = String::new();
+    let mut pending_ua = String::new();
+    let mut pending_ref = String::new();
+    let mut pending_tvg_id = String::new();
+    let mut pending_epg_url = String::new();
+    let mut pending_catchup = String::new();
 
-            for raw_line in content.lines() {
-                let line = raw_line.trim().trim_start_matches('\u{feff}');
-                if line.is_empty() {
-                    continue;
-                }
-                if line.starts_with("#EXTM3U") {
-                    if let Some(epg) =
-                        extract_attr(line, "x-tvg-url").or_else(|| extract_attr(line, "url-tvg"))
-                        && (epg.starts_with("http://") || epg.starts_with("https://"))
-                    {
-                        playlist_epg_url = epg;
-                    }
-                    continue;
-                }
-                if line.starts_with("#EXTINF:") {
-                    pending_group =
-                        extract_attr(line, "group-title").unwrap_or_else(|| "默认分组".into());
-                    let raw_logo = extract_attr(line, "tvg-logo").unwrap_or_default();
-                    // Block file:// or non-HTTP schemes in M3U logos (prevents local file probing from untrusted playlists)
-                    pending_logo =
-                        if raw_logo.starts_with("http://") || raw_logo.starts_with("https://") {
-                            raw_logo
-                        } else {
-                            String::new()
-                        };
-                    pending_tvg_id = extract_attr(line, "tvg-id").unwrap_or_default();
-                    let raw_epg = extract_attr(line, "x-tvg-url")
-                        .or_else(|| extract_attr(line, "url-tvg"))
-                        .unwrap_or_default();
-                    pending_epg_url =
-                        if raw_epg.starts_with("http://") || raw_epg.starts_with("https://") {
-                            raw_epg
-                        } else {
-                            playlist_epg_url.clone()
-                        };
-                    pending_catchup = extract_attr(line, "catchup").unwrap_or_default();
-                    pending_ua.clear();
-                    pending_ref.clear();
-                    if let Some(ch) = extract_extinf_title(line) {
-                        pending_name = ch;
-                    } else {
-                        pending_name =
-                            extract_attr(line, "tvg-name").unwrap_or_else(|| "未命名频道".into());
-                    }
-                } else if let Some(grp) = line.strip_prefix("#EXTGRP:") {
-                    let g = grp.trim();
-                    if !g.is_empty() {
-                        pending_group = g.to_string();
-                    }
-                } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
-                    let opt = opt.trim();
-                    if let Some(ua) = opt.strip_prefix("http-user-agent=") {
-                        pending_ua = sanitize_iptv_header_value(ua);
-                    } else if let Some(rf) = opt.strip_prefix("http-referrer=") {
-                        pending_ref = sanitize_iptv_header_value(rf);
-                    } else if let Some(orig) = opt.strip_prefix("http-origin=")
-                        && pending_ref.is_empty()
-                    {
-                        pending_ref = sanitize_iptv_header_value(orig);
-                    }
-                } else if let Some(kodi) = line.strip_prefix("#KODIPROP:") {
-                    let kodi = kodi.trim();
-                    if let Some(hdrs) = kodi.strip_prefix("inputstream.adaptive.stream_headers=") {
-                        for kv in hdrs.split('&') {
-                            if let Some((k, v)) = kv.split_once('=') {
-                                let kl = k.trim().to_ascii_lowercase();
-                                let dec = urlencoding::decode(v.trim())
-                                    .map(|c| c.into_owned())
-                                    .unwrap_or_else(|_| v.trim().to_string());
-                                let clean = sanitize_iptv_header_value(&dec);
-                                if kl == "user-agent" && pending_ua.is_empty() {
-                                    pending_ua = clean;
-                                } else if kl == "referer" && pending_ref.is_empty() {
-                                    pending_ref = clean;
-                                }
-                            }
+    for raw_line in content.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("#EXTM3U") {
+            if let Some(epg) =
+                extract_attr(line, "x-tvg-url").or_else(|| extract_attr(line, "url-tvg"))
+                && (epg.starts_with("http://") || epg.starts_with("https://"))
+            {
+                playlist_epg_url = epg;
+            }
+            continue;
+        }
+        if line.starts_with("#EXTINF:") {
+            pending_group = extract_attr(line, "group-title").unwrap_or_else(|| "默认分组".into());
+            let raw_logo = extract_attr(line, "tvg-logo").unwrap_or_default();
+            // Block file:// or non-HTTP schemes in M3U logos (prevents local file probing from untrusted playlists)
+            pending_logo = if raw_logo.starts_with("http://") || raw_logo.starts_with("https://") {
+                raw_logo
+            } else {
+                String::new()
+            };
+            pending_tvg_id = extract_attr(line, "tvg-id").unwrap_or_default();
+            let raw_epg = extract_attr(line, "x-tvg-url")
+                .or_else(|| extract_attr(line, "url-tvg"))
+                .unwrap_or_default();
+            pending_epg_url = if raw_epg.starts_with("http://") || raw_epg.starts_with("https://") {
+                raw_epg
+            } else {
+                playlist_epg_url.clone()
+            };
+            pending_catchup = extract_attr(line, "catchup").unwrap_or_default();
+            pending_ua.clear();
+            pending_ref.clear();
+            if let Some(ch) = extract_extinf_title(line) {
+                pending_name = ch;
+            } else {
+                pending_name =
+                    extract_attr(line, "tvg-name").unwrap_or_else(|| "未命名频道".into());
+            }
+        } else if let Some(grp) = line.strip_prefix("#EXTGRP:") {
+            let g = grp.trim();
+            if !g.is_empty() {
+                pending_group = g.to_string();
+            }
+        } else if let Some(opt) = line.strip_prefix("#EXTVLCOPT:") {
+            let opt = opt.trim();
+            if let Some(ua) = opt.strip_prefix("http-user-agent=") {
+                pending_ua = sanitize_iptv_header_value(ua);
+            } else if let Some(rf) = opt.strip_prefix("http-referrer=") {
+                pending_ref = sanitize_iptv_header_value(rf);
+            } else if let Some(orig) = opt.strip_prefix("http-origin=")
+                && pending_ref.is_empty()
+            {
+                pending_ref = sanitize_iptv_header_value(orig);
+            }
+        } else if let Some(kodi) = line.strip_prefix("#KODIPROP:") {
+            let kodi = kodi.trim();
+            if let Some(hdrs) = kodi.strip_prefix("inputstream.adaptive.stream_headers=") {
+                for kv in hdrs.split('&') {
+                    if let Some((k, v)) = kv.split_once('=') {
+                        let kl = k.trim().to_ascii_lowercase();
+                        let dec = urlencoding::decode(v.trim())
+                            .map(|c| c.into_owned())
+                            .unwrap_or_else(|_| v.trim().to_string());
+                        let clean = sanitize_iptv_header_value(&dec);
+                        if kl == "user-agent" && pending_ua.is_empty() {
+                            pending_ua = clean;
+                        } else if kl == "referer" && pending_ref.is_empty() {
+                            pending_ref = clean;
                         }
                     }
-                } else if !line.starts_with('#')
-                    && (line.starts_with("http://")
-                        || line.starts_with("https://")
-                        || line.starts_with("rtmp://")
-                        || line.starts_with("rtmps://")
-                        || line.starts_with("rtsp://")
-                        || line.starts_with("rtp://")
-                        || line.starts_with("udp://"))
-                {
-                    let ch_name = if pending_name.is_empty() {
-                        format!("频道 {}", imported + 1)
-                    } else {
-                        pending_name.clone()
-                    };
-                    let eff_epg = if pending_epg_url.is_empty() {
-                        &playlist_epg_url
-                    } else {
-                        &pending_epg_url
-                    };
-                    stmt.execute(params![
-                        ch_name,
-                        pending_group,
-                        line,
-                        pending_logo,
-                        pending_ua,
-                        pending_ref,
-                        pending_tvg_id,
-                        eff_epg,
-                        pending_catchup
-                    ])?;
-                    imported += 1;
-                    // Reset ALL pending channel metadata (including pending_group!) so next bare URL cannot inherit prior group
-                    pending_name.clear();
-                    pending_group = "默认分组".into();
-                    pending_logo.clear();
-                    pending_ua.clear();
-                    pending_ref.clear();
-                    pending_tvg_id.clear();
-                    pending_epg_url.clear();
-                    pending_catchup.clear();
                 }
+            }
+        } else if !line.starts_with('#')
+            && (line.starts_with("http://")
+                || line.starts_with("https://")
+                || line.starts_with("rtmp://")
+                || line.starts_with("rtmps://")
+                || line.starts_with("rtsp://")
+                || line.starts_with("rtp://")
+                || line.starts_with("udp://"))
+        {
+            let ch_name = if pending_name.is_empty() {
+                format!("频道 {}", channels.len() + 1)
+            } else {
+                std::mem::take(&mut pending_name)
+            };
+            let eff_epg = if pending_epg_url.is_empty() {
+                playlist_epg_url.clone()
+            } else {
+                std::mem::take(&mut pending_epg_url)
+            };
+            // Reset ALL pending channel metadata (including pending_group!) so next bare URL cannot inherit prior group
+            channels.push(ParsedM3uChannel {
+                name: ch_name,
+                group_name: std::mem::replace(&mut pending_group, "默认分组".into()),
+                url: line.to_string(),
+                logo_url: std::mem::take(&mut pending_logo),
+                user_agent: std::mem::take(&mut pending_ua),
+                referrer: std::mem::take(&mut pending_ref),
+                tvg_id: std::mem::take(&mut pending_tvg_id),
+                epg_url: eff_epg,
+                catchup: std::mem::take(&mut pending_catchup),
+            });
+        }
+    }
+
+    channels
+}
+
+impl LibraryDb {
+    // IPTV M3U channels (lock-free parsing + chunked transactions, safe comma parsing, tvg-logo, EPG tvg-id/x-tvg-url/catchup, #EXTGRP/#KODIPROP/#EXTVLCOPT support)
+    pub fn import_m3u_content(&self, content: &str) -> rusqlite::Result<usize> {
+        let parsed = parse_m3u_channels(content);
+        if parsed.is_empty() {
+            return Ok(0);
+        }
+
+        let chunks = parsed.chunks(IPTV_CHANNEL_BATCH_TX_SIZE);
+        let total_chunks = chunks.len();
+        let mut imported = 0usize;
+
+        for (idx, chunk) in chunks.enumerate() {
+            {
+                let mut conn = self.lock_conn();
+                let tx = conn.transaction()?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT INTO iptv_channels (name, group_name, url, logo_url, user_agent, referrer, tvg_id, epg_url, catchup) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         ON CONFLICT(url) DO UPDATE SET \
+                         name = excluded.name, group_name = excluded.group_name, \
+                         logo_url = CASE WHEN excluded.logo_url != '' THEN excluded.logo_url ELSE iptv_channels.logo_url END, \
+                         user_agent = excluded.user_agent, referrer = excluded.referrer, \
+                         tvg_id = CASE WHEN excluded.tvg_id != '' THEN excluded.tvg_id ELSE iptv_channels.tvg_id END, \
+                         epg_url = CASE WHEN excluded.epg_url != '' THEN excluded.epg_url ELSE iptv_channels.epg_url END, \
+                         catchup = CASE WHEN excluded.catchup != '' THEN excluded.catchup ELSE iptv_channels.catchup END"
+                    )?;
+                    for ch in chunk {
+                        stmt.execute(params![
+                            ch.name,
+                            ch.group_name,
+                            ch.url,
+                            ch.logo_url,
+                            ch.user_agent,
+                            ch.referrer,
+                            ch.tvg_id,
+                            ch.epg_url,
+                            ch.catchup
+                        ])?;
+                        imported += 1;
+                    }
+                }
+                tx.commit()?;
+                #[cfg(test)]
+                self.iptv_channel_write_tx_count
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            if idx + 1 < total_chunks {
+                std::thread::yield_now();
             }
         }
 
-        tx.commit()?;
         Ok(imported)
     }
 
@@ -519,39 +556,68 @@ impl LibraryDb {
         programs: &[EpgProgram],
         now_utc: i64,
     ) -> rusqlite::Result<usize> {
-        let mut conn = self.lock_conn();
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
-            params![now_utc],
-        )?;
-        tx.execute(
-            "DELETE FROM iptv_epg_programs WHERE source_url = ?1",
-            params![source_url],
-        )?;
-        let mut inserted = 0usize;
+        let valid_programs: Vec<&EpgProgram> = programs
+            .iter()
+            .filter(|prog| prog.end_utc > now_utc && prog.end_utc > prog.start_utc)
+            .collect();
+
         {
-            let mut stmt = tx.prepare_cached(
-                "INSERT OR REPLACE INTO iptv_epg_programs \
-                 (tvg_id, start_utc, end_utc, title, description, source_url) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            let mut conn = self.lock_conn();
+            let tx = conn.transaction()?;
+            tx.execute(
+                "DELETE FROM iptv_epg_programs WHERE end_utc <= ?1",
+                params![now_utc],
             )?;
-            for prog in programs {
-                if prog.end_utc <= now_utc || prog.end_utc <= prog.start_utc {
-                    continue;
+            tx.execute(
+                "DELETE FROM iptv_epg_programs WHERE source_url = ?1",
+                params![source_url],
+            )?;
+            tx.commit()?;
+            #[cfg(test)]
+            self.iptv_epg_write_tx_count.fetch_add(1, Ordering::Relaxed);
+        }
+
+        if valid_programs.is_empty() {
+            return Ok(0);
+        }
+
+        std::thread::yield_now();
+
+        let chunks = valid_programs.chunks(EPG_PROGRAM_BATCH_TX_SIZE);
+        let total_chunks = chunks.len();
+        let mut inserted = 0usize;
+
+        for (idx, chunk) in chunks.enumerate() {
+            {
+                let mut conn = self.lock_conn();
+                let tx = conn.transaction()?;
+                {
+                    let mut stmt = tx.prepare_cached(
+                        "INSERT OR REPLACE INTO iptv_epg_programs \
+                         (tvg_id, start_utc, end_utc, title, description, source_url) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    for prog in chunk {
+                        stmt.execute(params![
+                            prog.tvg_id,
+                            prog.start_utc,
+                            prog.end_utc,
+                            prog.title,
+                            prog.description,
+                            source_url
+                        ])?;
+                        inserted += 1;
+                    }
                 }
-                stmt.execute(params![
-                    prog.tvg_id,
-                    prog.start_utc,
-                    prog.end_utc,
-                    prog.title,
-                    prog.description,
-                    source_url
-                ])?;
-                inserted += 1;
+                tx.commit()?;
+                #[cfg(test)]
+                self.iptv_epg_write_tx_count.fetch_add(1, Ordering::Relaxed);
+            }
+            if idx + 1 < total_chunks {
+                std::thread::yield_now();
             }
         }
-        tx.commit()?;
+
         Ok(inserted)
     }
 

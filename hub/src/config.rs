@@ -46,11 +46,6 @@ struct SettingSpec {
 
 const SETTINGS: &[SettingSpec] = &[
     SettingSpec {
-        key: "mcp_read_only",
-        kind: SettingKind::Boolean,
-        default: "0",
-    },
-    SettingSpec {
         key: "enhanceEnabled",
         kind: SettingKind::Boolean,
         default: "0",
@@ -1935,7 +1930,7 @@ mod tests {
             );
         }
         assert_eq!(
-            normalize_setting("mcp_read_only", &json!(true)).unwrap(),
+            normalize_setting("enhanceEnabled", &json!(true)).unwrap(),
             "1"
         );
         assert_eq!(

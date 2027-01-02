@@ -114,7 +114,7 @@ package() {
     fi
     install -Dm755 "${LUMA_CAMILLADSP_BIN}" "${pkgdir}/usr/lib/lumacinema/luma-camilladsp"
     local notice notice_path
-    for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt; do
+    for notice in LICENSE_MPL2.0.txt LICENSE_GLPv3.txt SOURCE.txt RUST_CRATES.txt; do
       notice_path="$(dirname "${LUMA_CAMILLADSP_BIN}")/${notice}"
       if [[ ! -s "${notice_path}" ]]; then
         echo "ERROR: Missing or empty mandatory CamillaDSP notice: ${notice_path}" >&2
