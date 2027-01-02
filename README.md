@@ -71,31 +71,38 @@ python3 tests/benchmark_mpv_compare.py --render-markdown tests/baselines/mpv_com
 
 ### Reference Workstation Measurements (`x86_64`, RTX 4060 Laptop GPU, KDE Plasma Wayland)
 
-Backed by [`tests/baselines/mpv_comparison_rtx4060_wayland.json`](tests/baselines/mpv_comparison_rtx4060_wayland.json). Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver 620.85.02`) · CachyOS Linux (`x86_64`) · KDE Plasma Wayland, comparing `LumaCinema 0.7.0` against stock `/usr/bin/mpv v0.42.0 --no-config --no-audio` (`libplacebo v7.387.0`, `FFmpeg n9.1`) over a 5 s steady-state window. Idle desktop baseline via `intel-rapl:0/energy_uj` + `nvidia-smi`: CPU Package `4.14 W`, GPU `7.98 W` (`1275 MiB` VRAM).
+Backed by [`tests/baselines/mpv_comparison_rtx4060_wayland.json`](tests/baselines/mpv_comparison_rtx4060_wayland.json) (`main @ 2418082`). Measured on Intel Core i9-13950HX · NVIDIA GeForce RTX 4060 Laptop GPU (`driver 620.85.02`) · CachyOS Linux (`x86_64`) · KDE Plasma Wayland, comparing **`LumaCinema 0.7.0` (Route A `WaylandSubsurface` default single-window path)** against stock `/usr/bin/mpv v0.42.0 --no-config --no-audio` (`libplacebo v7.387.0`, `FFmpeg n9.1`) over a 5 s steady-state window at `1280x720`.
+- **Idle baselines**: Desktop idle via `intel-rapl:0/energy_uj` + `nvidia-smi`: CPU Package `7.98 W`, GPU `7.81 W` (`1779 MiB` VRAM). Empty-shell `LumaCinema 0.7.0` (lazy Tier-2, zero eager `libmpv` / `VulkanRingInterop`): **`483.4 ms`** launch → IPC, **`339.4 MiB` RSS / `202.5 MiB` PSS**. `luma-hub` daemon (post-MCP removal): **`1.7 MiB` RAM** (5 threads, Landlock LSM ABI v12 enforced).
 
-| Workload | Player / Mode | Cold Start → IPC (ms) | First Frame (ms) | Peak RSS / PSS (MiB) | CPU Pkg (W) | GPU (W) / Util | Measured FPS | Dropped | Frame p50 / p99 (ms) | Active Decode |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
-| 4K HEVC HDR10 100M | `mpv 0.42.0` (`vulkan`) | 840 | 1041 | 601.7 / 437.4 | 4.43 | 19.10 / 20.9% | 58.1 | 0 | — | `vulkan` |
-| 4K HEVC HDR10 100M | `mpv 0.42.0` (`vulkan-copy`) | 62 | 1150 | 834.8 / 599.6 | 5.36 | 20.77 / 27.1% | 59.9 | 0 | — | `vulkan-copy` |
-| 4K HEVC HDR10 100M | `LumaCinema 0.7.0` (embedded) | 360 | 250 | 1149.0 / 825.7 | 29.57 | 43.06 / 55.6% | 60.0 | 0 | 16.70 / 33.47 | `software`¹ |
-| 4K AV1 HDR10 100M | `mpv 0.42.0` (`vulkan`) | 63 | 962 | 458.5 / 294.2 | 4.21 | 20.77 / 20.1% | 59.2 | 0 | — | `vulkan` |
-| 4K AV1 HDR10 100M | `LumaCinema 0.7.0` (embedded) | 399 | 280 | 1248.9 / 926.1 | 25.95 | 43.01 / 55.3% | 59.2 | 0 | 16.92 / 34.00 | `software`¹ |
-| 8K HEVC HDR10 150M | `mpv 0.42.0` (`vulkan`) | 61 | 1011 | 945.6 / 781.4 | 4.67 | 33.34 / 33.3% | 59.7 | 0 | — | `vulkan` |
-| 8K HEVC HDR10 150M | `LumaCinema 0.7.0` (embedded) | 422 | 445 | 2305.0 / 1967.0 | 44.58 | 37.12 / 38.4% | 7.5 | 258 | 129.28 / 175.01 | `software`¹ |
-| 1080p SDR 24fps + `MVTools` | `mpv 0.42.0` (`vf=vapoursynth`) | 61 | 1176 | 1549.4 / 1328.4 | 11.24 | 17.95 / 13.2% | 59.9 | 0 | — | `vulkan-copy` |
-| 1080p SDR 24fps + `MVTools` | `LumaCinema 0.7.0` (embedded) | 437 | 339 | 1478.1 / 1153.7 | 17.33 | 26.61 / 37.5% | 60.1 | 0 | 16.65 / 33.36 | `software`¹ |
+| Workload | Player / Mode | Cold Start → IPC (ms) | First Frame (ms) | Peak RSS / PSS (MiB)¹ | CPU Pkg (W) | GPU (W) / Util | Measured FPS | Dropped | Active Decode |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| 4K HEVC HDR10 100M | `mpv 0.42.0` (`vulkan`) | 60.7 | 877.3 | 471.3 / 396.5 | 9.49 | 22.20 / 13.8% | 60.0 | 0 | `vulkan` |
+| 4K HEVC HDR10 100M | `mpv 0.42.0` (`vulkan-copy`) | 101.6 | 989.4 | 662.3 / 587.5 | 15.70 | 25.82 / 21.8% | 60.0 | 0 | `vulkan-copy` |
+| 4K HEVC HDR10 100M | `LumaCinema 0.7.0` (`WaylandSubsurface`) | 482.5 | 1164.3 | 929.8 / 656.9 | 9.75 | 35.50 / 33.8% | 60.0 | 0 | `vulkan` |
+| 4K AV1 HDR10 100M | `mpv 0.42.0` (`vulkan`) | 81.0 | 709.8 | 360.1 / 285.5 | 9.41 | 21.40 / 15.4% | 60.0 | 0 | `vulkan` |
+| 4K AV1 HDR10 100M | `LumaCinema 0.7.0` (`WaylandSubsurface`) | 462.6 | 1206.8 | 818.5 / 545.4 | 9.84 | 34.80 / 35.1% | 60.0 | 0 | `vulkan` |
+| 8K HEVC HDR10 150M | `mpv 0.42.0` (`vulkan`) | 121.2 | 722.8 | 817.2 / 742.4 | 10.80 | 33.95 / 29.9% | 60.0 | 0 | `vulkan` |
+| 8K HEVC HDR10 150M | `LumaCinema 0.7.0` (`WaylandSubsurface`) | 523.1 | 1196.9 | 1275.7 / 1002.9 | 12.87 | 52.49 / 53.8% | 60.0 | 0 | `vulkan` |
+| 8K AV1 HDR10 100M | `mpv 0.42.0` (`vulkan`) | 141.2 | 762.7 | 360.2 / 285.5 | 9.48 | 34.97 / 28.4% | 60.0 | 0 | `vulkan` |
+| 8K AV1 HDR10 100M | `LumaCinema 0.7.0` (`WaylandSubsurface`) | 462.8 | 1147.6 | 819.7 / 546.6 | 9.95 | 52.63 / 53.0% | 60.0 | 0 | `vulkan` |
+| 1080p + `ArtCNN_C4F32`² | `mpv 0.42.0` (`vulkan+ArtCNN`) | 141.6 | 769.1 | 407.0 / 328.3 | 9.69 | 20.24 / 8.8% | 60.0 | 0 | `vulkan` |
+| 1080p + `ArtCNN_C4F32`² | `LumaCinema 0.7.0` (`WaylandSubsurface+ArtCNN`) | 462.4 | 1247.6 | 838.6 / 564.8 | 11.66 | 37.52 / 37.8% | 60.0 | 0 | `vulkan` |
+| 1080p + `CuNNy-dp4a`² | `mpv 0.42.0` (`vulkan+CuNNy`) | 81.0 | 680.5 | 377.6 / 301.6 | 9.45 | 21.10 / 8.4% | 60.0 | 0 | `vulkan` |
+| 1080p + `CuNNy-dp4a`² | `LumaCinema 0.7.0` (`WaylandSubsurface+CuNNy`) | 523.4 | 1241.4 | 838.9 / 565.5 | 12.10 | 36.89 / 38.4% | 60.0 | 0 | `vulkan` |
+| 1080p SDR 24fps + `MVTools` | `mpv 0.42.0` (`vf=vapoursynth`) | 81.0 | 1032.5 | 957.0 / 876.2 | 15.30 | 19.78 / 8.3% | 60.0 | 0 | `vulkan-copy` |
 
 **Honest Boundary Notes**:
-- ¹ In the pre-Sprint-3A embedded automation run above, embedded `libmpv` fell back to CPU decode (`software`), showing why heavy 4K/8K HDR and full-precision neural shaders (`ArtCNN_C4F32`, `CuNNy`) benefit from **Direct HDR** (external `mpv` Vulkan `gpu-next`) or post-Sprint-3A hardware decode paths. CPU/GPU watts are **total host package / board draw**, not isolated process power.
-- `mpv` First Frame measures *process launch → first decoded frame*; `LumaCinema` First Frame measures *`load` RPC → `hasVideoFrame`* (after Cold Start → IPC).
-- No claims are made for physical HDR scanout, Dolby Vision P7 FEL/RPU, native hardware zero-copy decode, `0.1s` cold start, or non-`x86_64` platforms.
+- ¹ `LumaCinema 0.7.0` RSS/PSS sums the **entire process tree** (`luma-cinema` Qt 6 Quick GUI shell ~416 MiB RSS + hosted child `mpv` Vulkan subsurface process) for an apples-to-apples comparison against standalone `mpv`. CPU/GPU watts are **total host package / board draw**, not isolated process power.
+- ² `LumaCinema` `ArtCNN` and `CuNNy` presets execute the full **4-shader compound Vulkan chain** (`ArtCNN_C4F32` or `CuNNy-dp4a-4x32-DS` + `CfL_Prediction` + `SSimDownscaler` + `luma_direct_pipeline.glsl`) directly on Vulkan `gpu-next` (`60.0 fps / 0 drops`, vs pre-Route-A `10.0–12.9 fps` under OpenGL `glcompat`).
+- `mpv` First Frame measures *process launch → first decoded frame*; `LumaCinema` First Frame measures *`load` RPC → child `mpv` `playback-time >= 0`* (after Cold Start → IPC).
+- No claims are made for sub-100ms cold start, Dolby Vision P7 FEL/RPU, or non-`x86_64` platforms.
 
 ## Feature Comparison: `LumaCinema 0.7.0` vs Stock `mpv v0.42.0`
 
 | Dimension | `LumaCinema 0.7.0` | Stock `mpv v0.42.0` (`--no-config`) |
 |---|---|---|
 | Video Backend | **Route A Tier 0 (Primary Wayland)**: `WaylandSubsurfaceMpvHost` hosting unmodified stock Vulkan `mpv 0.42+` (`--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan`) in a `wl_subsurface`. **Tier 1 (X11)**: isolated `--wid` host. **Tier 2 (Fallback)**: embedded `libmpv` OpenGL interop (`MpvOpenGlFallbackAdapter` / `VulkanRingInterop`, 3-slot `RGBA16F`) + external `mpv` Vulkan `gpu-next` (Direct HDR) | Single native `gpu-next` Vulkan backend (direct `--hwdec=vulkan` zero-copy and `wp_color_management_v1`) |
-| Cold Start & Memory Footprint | Full Qt 6 GUI (~360–444 ms launch → IPC; ~818–1249 MiB RSS on 4K workloads) | Minimal CLI window (~61–103 ms; ~459–946 MiB RSS with `vulkan` zero-copy) |
+| Cold Start & Memory Footprint | Full Qt 6 GUI (~460–523 ms launch → IPC; `202.5 MiB` idle PSS; ~545–657 MiB process-tree PSS on 4K `WaylandSubsurface`; `1.7 MiB` `luma-hub`) | Minimal CLI window (~61–141 ms; ~286–397 MiB PSS on 4K `vulkan` zero-copy) |
 | HDR / Color Management | Stock Vulkan `mpv` (`gpu-next` / `libplacebo`) in Wayland subsurface & external Direct HDR; built-in 4-gamut Oklab pipeline, standard Wayland color/representation probing, `luma_direct_pipeline.glsl`, false color / waveform / zebra overlays | Full native HDR10 / HLG / DV P5/P8 / `tone-mapping` / `icc-profile` via CLI/config flags |
 | Neural Upscaling & Shaders | Built-in presets & GUI switching (`ArtCNN`, `ArtCNN-Lite`, `CuNNy`, `FSRCNNX`, `CfL`, `SSimDownscaler`), OpenGL `glcompat` translation, A/B split comparison, `VramBudgetPolicy` low-VRAM degradation | Manual `--glsl-shaders=...` CLI/config wiring (no built-in presets or VRAM degradation) |
 | Frame Interpolation | Built-in GUI toggles & VapourSynth scripts (`MVTools`, `RIFE`, NVIDIA `VK_NV_optical_flow` `libluma_nvof.so`), H.273 metadata propagation, and **automatic DV/HDR10+ safe bypass** | No built-in interpolation or NVOF plugin (requires manual `.vpy` + `--vf=vapoursynth`) |
@@ -113,7 +120,7 @@ Backed by [`tests/baselines/mpv_comparison_rtx4060_wayland.json`](tests/baseline
 | `shaders/` | GLSL pipelines, third-party neural presets (`shaders/presets/`), and VapourSynth scripts (`*.vpy`) |
 | `packaging/` | `x86_64` packaging (Flatpak `io.github.buguj23.LumaCinema`, Arch AUR `PKGBUILD`, NixOS `flake.nix`), AppStream metainfo, and compliance/notice generators |
 | `site/` | Public showcase site (`site/public/`) with WCAG 2.2 AA & CDN/offline audit policy ([`site/README.md`](site/README.md)) |
-| `docs/` | Architecture ADRs, compliance inventory, HIL notes, and archived handoff logs |
+| `docs/` | Architecture ADRs, compliance inventory, and HIL notes |
 | `tests/` | Python verification suites (`test_color_math.py`, `test_site_docs_parity.py`, `test_performance_harness.py`, `benchmark_mpv_compare.py`, `test_rust_notices.py`, `verify_e2e.py`, CamillaDSP & Wayland integration drivers) and schema-validated baselines (`tests/baselines/`) |
 | `scripts/` | Local build/run/install helpers, `scripts/benchmark-vs-mpv.py`, and `scripts/luma-hil-check.sh` hardware diagnostics |
 
