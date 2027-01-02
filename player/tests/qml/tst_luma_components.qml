@@ -166,6 +166,44 @@ Item {
             Theme.reducedMotion = oldReduced
         }
 
+        function test_ambient_default_reset_and_fallback() {
+            const oldDark = Theme.darkMode
+            const oldReduced = Theme.reducedMotion
+            const oldAmbient = String(Theme.ambientSpillColor)
+            const oldSeed = String(Theme.tonalSeedColor)
+
+            Theme.reducedMotion = true
+            Theme.darkMode = true
+            Theme.setAmbientOrDefault("#3b82f6")
+            compare(Theme.tonalSeedColor, Qt.color("#3b82f6"))
+            compare(Theme.ambientSpillColor, Qt.color("#3b82f6"))
+
+            // Invalid / missing hex resets safely to dark default (#263348)
+            Theme.setAmbientOrDefault("")
+            compare(Theme.tonalSeedColor, Qt.color("#263348"))
+            compare(Theme.ambientSpillColor, Qt.color("#263348"))
+
+            Theme.setAmbientOrDefault("#fff")
+            compare(Theme.tonalSeedColor, Qt.color("#263348"))
+
+            // Switching to light mode while on default updates default seed to #d8cfc0
+            Theme.darkMode = false
+            compare(Theme.tonalSeedColor, Qt.color("#d8cfc0"))
+            compare(Theme.ambientSpillColor, Qt.color("#d8cfc0"))
+
+            Theme.setAmbientOrDefault("#c2410c")
+            compare(Theme.tonalSeedColor, Qt.color("#c2410c"))
+
+            Theme.setAmbientOrDefault(null)
+            compare(Theme.tonalSeedColor, Qt.color("#d8cfc0"))
+            compare(Theme.ambientSpillColor, Qt.color("#d8cfc0"))
+
+            Theme.darkMode = oldDark
+            Theme.ambientSpillColor = Qt.color(oldAmbient)
+            Theme.tonalSeedColor = Qt.color(oldSeed)
+            Theme.reducedMotion = oldReduced
+        }
+
         function test_wcag_aa_contrast_across_modes_and_seeds() {
             const oldDark = Theme.darkMode
             const oldReduced = Theme.reducedMotion
