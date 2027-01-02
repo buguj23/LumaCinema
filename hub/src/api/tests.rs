@@ -3462,6 +3462,377 @@ async fn idle_reclamation_runs_after_single_client_drain_and_library_scan() {
 }
 
 #[tokio::test]
+async fn subtitles_search_runs_providers_concurrently_with_deterministic_order() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!("luma_sub_parallel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let thumb_dir = base.join("thumbs");
+    std::fs::create_dir_all(&thumb_dir).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+    let mcp = test_mcp_info();
+
+    // Mock Jellyfin server: 200ms delay on both /Items and /RemoteSearch/Subtitles
+    let jf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jf_addr = jf_listener.local_addr().unwrap();
+    let jf_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = jf_listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let body = if path.starts_with("/Items?") {
+                    json!({
+                        "Items": [{
+                            "Id": "item-par-1",
+                            "Name": "Interstellar",
+                            "MediaSources": [{
+                                "Id": "ms-par-1",
+                                "MediaStreams": [{
+                                    "Type": "Subtitle",
+                                    "Index": 1,
+                                    "Codec": "subrip",
+                                    "Language": "eng",
+                                    "DisplayTitle": "Jellyfin External",
+                                    "IsExternal": true,
+                                    "IsForced": false
+                                }]
+                            }]
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!([{
+                        "Id": "jf-rem-1",
+                        "Name": "Interstellar JF Remote",
+                        "Format": "srt",
+                        "ThreeLetterISOLanguageName": "eng",
+                        "DownloadCount": 100,
+                        "CommunityRating": 5.0,
+                        "IsHashMatch": false
+                    }])
+                    .to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    // Mock OpenSubtitles server: configurable delay via AtomicU64 (initially 200ms)
+    let os_delay_ms = Arc::new(std::sync::atomic::AtomicU64::new(200));
+    let os_delay_c = Arc::clone(&os_delay_ms);
+    let os_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let os_addr = os_listener.local_addr().unwrap();
+    let os_srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = os_listener.accept().await else {
+                break;
+            };
+            let delay = os_delay_c.load(Ordering::Relaxed);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(delay)).await;
+                let body = json!({
+                    "data": [{
+                        "id": "os-sub-1",
+                        "attributes": {
+                            "language": "en",
+                            "release": "Interstellar.2014.1080p",
+                            "download_count": 2000,
+                            "ratings": 9.0,
+                            "moviehash_match": true,
+                            "hearing_impaired": false,
+                            "foreign_parts_only": false,
+                            "files": [{
+                                "file_id": 9991,
+                                "file_name": "Interstellar.2014.1080p.srt"
+                            }]
+                        }
+                    }]
+                })
+                .to_string();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let jf_sid = db
+        .add_source_ex(
+            "Mock JF Sub",
+            "jellyfin",
+            &format!("http://{jf_addr}"),
+            "viewer",
+            "JfSubSecret1",
+            false,
+        )
+        .unwrap()
+        .id;
+
+    let set_resp = dispatch_rpc(
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "subtitles.config_set",
+            "params": {
+                "apiKey": "MockOsApiKey123",
+                "baseUrl": format!("http://{os_addr}")
+            }
+        })
+        .to_string(),
+        &db,
+        &thumb_dir,
+        &mcp,
+    )
+    .await;
+    assert_eq!(set_resp["result"]["ok"], true);
+
+    let req_json = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "subtitles.search",
+        "params": {
+            "query": "Interstellar",
+            "language": "en",
+            "sourceId": jf_sid,
+            "itemId": "item-par-1",
+            "provider": "all"
+        }
+    })
+    .to_string();
+
+    // 1. Both providers delayed by 200ms -> parallel fan-out finishes in < 320ms
+    let started = std::time::Instant::now();
+    let resp = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(320),
+        "Expected concurrent subtitles.search across two 200ms providers to finish in < 320ms, took {elapsed:?}"
+    );
+    assert_eq!(resp["result"]["ok"], true);
+
+    let providers = resp["result"]["providers"].as_array().unwrap();
+    let provider_ids: Vec<&str> = providers
+        .iter()
+        .map(|p| p["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(provider_ids, vec!["jellyfin", "opensubtitles"]);
+
+    let results = resp["result"]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 3);
+    let ids_first_run: Vec<&str> = results.iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(ids_first_run[0], "stream:ms-par-1:1"); // score 120.0
+    assert_eq!(ids_first_run[1], "9991"); // OpenSubtitles hash match + downloads + rating (~109.0)
+    assert_eq!(ids_first_run[2], "remote:jf-rem-1"); // Jellyfin remote (~86.0)
+
+    // 2. Make OpenSubtitles finish much faster (20ms) than Jellyfin (200ms):
+    //    providers metadata order and sorted candidate IDs must remain identical.
+    os_delay_ms.store(20, Ordering::Relaxed);
+    let resp2 = dispatch_rpc(&req_json, &db, &thumb_dir, &mcp).await;
+    assert_eq!(resp2["result"]["ok"], true);
+    let provider_ids2: Vec<&str> = resp2["result"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["provider"].as_str().unwrap())
+        .collect();
+    assert_eq!(provider_ids2, vec!["jellyfin", "opensubtitles"]);
+    let ids_second_run: Vec<&str> = resp2["result"]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids_second_run, ids_first_run);
+
+    jf_srv.abort();
+    os_srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn refresh_epg_feeds_bounds_concurrency_to_four_and_beats_sequential() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let base = std::env::temp_dir().join(format!("luma_epg_parallel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let db = LibraryDb::open(&base.join("library.db")).unwrap();
+
+    let now = chrono::Utc::now();
+    let start_str = (now - chrono::Duration::minutes(10))
+        .format("%Y%m%d%H%M%S +0000")
+        .to_string();
+    let stop_str = (now + chrono::Duration::minutes(50))
+        .format("%Y%m%d%H%M%S +0000")
+        .to_string();
+
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let in_flight_c = Arc::clone(&in_flight);
+    let peak_c = Arc::clone(&peak_in_flight);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let cur = Arc::clone(&in_flight_c);
+            let peak = Arc::clone(&peak_c);
+            let start = start_str.clone();
+            let stop = stop_str.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let path = raw
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("/");
+
+                let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(active, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                cur.fetch_sub(1, Ordering::SeqCst);
+
+                let resp = if path.contains("fail") {
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
+                } else {
+                    let feed_id = path.trim_start_matches("/epg/").trim_end_matches(".xml");
+                    let body = format!(
+                        r#"<?xml version="1.0" encoding="UTF-8"?>
+<tv>
+  <programme start="{start}" stop="{stop}" channel="ch_{feed_id}">
+    <title>Show {feed_id}</title>
+  </programme>
+</tv>"#
+                    );
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                };
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+
+    let urls: Vec<String> = (0..8)
+        .map(|i| format!("http://{addr}/epg/{i}.xml"))
+        .collect();
+
+    let client_c = client.clone();
+    let started = std::time::Instant::now();
+    let res = iptv::refresh_epg_feeds_with_fetcher(db.clone(), urls, move |url| {
+        let http = client_c.clone();
+        async move {
+            let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            resp.text().await.map_err(|e| e.to_string())
+        }
+    })
+    .await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["feedsAttempted"], 8);
+    assert_eq!(res["feedsSucceeded"], 8);
+    assert_eq!(res["programsStored"], 8);
+    assert_eq!(res["errors"].as_array().unwrap().len(), 0);
+    assert_eq!(res["error"], "");
+
+    let peak = peak_in_flight.load(Ordering::SeqCst);
+    assert!(
+        peak <= 4,
+        "Expected EPG concurrency to be capped at 4, observed peak {peak}"
+    );
+    assert!(
+        peak >= 2,
+        "Expected concurrent EPG fetches (peak >= 2), observed peak {peak}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(500),
+        "Expected 8 x 150ms EPG feeds with cap 4 to finish in < 500ms (sequential >= 1200ms), took {elapsed:?}"
+    );
+
+    // Partial failure test: verifies feedsAttempted/feedsSucceeded/programsStored/errors/error
+    let mixed_urls = vec![
+        format!("http://{addr}/epg/ok_a.xml"),
+        format!("http://{addr}/epg/fail_b.xml"),
+        format!("http://{addr}/epg/ok_c.xml"),
+    ];
+    let mixed_res = iptv::refresh_epg_feeds_with_fetcher(db.clone(), mixed_urls, move |url| {
+        let http = client.clone();
+        async move {
+            let resp = http.get(&url).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            resp.text().await.map_err(|e| e.to_string())
+        }
+    })
+    .await;
+    assert_eq!(mixed_res["ok"], true);
+    assert_eq!(mixed_res["feedsAttempted"], 3);
+    assert_eq!(mixed_res["feedsSucceeded"], 2);
+    assert_eq!(mixed_res["programsStored"], 2);
+    assert_eq!(mixed_res["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(mixed_res["error"], "");
+
+    srv.abort();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
 async fn unix_rpc_socket_binds_before_post_bind_enrichment_runs() {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
