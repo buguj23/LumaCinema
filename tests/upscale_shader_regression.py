@@ -438,6 +438,10 @@ def run_upscale_shader_regression(
     env["LUMA_ENABLE_VERIFY"] = "1"
     env["LUMA_VERIFY_OUT_DIR"] = str(captures_dir)
     env["LUMA_MPV_LOG"] = "1"
+    # This pixel-regression suite specifically exercises embedded libmpv
+    # (MPV_RENDER_API_TYPE_OPENGL) composited into Qt's scenegraph so
+    # capture_composited_frame can sample video pixels and renderedFrames advances.
+    env["LUMA_DIRECT_EMBED_MODE"] = "embedded"
 
     sock_tmp = Path(tempfile.mkdtemp(prefix="luma_upscale_sock_"))
     verify_sock = sock_tmp / "verify.sock"

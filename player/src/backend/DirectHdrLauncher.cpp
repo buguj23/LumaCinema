@@ -679,7 +679,13 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         break;
     case 24:
         if (data.isDouble()) {
-            m_estimatedFrameNumber = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+            const qint64 frameIdx = data.toInteger();
+            if (frameIdx >= 0) {
+                // mpv's estimated-frame-number is 0-indexed (frame 0 = 1st decoded frame)
+                // and does not re-emit property-change on every software-rendered frame.
+                m_estimatedFrameNumber = std::max(m_estimatedFrameNumber, static_cast<uint64_t>(frameIdx + 1));
+                telemetry[QStringLiteral("estimatedFrameNumber")] = static_cast<qlonglong>(m_estimatedFrameNumber);
+            }
         }
         break;
     case 25:
