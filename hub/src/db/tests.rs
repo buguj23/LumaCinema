@@ -3367,3 +3367,528 @@ fn migration_v10_to_v11_recreates_and_creates_composite_sort_indexes() {
     drop(db);
     cleanup_db(&path);
 }
+
+#[test]
+fn migration_v11_to_v12_replaces_single_column_indexes_with_composite_sort_indexes() {
+    let path = std::env::temp_dir().join(format!("luma-mig-v11-v12-{}.db", std::process::id()));
+    cleanup_db(&path);
+
+    // Build a v11 database with the four legacy single-column indexes and without the v12 indexes.
+    {
+        let db_init = LibraryDb::open(&path).unwrap();
+        let conn = db_init.lock_conn();
+        conn.execute_batch(
+            r#"
+            INSERT INTO subtitle_cues (media_path, start_sec, end_sec, text)
+            VALUES ('/vault/dune.mkv', 12.5, 15.0, 'Fear is the mind-killer');
+            DROP INDEX IF EXISTS idx_media_uhd_list;
+            DROP INDEX IF EXISTS idx_media_fav_list;
+            DROP INDEX IF EXISTS idx_sub_cues_path_start;
+            DROP INDEX IF EXISTS idx_scrapbook_path_ts;
+            DROP INDEX IF EXISTS idx_iptv_epg_source_url;
+            CREATE INDEX idx_media_uhd_hdr ON media_items(is_uhd_hdr);
+            CREATE INDEX idx_media_favorite ON media_items(is_favorite);
+            CREATE INDEX idx_sub_cues_path ON subtitle_cues(media_path);
+            CREATE INDEX idx_scrapbook_path ON scrapbook_frames(media_path);
+            PRAGMA user_version = 11;
+            "#,
+        )
+        .unwrap();
+    }
+
+    let db = LibraryDb::open(&path).unwrap();
+    let conn = db.lock_reader();
+    let ver: i64 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(ver, 12);
+    assert_eq!(ver, SCHEMA_VERSION);
+
+    // Existing data must be preserved across the migration.
+    let cue_text: String = conn
+        .query_row(
+            "SELECT text FROM subtitle_cues WHERE media_path = '/vault/dune.mkv'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(cue_text, "Fear is the mind-killer");
+
+    // Legacy single-column indexes must be dropped.
+    for legacy in [
+        "idx_media_uhd_hdr",
+        "idx_media_favorite",
+        "idx_sub_cues_path",
+        "idx_scrapbook_path",
+    ] {
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            count, 0,
+            "legacy single-column index {legacy} should have been dropped in v12 migration"
+        );
+    }
+
+    // All five new indexes must exist with exact expected sort suffixes.
+    for (name, expected_fragment) in [
+        (
+            "idx_media_uhd_list",
+            "(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        (
+            "idx_media_fav_list",
+            "(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        ("idx_sub_cues_path_start", "(media_path, start_sec ASC)"),
+        (
+            "idx_scrapbook_path_ts",
+            "(media_path, timestamp_sec ASC, id DESC)",
+        ),
+        ("idx_iptv_epg_source_url", "(source_url)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("missing index {name}: {e}"));
+        assert!(
+            sql.contains(expected_fragment),
+            "index {name} has unexpected DDL: {sql}"
+        );
+    }
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn composite_sort_indexes_avoid_temp_btree_and_epg_full_scan() {
+    let (db, path) = temp_db("composite_sort_indexes_plan");
+
+    // Seed media_items with 4K, favorites, extras, and tie-breaking timestamps/sizes.
+    let mut items = Vec::new();
+    for i in 0..30 {
+        let is_4k = i % 2 == 0;
+        let is_fav = i % 3 == 0;
+        let is_extra = i >= 24;
+        let badges = if is_4k {
+            vec!["4K".to_string(), "HDR10".to_string()]
+        } else {
+            vec!["1080P".to_string()]
+        };
+        items.push(MediaItem {
+            path: format!("/vault/film_{i:02}.mkv"),
+            title: format!("Film {i:02}"),
+            year: Some(2020 + (i % 5)),
+            container: "MKV".into(),
+            badges,
+            size_bytes: 1_000_000 * ((i % 4) as i64 + 1),
+            mtime_sec: 1_700_000_000 + i as i64,
+            is_favorite: is_fav,
+            is_extra,
+            folder_root: "/vault".into(),
+            ..Default::default()
+        });
+    }
+    db.upsert_media_chunk("/vault", &items).unwrap();
+    // Spread updated_at deterministically and mark favorites across rows so recency ordering is non-trivial.
+    {
+        let conn = db.lock_conn();
+        for i in 0..30 {
+            let ts = format!("2026-01-{:02} 12:00:00", (i % 10) + 1);
+            let is_fav = i64::from(i % 3 == 0);
+            conn.execute(
+                "UPDATE media_items SET updated_at = ?1, is_favorite = ?2 WHERE path = ?3",
+                params![ts, is_fav, format!("/vault/film_{i:02}.mkv")],
+            )
+            .unwrap();
+        }
+    }
+
+    // Seed subtitle cues out of chronological order.
+    let cues = vec![
+        SubtitleCue {
+            start_sec: 45.0,
+            end_sec: 48.0,
+            text: "Third cue".into(),
+        },
+        SubtitleCue {
+            start_sec: 10.5,
+            end_sec: 13.0,
+            text: "First cue".into(),
+        },
+        SubtitleCue {
+            start_sec: 22.0,
+            end_sec: 25.0,
+            text: "Second cue".into(),
+        },
+    ];
+    db.replace_subtitle_cues("/vault/film_00.mkv", &cues)
+        .unwrap();
+
+    // Seed scrapbook frames including duplicate timestamps to verify timestamp_sec ASC, id DESC.
+    let f1 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 120.0,
+            subtitle_text: "Late frame",
+            image_path: "/tmp/f1.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+    let f2 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 30.0,
+            subtitle_text: "Early frame A",
+            image_path: "/tmp/f2.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+    let f3 = db
+        .create_scrapbook_frame(NewScrapbookFrame {
+            media_path: "/vault/film_00.mkv",
+            title: "Film 00",
+            timestamp_sec: 30.0,
+            subtitle_text: "Early frame B",
+            image_path: "/tmp/f3.jpg",
+            palette: vec![],
+            note: "",
+        })
+        .unwrap();
+
+    // Seed IPTV EPG programs from two sources.
+    let now_utc = 1_700_000_000i64;
+    let epg_a = vec![crate::providers::iptv::EpgProgram {
+        tvg_id: "ch1".into(),
+        start_utc: now_utc + 60,
+        end_utc: now_utc + 3600,
+        title: "Show A".into(),
+        description: "Desc A".into(),
+    }];
+    let epg_b = vec![crate::providers::iptv::EpgProgram {
+        tvg_id: "ch2".into(),
+        start_utc: now_utc + 60,
+        end_utc: now_utc + 3600,
+        title: "Show B".into(),
+        description: "Desc B".into(),
+    }];
+    db.replace_iptv_epg_programs("https://epg.example/a.xml", &epg_a, now_utc)
+        .unwrap();
+    db.replace_iptv_epg_programs("https://epg.example/b.xml", &epg_b, now_utc)
+        .unwrap();
+
+    // Helper to collect EXPLAIN QUERY PLAN detail lines.
+    let explain_sql = |sql: &str, binds: &[rusqlite::types::Value]| -> String {
+        let conn = db.lock_reader();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let refs: Vec<&dyn rusqlite::ToSql> =
+            binds.iter().map(|v| v as &dyn rusqlite::ToSql).collect();
+        let rows = stmt
+            .query_map(refs.as_slice(), |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+
+    // 1. 4K filter: both build_media_query and build_media_cursor_query must use idx_media_uhd_list with no temp B-tree.
+    let (uhd_legacy_sql, _, uhd_legacy_binds, _) = db.build_media_query(
+        MediaQueryOpts {
+            query: None,
+            filter: Some("4k"),
+            folder: None,
+            after_id: None,
+            force_like_fallback: false,
+        },
+        10,
+        0,
+    );
+    let uhd_legacy_vals: Vec<rusqlite::types::Value> = uhd_legacy_binds
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    let uhd_legacy_plan = explain_sql(&uhd_legacy_sql, &uhd_legacy_vals);
+    assert!(
+        uhd_legacy_plan.contains("idx_media_uhd_list"),
+        "expected idx_media_uhd_list for 4k build_media_query, got: {uhd_legacy_plan}"
+    );
+    assert!(
+        !uhd_legacy_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for 4k build_media_query: {uhd_legacy_plan}"
+    );
+
+    let (uhd_cursor_sql, _, uhd_cursor_binds, _, _) = db.build_media_cursor_query(
+        None,
+        Some("4k"),
+        None,
+        MediaSort::Recent,
+        false,
+        None,
+        None,
+        false,
+        11,
+        0,
+        MEDIA_SELECT_COLUMNS,
+    );
+    let uhd_cursor_plan = explain_sql(&uhd_cursor_sql, &uhd_cursor_binds);
+    assert!(
+        uhd_cursor_plan.contains("idx_media_uhd_list"),
+        "expected idx_media_uhd_list for 4k build_media_cursor_query, got: {uhd_cursor_plan}"
+    );
+    assert!(
+        !uhd_cursor_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for 4k build_media_cursor_query: {uhd_cursor_plan}"
+    );
+
+    // 2. Favorites filter: both build_media_query and build_media_cursor_query must use idx_media_fav_list with no temp B-tree.
+    let (fav_legacy_sql, _, fav_legacy_binds, _) = db.build_media_query(
+        MediaQueryOpts {
+            query: None,
+            filter: Some("favorites"),
+            folder: None,
+            after_id: None,
+            force_like_fallback: false,
+        },
+        10,
+        0,
+    );
+    let fav_legacy_vals: Vec<rusqlite::types::Value> = fav_legacy_binds
+        .into_iter()
+        .map(rusqlite::types::Value::Text)
+        .collect();
+    let fav_legacy_plan = explain_sql(&fav_legacy_sql, &fav_legacy_vals);
+    assert!(
+        fav_legacy_plan.contains("idx_media_fav_list"),
+        "expected idx_media_fav_list for favorites build_media_query, got: {fav_legacy_plan}"
+    );
+    assert!(
+        !fav_legacy_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for favorites build_media_query: {fav_legacy_plan}"
+    );
+
+    let (fav_cursor_sql, _, fav_cursor_binds, _, _) = db.build_media_cursor_query(
+        None,
+        Some("favorites"),
+        None,
+        MediaSort::Recent,
+        false,
+        None,
+        None,
+        false,
+        11,
+        0,
+        MEDIA_SELECT_COLUMNS,
+    );
+    let fav_cursor_plan = explain_sql(&fav_cursor_sql, &fav_cursor_binds);
+    assert!(
+        fav_cursor_plan.contains("idx_media_fav_list"),
+        "expected idx_media_fav_list for favorites build_media_cursor_query, got: {fav_cursor_plan}"
+    );
+    assert!(
+        !fav_cursor_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for favorites build_media_cursor_query: {fav_cursor_plan}"
+    );
+
+    // 3. list_subtitle_cues: must use idx_sub_cues_path_start with no temp B-tree.
+    let sub_plan = explain_sql(
+        "SELECT start_sec, end_sec, text FROM subtitle_cues WHERE media_path = ?1 ORDER BY start_sec ASC LIMIT ?2",
+        &[
+            rusqlite::types::Value::Text("/vault/film_00.mkv".into()),
+            rusqlite::types::Value::Integer(100),
+        ],
+    );
+    assert!(
+        sub_plan.contains("idx_sub_cues_path_start"),
+        "expected idx_sub_cues_path_start for list_subtitle_cues, got: {sub_plan}"
+    );
+    assert!(
+        !sub_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for list_subtitle_cues: {sub_plan}"
+    );
+
+    // 4. list_scrapbook_frames_paged: must use idx_scrapbook_path_ts with no temp B-tree.
+    let scrapbook_plan = explain_sql(
+        "SELECT id, media_path, title, timestamp_sec, subtitle_text, image_path, palette_json, note, created_at \
+         FROM scrapbook_frames WHERE media_path = ?1 ORDER BY timestamp_sec ASC, id DESC LIMIT ?2 OFFSET ?3",
+        &[
+            rusqlite::types::Value::Text("/vault/film_00.mkv".into()),
+            rusqlite::types::Value::Integer(50),
+            rusqlite::types::Value::Integer(0),
+        ],
+    );
+    assert!(
+        scrapbook_plan.contains("idx_scrapbook_path_ts"),
+        "expected idx_scrapbook_path_ts for list_scrapbook_frames_paged, got: {scrapbook_plan}"
+    );
+    assert!(
+        !scrapbook_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+        "unexpected temp B-tree sort for list_scrapbook_frames_paged: {scrapbook_plan}"
+    );
+
+    // 5. replace_iptv_epg_programs delete: must search via idx_iptv_epg_source_url, never SCAN iptv_epg_programs.
+    let epg_del_plan = {
+        let conn = db.lock_conn();
+        let mut stmt = conn
+            .prepare("EXPLAIN QUERY PLAN DELETE FROM iptv_epg_programs WHERE source_url = ?1")
+            .unwrap();
+        let rows = stmt
+            .query_map(params!["https://epg.example/a.xml"], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        rows.join(" | ")
+    };
+    assert!(
+        epg_del_plan.contains("idx_iptv_epg_source_url"),
+        "expected idx_iptv_epg_source_url for EPG delete, got: {epg_del_plan}"
+    );
+    assert!(
+        !epg_del_plan.contains("SCAN iptv_epg_programs"),
+        "unexpected full-table SCAN on iptv_epg_programs: {epg_del_plan}"
+    );
+
+    // Verify exact ordering, cursor pagination, and row counts are preserved across all five queries.
+    for filter in ["4k", "favorites"] {
+        let expected_total = if filter == "4k" { 15 } else { 10 };
+        let (legacy_all, legacy_total, legacy_has_more) = db
+            .list_media_page(None, Some(filter), None, 50, 0, None)
+            .unwrap();
+        assert_eq!(legacy_total, expected_total);
+        assert!(!legacy_has_more);
+        let legacy_ids: Vec<i64> = legacy_all.iter().map(|m| m.id).collect();
+
+        let mut cursor_ids = Vec::new();
+        let mut cursor: Option<MediaCursor> = None;
+        loop {
+            let (page, total, has_more, next_cursor) = db
+                .list_media_page_cursor(MediaPageRequest {
+                    query: None,
+                    filter: Some(filter),
+                    folder: None,
+                    limit: 4,
+                    offset: 0,
+                    sort: MediaSort::Recent,
+                    ascending: false,
+                    cursor: cursor.as_ref(),
+                    include_total: true,
+                })
+                .unwrap();
+            assert_eq!(total, expected_total);
+            cursor_ids.extend(page.into_iter().map(|m| m.id));
+            if !has_more {
+                break;
+            }
+            cursor = next_cursor;
+            assert!(cursor.is_some());
+        }
+        assert_eq!(
+            cursor_ids, legacy_ids,
+            "cursor pagination order must match legacy order for filter={filter}"
+        );
+    }
+
+    let ordered_cues = db.list_subtitle_cues("/vault/film_00.mkv", 10).unwrap();
+    let cue_starts: Vec<f64> = ordered_cues.iter().map(|c| c.start_sec).collect();
+    assert_eq!(cue_starts, vec![10.5, 22.0, 45.0]);
+
+    let ordered_frames = db
+        .list_scrapbook_frames_paged(Some("/vault/film_00.mkv"), 10, 0)
+        .unwrap();
+    let frame_ids: Vec<i64> = ordered_frames.iter().map(|f| f.id).collect();
+    assert_eq!(
+        frame_ids,
+        vec![f3.id, f2.id, f1.id],
+        "scrapbook frames must order by timestamp_sec ASC, id DESC"
+    );
+
+    // Replacing source A must leave source B intact.
+    let replaced = db
+        .replace_iptv_epg_programs("https://epg.example/a.xml", &[], now_utc)
+        .unwrap();
+    assert_eq!(replaced, 0);
+    let remaining_b: i64 = db
+        .lock_reader()
+        .query_row(
+            "SELECT COUNT(*) FROM iptv_epg_programs WHERE source_url = 'https://epg.example/b.xml'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(remaining_b, 1);
+
+    drop(db);
+    cleanup_db(&path);
+}
+
+#[test]
+fn composite_sort_indexes_regression_guard_requires_all_five_definitions() {
+    let (db, path) = temp_db("composite_sort_indexes_regression");
+    let conn = db.lock_reader();
+
+    for (name, expected_suffix) in [
+        (
+            "idx_media_uhd_list",
+            "(is_uhd_hdr, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        (
+            "idx_media_fav_list",
+            "(is_favorite, is_extra ASC, updated_at DESC, size_bytes DESC, id ASC)",
+        ),
+        ("idx_sub_cues_path_start", "(media_path, start_sec ASC)"),
+        (
+            "idx_scrapbook_path_ts",
+            "(media_path, timestamp_sec ASC, id DESC)",
+        ),
+        ("idx_iptv_epg_source_url", "(source_url)"),
+    ] {
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![name],
+                |r| r.get(0),
+            )
+            .unwrap_or_else(|e| panic!("regression: required index {name} is missing: {e}"));
+        assert!(
+            sql.contains(expected_suffix),
+            "regression: index {name} lost expected column/sort suffix {expected_suffix}: {sql}"
+        );
+    }
+
+    for legacy in [
+        "idx_media_uhd_hdr",
+        "idx_media_favorite",
+        "idx_sub_cues_path",
+        "idx_scrapbook_path",
+    ] {
+        let exists: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                params![legacy],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            exists, 0,
+            "regression: superseded single-column index {legacy} must not be created on fresh DBs"
+        );
+    }
+
+    drop(conn);
+    drop(db);
+    cleanup_db(&path);
+}
