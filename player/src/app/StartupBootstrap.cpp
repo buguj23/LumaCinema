@@ -23,6 +23,8 @@
 #include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QTimer>
+#include <QVersionNumber>
+#include <QVulkanInstance>
 
 #include <algorithm>
 #include <cstring>
@@ -54,42 +56,25 @@ void unixTerminationSignalHandler(int sig) {
 }
 #endif
 
-} // namespace
+class WindowVulkanInstanceOwner : public QObject {
+public:
+    WindowVulkanInstanceOwner(std::unique_ptr<QVulkanInstance> instance, QObject *parent)
+        : QObject(parent), m_instance(std::move(instance)) {}
 
-VulkanProbeResult::~VulkanProbeResult() {
-    if (instance != VK_NULL_HANDLE) {
-        vkDestroyInstance(instance, nullptr);
-        instance = VK_NULL_HANDLE;
-    }
-}
-
-VulkanProbeResult::VulkanProbeResult(VulkanProbeResult &&other) noexcept
-    : anyPhysicalDevice(other.anyPhysicalDevice),
-      hardwareExternalMem(other.hardwareExternalMem),
-      candidateInteropExtensions(std::move(other.candidateInteropExtensions)),
-      instance(other.instance) {
-    other.instance = VK_NULL_HANDLE;
-}
-
-VulkanProbeResult &VulkanProbeResult::operator=(VulkanProbeResult &&other) noexcept {
-    if (this != &other) {
-        if (instance != VK_NULL_HANDLE) {
-            vkDestroyInstance(instance, nullptr);
+    ~WindowVulkanInstanceOwner() override {
+        if (m_instance) {
+            m_instance->destroy();
+            m_instance.reset();
         }
-        anyPhysicalDevice = other.anyPhysicalDevice;
-        hardwareExternalMem = other.hardwareExternalMem;
-        candidateInteropExtensions = std::move(other.candidateInteropExtensions);
-        instance = other.instance;
-        other.instance = VK_NULL_HANDLE;
     }
-    return *this;
-}
 
-VkInstance VulkanProbeResult::takeInstance() noexcept {
-    VkInstance out = instance;
-    instance = VK_NULL_HANDLE;
-    return out;
-}
+    QVulkanInstance *instance() const noexcept { return m_instance.get(); }
+
+private:
+    std::unique_ptr<QVulkanInstance> m_instance;
+};
+
+} // namespace
 
 #ifdef Q_OS_UNIX
 class UnixSignalGuard::Impl {
@@ -171,80 +156,6 @@ void configureOpenGlSurfaceFormat() {
     }
 }
 
-VulkanProbeResult probeVulkanDevices() {
-    VulkanProbeResult out;
-    uint32_t loaderApi = VK_API_VERSION_1_2;
-    if (auto enumVer = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
-            vkGetInstanceProcAddr(nullptr, "vkEnumerateInstanceVersion"))) {
-        enumVer(&loaderApi);
-    }
-
-    VkApplicationInfo appInfo{};
-    appInfo.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
-    appInfo.pApplicationName = "LumaCinema";
-    appInfo.apiVersion = loaderApi;
-
-    VkInstanceCreateInfo ci{};
-    ci.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
-    ci.pApplicationInfo = &appInfo;
-
-    VkInstance instance = VK_NULL_HANDLE;
-    if (vkCreateInstance(&ci, nullptr, &instance) != VK_SUCCESS || instance == VK_NULL_HANDLE) {
-        return out;
-    }
-    out.instance = instance;
-
-    static const char *kDesiredExts[] = {
-        "VK_KHR_external_memory_fd",
-        "VK_EXT_external_memory_dma_buf",
-        "VK_EXT_image_drm_format_modifier",
-        "VK_KHR_external_semaphore_fd",
-    };
-
-    uint32_t count = 0;
-    if (vkEnumeratePhysicalDevices(instance, &count, nullptr) == VK_SUCCESS && count > 0) {
-        std::vector<VkPhysicalDevice> devs(count);
-        if (vkEnumeratePhysicalDevices(instance, &count, devs.data()) == VK_SUCCESS && count > 0) {
-            out.anyPhysicalDevice = true;
-            for (uint32_t i = 0; i < count; ++i) {
-                VkPhysicalDeviceProperties props{};
-                vkGetPhysicalDeviceProperties(devs[i], &props);
-                uint32_t extCount = 0;
-                if (vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, nullptr) != VK_SUCCESS) {
-                    continue;
-                }
-                std::vector<VkExtensionProperties> exts(extCount);
-                if (extCount > 0) {
-                    vkEnumerateDeviceExtensionProperties(devs[i], nullptr, &extCount, exts.data());
-                }
-
-                QByteArrayList found;
-                for (const char *want : kDesiredExts) {
-                    for (const auto &ext : exts) {
-                        if (std::strcmp(ext.extensionName, want) == 0) {
-                            found.append(QByteArray(want));
-                            break;
-                        }
-                    }
-                }
-
-                const bool isHw = (props.deviceType != VK_PHYSICAL_DEVICE_TYPE_CPU);
-                if (isHw && found.contains("VK_KHR_external_memory_fd")) {
-                    out.hardwareExternalMem = true;
-                }
-
-                for (const QByteArray &extension : found) {
-                    if (!out.candidateInteropExtensions.contains(extension)) {
-                        out.candidateInteropExtensions.append(extension);
-                    }
-                }
-            }
-        }
-    }
-
-    return out;
-}
-
 RhiBootstrapPlan selectInitialRhi() {
     RhiBootstrapPlan plan;
     const QString lumaReq = qEnvironmentVariable("LUMA_RHI_BACKEND").trimmed().toLower();
@@ -281,21 +192,11 @@ RhiBootstrapPlan selectInitialRhi() {
             qputenv("LIBGL_ALWAYS_SOFTWARE", "1");
         }
     } else {
+        plan.choice = RhiChoice::Vulkan;
         plan.explicitVulkan = (lumaReq == QStringLiteral("vulkan") || qsgReq == "vulkan");
-        plan.vkProbe = probeVulkanDevices();
-        const bool canUseVulkan = plan.explicitVulkan
-                                      ? plan.vkProbe.anyPhysicalDevice
-                                      : plan.vkProbe.hardwareExternalMem;
-        if (!canUseVulkan) {
-            plan.choice = RhiChoice::OpenGL;
-            plan.reason = plan.vkProbe.anyPhysicalDevice
-                              ? QStringLiteral("auto-fallback (no hardware Vulkan GPU with VK_KHR_external_memory_fd)")
-                              : QStringLiteral("auto-fallback (no Vulkan physical devices found)");
-            plan.fallbackReason = plan.reason;
-            qWarning().noquote()
-                << "[LumaCinema] Vulkan RHI unavailable (" << plan.reason
-                << "); falling back cleanly to OpenGL RHI backend.";
-        }
+        plan.reason = plan.explicitVulkan
+                          ? QStringLiteral("explicit Vulkan")
+                          : QStringLiteral("default Vulkan");
     }
 
     if (plan.choice == RhiChoice::Software) {
@@ -311,19 +212,15 @@ RhiBootstrapPlan selectInitialRhi() {
 
 void validateVulkanWsiAndFinalizeRhi(const QGuiApplication &app, RhiBootstrapPlan &plan) {
     if (plan.choice == RhiChoice::Vulkan) {
-        const VulkanWsiEvaluation wsiEval = probeVulkanWsi(app.platformName(), plan.explicitVulkan);
-        if (!wsiEval.usable) {
-            plan.choice = RhiChoice::OpenGL;
-            plan.reason = wsiEval.reason;
-            plan.fallbackReason = wsiEval.reason;
+        const VulkanWsiEvaluation wsiEval =
+            probeVulkanWsi(app.platformName(), plan.explicitVulkan, &plan.probeVulkanInstance);
+        applyVulkanWsiEvaluationToPlan(plan, wsiEval);
+        if (plan.choice != RhiChoice::Vulkan) {
             qputenv("QSG_RHI_BACKEND", "opengl");
             configureOpenGlSurfaceFormat();
             qWarning().noquote()
                 << "[LumaCinema] Vulkan WSI validation rejected (" << plan.reason
                 << "); falling back cleanly to OpenGL RHI backend.";
-        } else {
-            plan.vkProbe.candidateInteropExtensions = wsiEval.candidateInteropExtensions;
-            plan.vkProbe.hardwareExternalMem = plan.vkProbe.hardwareExternalMem || wsiEval.hardwareExternalMem;
         }
     }
 
@@ -488,17 +385,20 @@ void configureMainWindowGraphics(QQuickWindow *win,
         }
         gfxCfg.setDeviceExtensions(exts);
         win->setGraphicsConfiguration(gfxCfg);
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (nativeVulkanContext && !nativeVulkanContext->prepareForWindow(win, exts)) {
-            const QString nativeErr = nativeVulkanContext->error();
+
+        auto fallbackToOpenGl = [&](const QString &reason) {
             win->destroy();
             win->setVulkanInstance(nullptr);
             win->setGraphicsDevice(QQuickGraphicsDevice());
+            rhiPlan.releaseProbeVulkanInstance();
+            rhiPlan.vkProbe.resetInstance();
+#if LUMA_HAS_NATIVE_PLACEBO
             nativeVulkanContext.reset();
             player.setNativeVideoVulkanContext(nullptr);
+#endif
             rhiPlan.choice = RhiChoice::OpenGL;
-            rhiPlan.reason = QStringLiteral("NativeVulkanContext::prepareForWindow failed: %1").arg(nativeErr);
-            rhiPlan.fallbackReason = rhiPlan.reason;
+            rhiPlan.reason = reason;
+            rhiPlan.fallbackReason = reason;
             qputenv("QSG_RHI_BACKEND", "opengl");
             configureOpenGlSurfaceFormat();
             QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
@@ -507,16 +407,68 @@ void configureMainWindowGraphics(QQuickWindow *win,
                 win->setFormat(QSurfaceFormat::defaultFormat());
             }
             qWarning().noquote()
-                << "[LumaCinema] Native Vulkan startup unavailable (" << nativeErr
+                << "[LumaCinema] Vulkan window graphics setup failed (" << reason
                 << "); falling back cleanly to OpenGL RHI backend.";
-        }
+        };
+
+#if LUMA_HAS_NATIVE_PLACEBO
+        if (nativeVulkanContext) {
+            // Preserve NativeVulkanContext::prepareForWindow() ownership of its Vulkan 1.3 instance/device.
+            rhiPlan.releaseProbeVulkanInstance();
+            if (!nativeVulkanContext->prepareForWindow(win, exts)) {
+                fallbackToOpenGl(
+                    QStringLiteral("NativeVulkanContext::prepareForWindow failed: %1")
+                        .arg(nativeVulkanContext->error()));
+            }
+        } else
 #else
         Q_UNUSED(nativeVulkanContext);
         Q_UNUSED(player);
 #endif
+        {
+            std::unique_ptr<QVulkanInstance> winVkInst = std::move(rhiPlan.probeVulkanInstance);
+            if (!winVkInst) {
+                winVkInst = std::make_unique<QVulkanInstance>();
+                winVkInst->setApiVersion(QVersionNumber(1, 1));
+                if (!winVkInst->create()) {
+                    const int errCode = static_cast<int>(winVkInst->errorCode());
+                    winVkInst.reset();
+                    fallbackToOpenGl(
+                        QStringLiteral("QVulkanInstance::create failed during device pinning (%1)").arg(errCode));
+                }
+            }
+            if (rhiPlan.choice == RhiChoice::Vulkan && winVkInst) {
+                const VkPhysicalDevice matchedPhysDev = findMatchingPhysicalDevice(
+                    winVkInst->vkInstance(),
+                    rhiPlan.vkProbe.selectedPhysicalDeviceIndex,
+                    rhiPlan.vkProbe.selectedVendorId,
+                    rhiPlan.vkProbe.selectedDeviceId,
+                    rhiPlan.vkProbe.selectedDeviceUuid);
+                if (matchedPhysDev == VK_NULL_HANDLE) {
+                    winVkInst->destroy();
+                    winVkInst.reset();
+                    fallbackToOpenGl(
+                        QStringLiteral("Failed to pin Qt Quick to verified Vulkan device (%1)")
+                            .arg(rhiPlan.vkProbe.selectedDeviceName.isEmpty()
+                                     ? QStringLiteral("unknown")
+                                     : rhiPlan.vkProbe.selectedDeviceName));
+                } else {
+                    auto *owner = new WindowVulkanInstanceOwner(std::move(winVkInst), win);
+                    win->setVulkanInstance(owner->instance());
+                    win->setGraphicsDevice(QQuickGraphicsDevice::fromPhysicalDevice(matchedPhysDev));
+                }
+            }
+        }
+
         if (rhiPlan.choice == RhiChoice::Vulkan) {
-            qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
-                              << exts.join(", ");
+            qInfo().noquote()
+                << "[LumaCinema] Qt Quick RHI backend: Vulkan; pinned device:"
+                << rhiPlan.vkProbe.selectedDeviceName
+                << QStringLiteral("(index=%1, vendor=0x%2, device=0x%3)")
+                       .arg(rhiPlan.vkProbe.selectedPhysicalDeviceIndex)
+                       .arg(rhiPlan.vkProbe.selectedVendorId, 4, 16, QLatin1Char('0'))
+                       .arg(rhiPlan.vkProbe.selectedDeviceId, 4, 16, QLatin1Char('0'))
+                << "; device extensions:" << exts.join(", ");
             QObject::connect(win, &QQuickWindow::sceneGraphInitialized, win, [win, &vulkan]() {
                 auto *ri = win->rendererInterface();
                 if (!ri) return;
