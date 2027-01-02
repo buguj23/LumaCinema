@@ -74,12 +74,13 @@ Item {
     property double watchSegmentStartMs: -1
     property int pausedClockTick: 0
     property string activeAspectGuide: "off"
+    property bool suppressNextPauseRipple: false
     readonly property bool midnightMode: !!(PipeWire && PipeWire.nightModeEnabled)
 
-    function captureScrapbookMoment() {
+    function captureScrapbookMoment(instant) {
         if (!Player.hasMedia || Player.isAudioOnly || Player.isLiveStream) return
         var subLine = Player.currentSubtitleText()
-        if (!Theme.reducedMotion) shutterFlashAnim.restart()
+        if (!instant && !Theme.reducedMotion) shutterFlashAnim.restart()
         Hub.captureScrapbookFrame(Player.currentPath, Player.mediaTitle, Player.position, subLine, "")
     }
 
@@ -940,8 +941,8 @@ Item {
             visible: opacity > 0.005
             SequentialAnimation {
                 id: shutterFlashAnim
-                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.34; duration: 45; easing.type: Easing.OutQuad }
-                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.0; duration: 165; easing.type: Easing.OutCubic }
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.34; duration: 45; easing.type: Theme.easeOut }
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.0; duration: Theme.durFeedback; easing.type: Theme.easeOut }
             }
         }
 
@@ -1224,8 +1225,8 @@ Item {
 
             ParallelAnimation {
                 id: rippleAnim
-                NumberAnimation { target: centerRipple; property: "scale"; from: 0.85; to: 1.14; duration: 260; easing.type: Easing.OutCubic }
-                NumberAnimation { target: centerRipple; property: "opacity"; from: 0.90; to: 0.0; duration: 260; easing.type: Easing.OutQuad }
+                NumberAnimation { target: centerRipple; property: "scale"; from: 0.85; to: 1.14; duration: Theme.durDrawerExit; easing.type: Theme.easeOut }
+                NumberAnimation { target: centerRipple; property: "opacity"; from: 0.90; to: 0.0; duration: Theme.durDrawerExit; easing.type: Theme.easeOut }
             }
 
             Connections {
@@ -1234,7 +1235,13 @@ Item {
                 function onPlaybackStateChanged() {
                     if (Player.hasMedia && Player.paused !== lastPaused) {
                         lastPaused = Player.paused
+                        if (playerRoot.suppressNextPauseRipple) {
+                            playerRoot.suppressNextPauseRipple = false
+                            return
+                        }
                         centerRipple.pulse(Player.paused)
+                    } else if (!Player.hasMedia) {
+                        playerRoot.suppressNextPauseRipple = false
                     }
                 }
             }
@@ -1256,21 +1263,27 @@ Item {
         }
 
         // Resume-From-xx:xx Floating Pill
-        Rectangle {
+        BentoMotion {
             id: resumeHintPill
             z: 28
-            visible: Player.hasMedia && Player.resumedFromSec > 5.0 && !Player.isLiveStream
+            active: Player.hasMedia && Player.resumedFromSec > 5.0 && !Player.isLiveStream
+            manageVisible: true
+            enterOffsetY: 8
             anchors.left: parent.left; anchors.bottom: parent.bottom
             anchors.leftMargin: 18; anchors.bottomMargin: playerRoot.bottomSafeMargin
-            height: 36; width: resRow.implicitWidth + 24; radius: 18
-            color: "#e612141a"; border.width: 1; border.color: "#44ffffff"
-            Row {
-                id: resRow
-                anchors.centerIn: parent; spacing: 10
-                Text { text: "已从 " + Theme.formatTime(Player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                IconButton {
-                    label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
-                    onClicked: { Player.seekAbsolute(0); Player.clearResumeHint() }
+            height: 36; width: resRow.implicitWidth + 24
+
+            Rectangle {
+                anchors.fill: parent; radius: 18
+                color: "#e612141a"; border.width: 1; border.color: "#44ffffff"
+                Row {
+                    id: resRow
+                    anchors.centerIn: parent; spacing: 10
+                    Text { text: "已从 " + Theme.formatTime(Player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    IconButton {
+                        label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
+                        onClicked: { Player.seekAbsolute(0); Player.clearResumeHint() }
+                    }
                 }
             }
         }

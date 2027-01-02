@@ -144,7 +144,7 @@ Item {
                 opacity: hdr.entered ? 1.0 : 0.0
                 transform: Translate {
                     y: hdr.entered ? 0 : 8
-                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutExpo } }
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized } }
                 }
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 260; easing.type: Easing.OutCubic } }
             }
@@ -161,7 +161,7 @@ Item {
                 opacity: hdr.entered ? 1.0 : 0.0
                 transform: Translate {
                     y: hdr.entered ? 0 : 6
-                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: 300; easing.type: Easing.OutExpo } }
+                    Behavior on y { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durRoute; easing.type: Theme.easeOutEmphasized } }
                 }
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutCubic } }
             }

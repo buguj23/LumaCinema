@@ -506,7 +506,7 @@ Item {
         NumberAnimation {
             target: forge; property: "spiralProgress"
             from: 0.0; to: 1.0; duration: 760
-            easing.type: Easing.OutExpo
+            easing.type: Theme.easeOutEmphasized
         }
         ScriptAction {
             script: {
@@ -539,7 +539,7 @@ Item {
 
     SequentialAnimation {
         id: recoilAnim
-        NumberAnimation { target: forge; property: "ticketRecoilY"; to: 2.5; duration: 38; easing.type: Easing.OutQuad }
+        NumberAnimation { target: forge; property: "ticketRecoilY"; to: 2.5; duration: 38; easing.type: Theme.easeOut }
         NumberAnimation { target: forge; property: "ticketRecoilY"; to: 0.0; duration: 90; easing.type: Easing.OutCubic }
     }
 
@@ -577,7 +577,7 @@ Item {
     SequentialAnimation {
         id: framePressAnim
         // 1. Descend Brass Film-Gate onto ticket
-        NumberAnimation { target: forge; property: "filmGateProgress"; from: 0.0; to: 1.0; duration: 240; easing.type: Easing.OutExpo }
+        NumberAnimation { target: forge; property: "filmGateProgress"; from: 0.0; to: 1.0; duration: Theme.durDrawerExit; easing.type: Theme.easeOutEmphasized }
         // 2. Exposure flash + physical stamp impact + imprint frame!
         ScriptAction {
             script: {
@@ -586,12 +586,12 @@ Item {
             }
         }
         ParallelAnimation {
-            NumberAnimation { target: forge; property: "ticketRecoilScale"; from: 1.0; to: 0.962; duration: 85; easing.type: Easing.OutQuad }
-            NumberAnimation { target: forge; property: "photoFlashAmt"; from: 1.0; to: 0.0; duration: 360; easing.type: Easing.OutCubic }
+            NumberAnimation { target: forge; property: "ticketRecoilScale"; from: 1.0; to: 0.962; duration: Theme.durRelease; easing.type: Theme.easeOut }
+            NumberAnimation { target: forge; property: "photoFlashAmt"; from: 1.0; to: 0.0; duration: Theme.durSheet; easing.type: Theme.easeOut }
         }
         // 3. Rebound & retract Film-Gate cleanly
         ParallelAnimation {
-            NumberAnimation { target: forge; property: "ticketRecoilScale"; to: 1.0; duration: 220; easing.type: Easing.OutBack }
+            NumberAnimation { target: forge; property: "ticketRecoilScale"; to: 1.0; duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized }
             NumberAnimation { target: forge; property: "filmGateProgress"; to: 0.0; duration: 260; easing.type: Easing.InOutCubic }
         }
         ScriptAction {
@@ -610,7 +610,7 @@ Item {
         ParallelAnimation {
             NumberAnimation { target: forge; property: "rollerProgress"; from: 0.01; to: 0.99; duration: 540; easing.type: Easing.OutCubic }
             SequentialAnimation {
-                NumberAnimation { target: forge; property: "ticketRecoilScale"; to: 0.988; duration: 180; easing.type: Easing.OutQuad }
+                NumberAnimation { target: forge; property: "ticketRecoilScale"; to: 0.988; duration: Theme.durFeedback; easing.type: Theme.easeOut }
                 NumberAnimation { target: forge; property: "ticketRecoilScale"; to: 1.0; duration: 360; easing.type: Easing.OutCubic }
             }
         }
@@ -852,7 +852,11 @@ Item {
                 cellWidth: 196
                 cellHeight: 146
                 boundsBehavior: Flickable.StopAtBounds
-                model: Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
+                model: (forge.open && forge.stage === "pick_film")
+                       ? ((Hub.libraryModel && Hub.libraryModel.count > 0)
+                          ? Hub.libraryModel.displayItems(0, 120)
+                          : Hub.allLibraryItems)
+                       : []
 
                 delegate: Item {
                     id: pickCell
@@ -949,7 +953,7 @@ Item {
         property real smoothRestY: targetRestY
         Behavior on smoothRestY {
             enabled: !Theme.reducedMotion
-            NumberAnimation { duration: 420; easing.type: Easing.OutExpo }
+            NumberAnimation { duration: Theme.durSheet; easing.type: Theme.easeOutEmphasized }
         }
 
         // =====================================================================
@@ -1307,7 +1311,7 @@ Item {
                                     y: glyphItem.landed ? 0 : -28
                                     Behavior on y {
                                         enabled: !Theme.reducedMotion
-                                        NumberAnimation { duration: 210; easing.type: Easing.OutBack; easing.overshoot: 1.1 }
+                                        NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized }
                                     }
                                 }
                                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 120 } }
@@ -1400,7 +1404,7 @@ Item {
                     opacity: forge.sealStamped ? 0.96 : 0.0
                     scale: forge.sealStamped ? 1.0 : 1.85
                     Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 150; easing.type: Easing.OutCubic } }
-                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 210; easing.type: Easing.OutBack } }
+                    Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
                     Text {
                         anchors.centerIn: parent
                         text: "ARCHIVED · 封缄"
@@ -1740,7 +1744,7 @@ Item {
                                 property real flipAngle: flipped ? 0.0 : 180.0
                                 Behavior on flipAngle {
                                     enabled: !Theme.reducedMotion
-                                    NumberAnimation { duration: 360; easing.type: Easing.OutBack; easing.overshoot: 0.7 }
+                                    NumberAnimation { duration: Theme.durSheet; easing.type: Theme.easeOutEmphasized }
                                 }
 
                                 transform: [

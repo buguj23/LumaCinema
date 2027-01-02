@@ -29,7 +29,13 @@ Window {
     property bool nativeWindowFrame: false
     property bool isFullscreen: win.visibility === Window.FullScreen
     readonly property bool backgroundIdle: !win.visible || win.visibility === Window.Minimized || !win.active
-    onBackgroundIdleChanged: Hub.setBackgroundIdle(backgroundIdle)
+    onBackgroundIdleChanged: {
+        if (backgroundIdle) lastHistoryRefreshMs = 0
+        Hub.setBackgroundIdle(backgroundIdle)
+        if (!backgroundIdle && Hub.connected) {
+            syncRouteData(currentRoute)
+        }
+    }
     readonly property bool framelessRounded: !win.nativeWindowFrame && !win.isFullscreen && win.visibility !== Window.Maximized
     readonly property real windowCornerRadius: win.framelessRounded ? 12 : 0
 
@@ -40,6 +46,11 @@ Window {
     property bool libraryWarmed: currentRoute === "library"
     property bool playerWarmed: false
     property bool playerSearchOpen: false
+    property bool playerSearchOverlayMounted: false
+
+    onPlayerSearchOpenChanged: {
+        if (playerSearchOpen) playerSearchOverlayMounted = true
+    }
 
     // Bounded LRU warm cache (max 2 secondary routes) + persistent state snapshot for HistoryView
     property var warmSecondaryRoutes: []
@@ -53,13 +64,20 @@ Window {
                 && route !== "servers" && route !== "iptv" && route !== "settings") {
             return
         }
+        let prev = warmSecondaryRoutes
         let next = [route]
-        for (let i = 0; i < warmSecondaryRoutes.length; ++i) {
-            if (warmSecondaryRoutes[i] !== route && next.length < 2) {
-                next.push(warmSecondaryRoutes[i])
+        for (let i = 0; i < prev.length; ++i) {
+            if (prev[i] !== route && next.length < 2) {
+                next.push(prev[i])
             }
         }
         warmSecondaryRoutes = next
+        for (let j = 0; j < prev.length; ++j) {
+            if (next.indexOf(prev[j]) < 0) {
+                if (prev[j] === "history") lastHistoryRefreshMs = 0
+                Hub.evictRouteCache(prev[j])
+            }
+        }
     }
 
     function isRouteWarm(route) {
@@ -88,6 +106,7 @@ Window {
             const qSync = Hub.historyQuery === savedHistorySearchFilter.trim()
                      && Hub.historyStatusFilter === savedHistoryStatusFilter
             const fresh = lastHistoryRefreshMs > 0 && (nowMs - lastHistoryRefreshMs) < 5000 && qSync
+                       && Hub.historyItems && Hub.historyItems.length > 0
             if (!fresh) {
                 lastHistoryRefreshMs = nowMs
                 Hub.refreshHistory(savedHistorySearchFilter, savedHistoryStatusFilter)
@@ -141,12 +160,13 @@ Window {
     }
 
     function openPlayerSearchOverlay() {
+        win.playerSearchOverlayMounted = true
         win.playerSearchOpen = true
         if (playerSearchItem) playerSearchItem.focusSearchInput()
     }
 
     function closePlayerSearchOverlay() {
-        if (!win.playerSearchOpen && !playerSearchOverlayLoader.active) return
+        if (!win.playerSearchOpen) return
         if (playerSearchItem) playerSearchItem.prepareClose()
         win.playerSearchOpen = false
         Hub.clearSearchResults()
@@ -540,8 +560,9 @@ Window {
             }
             if (route.indexOf("tickets:forge") === 0) {
                 let sub = route.split(":")[2] || ""
-                let lib = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
-                let first = (lib && lib.length > 0) ? lib[0] : null
+                let first = (Hub.libraryModel && Hub.libraryModel.count > 0)
+                            ? Hub.libraryModel.itemAt(0)
+                            : ((Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems[0] : null)
                 let fp = first ? (first.path || "") : (Player.currentPath || "")
                 let ft = first ? (first.title || "未命名影片") : (Player.mediaTitle || "未命名影片")
                 win.openTicketForge(fp, ft, "1080P · HEVC 10-bit · FLAC 24-bit", 0, 120.0, "")
@@ -605,10 +626,12 @@ Window {
                     let lv = figmaLibLoader.item
                     if (!lv) return
                     if (route === "detail") {
-                        let list = Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
-                        if (list && list.length > 0) {
+                        let firstDetail = (Hub.libraryModel && Hub.libraryModel.count > 0)
+                                          ? Hub.libraryModel.itemAt(0)
+                                          : ((Hub.allLibraryItems && Hub.allLibraryItems.length > 0) ? Hub.allLibraryItems[0] : null)
+                        if (firstDetail && firstDetail.path) {
                             lv.detailWarmed = true
-                            lv.selectedDetail = list[0]
+                            lv.selectedDetail = firstDetail
                         }
                     } else {
                         lv.openFilmStoryboardStage(0, 0)
@@ -683,8 +706,8 @@ Window {
     Shortcut { sequence: "Shift+I";     enabled: win.currentRoute === "player" && !win.isEditingText && !win.anyModalOpen; onActivated: if (playerItem) playerItem.showStatsOverlay = !playerItem.showStatsOverlay }
     Shortcut { sequence: "PgUp";        enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playPrevInQueue(); else Player.prevChapter() } }
     Shortcut { sequence: "PgDown";      enabled: win.playerShortcutsReady; onActivated: { if (Player.isLiveStream) Player.playNextInQueue(); else Player.nextChapter() } }
-    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady && !win.focusOnInteractiveButton; onActivated: { Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
-    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "Space";       enabled: win.playerShortcutsReady && !win.focusOnInteractiveButton; onActivated: { if (playerItem && Player.hasMedia) playerItem.suppressNextPauseRipple = true; Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
+    Shortcut { sequence: "K";           enabled: win.playerShortcutsReady; onActivated: { if (playerItem && Player.hasMedia) playerItem.suppressNextPauseRipple = true; Player.togglePause(); if (playerItem) playerItem.pokeChrome() } }
     Shortcut { sequence: "J";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); if (playerItem) { playerItem.showSeekHud(-Player.seekStepSec); playerItem.pokeChrome() } } }
     Shortcut { sequence: "L";           enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(Player.seekStepSec); if (playerItem) { playerItem.showSeekHud(Player.seekStepSec); playerItem.pokeChrome() } } }
     Shortcut { sequence: "Left";        enabled: win.playerShortcutsReady; onActivated: { Player.seekRelative(-Player.seekStepSec); if (playerItem) { playerItem.showSeekHud(-Player.seekStepSec); playerItem.pokeChrome() } } }
@@ -708,7 +731,7 @@ Window {
     Shortcut { sequence: "Alt+L";       enabled: win.playerShortcutsReady; onActivated: { Player.clearAbLoop(); if (playerItem) playerItem.pokeChrome() } }
     Shortcut { sequence: "Alt+T";       enabled: win.playerShortcutsReady; onActivated: { win.alwaysOnTop = !win.alwaysOnTop; Player.showOsd(win.alwaysOnTop ? "窗口已置顶 (Alt+T)" : "已取消窗口置顶") } }
     Shortcut { sequence: "G";           enabled: win.playerShortcutsReady; onActivated: { Player.setHdrAnalysisMode((Player.hdrAnalysisMode + 1) % 4); if (playerItem) playerItem.pokeChrome() } }
-    Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: if (playerItem) playerItem.captureScrapbookMoment() }
+    Shortcut { sequence: "Shift+G";     enabled: win.playerShortcutsReady; onActivated: if (playerItem) playerItem.captureScrapbookMoment(true) }
     Shortcut { sequence: "Shift+N";     enabled: win.playerShortcutsReady; onActivated: {
         var next = !PipeWire.nightModeEnabled
         PipeWire.nightModeEnabled = next
@@ -805,8 +828,8 @@ Window {
             opacity: win.currentRoute === "player" ? 1.0 : 0.0
             visible: opacity > 0.01
             scale: win.currentRoute === "player" ? 1.0 : (Theme.reducedMotion ? 1.0 : 0.985)
-            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 280; easing.type: Easing.OutQuint } }
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 340; easing.type: Easing.OutExpo } }
+            Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized } }
+            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durRoute; easing.type: Theme.easeOutEmphasized } }
             enabled: win.currentRoute === "player"
             sourceComponent: PlayerView {
                 foreground: win.currentRoute === "player"
@@ -908,8 +931,8 @@ Window {
 
                 ParallelAnimation {
                     id: routeEnterAnim
-                    NumberAnimation { target: routeStage; property: "opacity"; from: 0.0; to: 1.0; duration: 250; easing.type: Easing.OutCubic }
-                    NumberAnimation { target: routeSlideTx; property: "y"; from: 14; to: 0; duration: 340; easing.type: Easing.OutExpo }
+                    NumberAnimation { target: routeStage; property: "opacity"; from: 0.0; to: 1.0; duration: Theme.durDrawerExit; easing.type: Theme.easeOut }
+                    NumberAnimation { target: routeSlideTx; property: "y"; from: 14; to: 0; duration: Theme.durRoute; easing.type: Theme.easeOutEmphasized }
                 }
 
                 Connections {
@@ -1481,11 +1504,23 @@ Window {
         id: playerSearchOverlayLoader
         anchors.fill: parent
         z: 55
-        active: win.playerSearchOpen
+        active: win.playerSearchOpen || win.playerSearchOverlayMounted
         visible: active
-        sourceComponent: Item {
+        sourceComponent: BentoMotion {
             id: playerSearchOverlay
             anchors.fill: parent
+            active: win.playerSearchOpen
+            animateOnMount: true
+            manageVisible: true
+            enterOffsetY: -8
+
+            onVisibleChanged: {
+                if (!visible && !win.playerSearchOpen) {
+                    Qt.callLater(function() {
+                        if (!win.playerSearchOpen) win.playerSearchOverlayMounted = false
+                    })
+                }
+            }
 
             function focusSearchInput() {
                 playerSearchDropdown.instantOpen = true
@@ -1509,6 +1544,7 @@ Window {
             // Click outside to dismiss without touching playback state
             MouseArea {
                 anchors.fill: parent
+                enabled: win.playerSearchOpen
                 onClicked: win.closePlayerSearchOverlay()
             }
 

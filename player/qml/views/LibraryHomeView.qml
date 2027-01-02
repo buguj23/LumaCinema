@@ -669,13 +669,20 @@ Item {
             }
             SequentialAnimation {
                 id: enterSeq
-                PauseAnimation { duration: Math.min(cw.index, 16) * 34 }
+                PauseAnimation { duration: Theme.staggerDelay(cw.index) }
                 ScriptAction { script: unc.play() }
             }
             Connections {
                 target: libView
                 function onEntranceEpochChanged() {
-                    if (libView.bodyRevealed) enterSeq.restart()
+                    if (libView.bodyRevealed) {
+                        if (Theme.reducedMotion) {
+                            enterSeq.stop()
+                            unc.play()
+                        } else {
+                            enterSeq.restart()
+                        }
+                    }
                 }
             }
         }

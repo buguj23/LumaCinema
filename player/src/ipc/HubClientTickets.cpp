@@ -344,7 +344,8 @@ void HubClient::fetchDialogueCues(const QString &mediaPath, int limit) {
                                                 ? res.value(QStringLiteral("cues")).toList()
                                                 : QVariantList{};
                      emit activeDialogueCuesChanged();
-                 });
+                 },
+                 [this, seq]() { return !m_dialogueCuesRequest.isCurrent(seq); });
 }
 
 void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
@@ -377,18 +378,6 @@ void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
                 return changed;
             };
 
-            bool libMutated = false;
-            const auto libIt = m_libraryPathIndex.constFind(cleanPath);
-            if (libIt != m_libraryPathIndex.constEnd()) {
-                const int idx = libIt.value();
-                if (idx >= 0 && idx < m_libraryItems.size()) {
-                    QVariantMap item = m_libraryItems[idx].toMap();
-                    if (applyMediaArtwork(item)) {
-                        m_libraryItems[idx] = item;
-                        libMutated = true;
-                    }
-                }
-            }
             int modelUpdated = 0;
             if (m_libraryModel && (!stillPath.isEmpty() || !accentColor.isEmpty())) {
                 QVariantMap patch;
@@ -402,19 +391,35 @@ void HubClient::captureStillAsCover(const QString &path, double timestampSec) {
                 }
                 modelUpdated = m_libraryModel->patchArtworkBatch(QVariantList{patch});
             }
-            if (libMutated || modelUpdated > 0) {
+            if (modelUpdated > 0) {
+                bumpLibraryRevision();
                 emit libraryChanged();
             }
 
             bool allMutated = false;
-            for (int i = 0; i < m_allLibraryItems.size(); ++i) {
-                QVariantMap item = m_allLibraryItems[i].toMap();
-                if (item.value(QStringLiteral("path")).toString() == cleanPath && applyMediaArtwork(item)) {
-                    m_allLibraryItems[i] = item;
-                    allMutated = true;
+            const auto catIt = m_catalogPathIndex.constFind(cleanPath);
+            if (catIt != m_catalogPathIndex.constEnd()) {
+                const int idx = catIt.value();
+                if (idx >= 0 && idx < m_catalogProjection.size()) {
+                    CompactCatalogItem &entry = m_catalogProjection[idx];
+                    if (!stillPath.isEmpty()) {
+                        if (entry.posterPath != stillPath) {
+                            entry.posterPath = stillPath;
+                            allMutated = true;
+                        }
+                        if (entry.backdropPath != stillPath) {
+                            entry.backdropPath = stillPath;
+                            allMutated = true;
+                        }
+                    }
+                    if (!accentColor.isEmpty() && entry.accentColor != accentColor) {
+                        entry.accentColor = accentColor;
+                        allMutated = true;
+                    }
                 }
             }
             if (allMutated) {
+                bumpLibraryRevision();
                 emit allLibraryChanged();
             }
 
@@ -496,7 +501,7 @@ void HubClient::refreshTickets() {
             m_tickets = res.value(QStringLiteral("tickets")).toList();
             emit ticketsChanged();
         }
-    });
+    }, [this, seq]() { return !m_ticketsRequest.isCurrent(seq); });
 }
 
 
