@@ -730,21 +730,25 @@ impl LibraryDb {
         let orphan = if affected > 0
             && let Some(sp) = still
         {
-            let refs_tickets: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM tickets WHERE still_path = ?1",
+            let has_ticket_ref = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM tickets WHERE still_path = ?1 AND still_path != '')",
+                params![&sp],
+                |r| r.get::<_, i64>(0),
+            )? != 0;
+            let has_poster_ref = !has_ticket_ref
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_items WHERE poster_path = ?1 AND poster_path != '')",
                     params![&sp],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            let refs_media: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*) FROM media_items WHERE poster_path = ?1 OR backdrop_path = ?1",
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+            let has_backdrop_ref = !has_ticket_ref
+                && !has_poster_ref
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM media_items WHERE backdrop_path = ?1 AND backdrop_path != '')",
                     params![&sp],
-                    |r| r.get(0),
-                )
-                .unwrap_or(0);
-            if refs_tickets == 0 && refs_media == 0 {
+                    |r| r.get::<_, i64>(0),
+                )? != 0;
+            if !has_ticket_ref && !has_poster_ref && !has_backdrop_ref {
                 Some(sp)
             } else {
                 None
