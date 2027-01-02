@@ -700,19 +700,32 @@ int runSelfTestMode(QGuiApplication &app,
         const bool requiresVideoFrame =
             (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"))
             && !cli.firstMedia.isEmpty();
+        const bool missingHdrMetadata =
+            (cli.selfTestProfile == QLatin1String("hdr") && player.hdrFormatTag().trimmed().isEmpty());
         if (forcedExitCode < 0 && requiresVideoFrame && player.lastError().isEmpty()
-            && player.decodedFrameCount() == 0 && !*deferredForFirstFrame) {
+            && (player.decodedFrameCount() == 0 || missingHdrMetadata) && !*deferredForFirstFrame) {
             *deferredForFirstFrame = true;
             auto resumed = std::make_shared<bool>(false);
-            auto conn = std::make_shared<QMetaObject::Connection>();
-            auto resume = [finishSelfTestFn, forcedExitCode, conn, resumed]() {
+            auto connFrame = std::make_shared<QMetaObject::Connection>();
+            auto connInfo = std::make_shared<QMetaObject::Connection>();
+            auto tryResume = [&player, cli, finishSelfTestFn, forcedExitCode, connFrame, connInfo, resumed](bool force) {
                 if (*resumed) return;
+                const bool haveFrame = player.decodedFrameCount() > 0;
+                const bool haveHdr = (cli.selfTestProfile != QLatin1String("hdr"))
+                    || !player.hdrFormatTag().trimmed().isEmpty();
+                if (!force && (!haveFrame || !haveHdr)) return;
                 *resumed = true;
-                QObject::disconnect(*conn);
+                QObject::disconnect(*connFrame);
+                QObject::disconnect(*connInfo);
                 (*finishSelfTestFn)(forcedExitCode);
             };
-            *conn = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, resume);
-            QTimer::singleShot(3000, &app, resume);
+            *connFrame = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, [tryResume]() {
+                tryResume(false);
+            });
+            *connInfo = QObject::connect(&player, &MpvPlayerController::mediaInfoChanged, &app, [tryResume]() {
+                tryResume(false);
+            });
+            QTimer::singleShot(3000, &app, [tryResume]() { tryResume(true); });
             return;
         }
         if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {

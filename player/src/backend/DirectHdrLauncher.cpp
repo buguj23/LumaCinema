@@ -450,16 +450,14 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     m_ipcConnectedOnce = false;
     m_paused = false;
     m_activeVideoOutput.clear();
-    m_estimatedFrameNumber = 0;
-    m_droppedFrames = 0;
+    resetTelemetryState();
     m_proc = new QProcess(this);
     m_proc->setProcessChannelMode(QProcess::SeparateChannels);
 
     connect(m_proc, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus exitStatus) {
         m_ipc->disconnectSocket(true);
         m_activeVideoOutput.clear();
-        m_estimatedFrameNumber = 0;
-        m_droppedFrames = 0;
+        resetTelemetryState();
         if (m_subsurfaceHost) {
             m_subsurfaceHost->teardown();
         }
@@ -513,8 +511,7 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
             clearMpvProbeCache();
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetTelemetryState();
             if (m_subsurfaceHost) {
                 m_subsurfaceHost->teardown();
             }
@@ -585,6 +582,14 @@ bool DirectHdrLauncher::finishLaunchWithMpv(uint64_t gen,
     return true;
 }
 
+void DirectHdrLauncher::resetTelemetryState() {
+    m_estimatedFrameNumber = 0;
+    m_droppedFrames = 0;
+    m_containerFps = 0.0;
+    m_videoWidth = 0;
+    m_videoHeight = 0;
+}
+
 void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &propertyName, const QJsonValue &data) {
     if (!m_active) return;
 
@@ -596,6 +601,13 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         if (data.isDouble()) {
             const double posVal = data.toDouble(-1.0);
             if (posVal >= 0.0) {
+                if (m_videoWidth > 0 && m_videoHeight > 0) {
+                    const double fps = m_containerFps > 0.1 ? m_containerFps : 24.0;
+                    const uint64_t est = static_cast<uint64_t>(std::floor(posVal * fps)) + 1ULL;
+                    if (est > m_estimatedFrameNumber) {
+                        m_estimatedFrameNumber = est;
+                    }
+                }
                 const bool moved = (m_lastSyncedPos < 0.0) || (std::abs(posVal - m_lastSyncedPos) >= 0.05);
                 if (!m_paused || moved) {
                     m_lastSyncedPos = posVal;
@@ -647,10 +659,26 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         if (data.isString()) telemetry[QStringLiteral("videoCodec")] = data.toString();
         break;
     case 14:
-        if (data.isDouble()) telemetry[QStringLiteral("width")] = data.toInt();
+        if (data.isDouble()) {
+            m_videoWidth = data.toInt();
+            telemetry[QStringLiteral("width")] = m_videoWidth;
+            if (m_videoWidth > 0 && m_videoHeight > 0 && m_lastSyncedPos >= 0.0) {
+                const double fps = m_containerFps > 0.1 ? m_containerFps : 24.0;
+                const uint64_t est = static_cast<uint64_t>(std::floor(m_lastSyncedPos * fps)) + 1ULL;
+                if (est > m_estimatedFrameNumber) m_estimatedFrameNumber = est;
+            }
+        }
         break;
     case 15:
-        if (data.isDouble()) telemetry[QStringLiteral("height")] = data.toInt();
+        if (data.isDouble()) {
+            m_videoHeight = data.toInt();
+            telemetry[QStringLiteral("height")] = m_videoHeight;
+            if (m_videoWidth > 0 && m_videoHeight > 0 && m_lastSyncedPos >= 0.0) {
+                const double fps = m_containerFps > 0.1 ? m_containerFps : 24.0;
+                const uint64_t est = static_cast<uint64_t>(std::floor(m_lastSyncedPos * fps)) + 1ULL;
+                if (est > m_estimatedFrameNumber) m_estimatedFrameNumber = est;
+            }
+        }
         break;
     case 16:
         if (data.isString()) telemetry[QStringLiteral("gamma")] = data.toString();
@@ -665,7 +693,11 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         if (data.isString()) telemetry[QStringLiteral("pixelFormat")] = data.toString();
         break;
     case 20:
-        if (data.isDouble()) telemetry[QStringLiteral("fps")] = data.toDouble();
+        if (data.isDouble()) {
+            const double fps = data.toDouble();
+            if (fps > 0.1) m_containerFps = fps;
+            telemetry[QStringLiteral("fps")] = fps;
+        }
         break;
     case 21:
         if (data.isDouble()) telemetry[QStringLiteral("videoBitrateKbps")] = data.toDouble() / 1000.0;
@@ -679,7 +711,15 @@ void DirectHdrLauncher::handleIpcPropertyChanged(int propertyId, const QString &
         break;
     case 24:
         if (data.isDouble()) {
-            m_estimatedFrameNumber = static_cast<uint64_t>(std::max<qint64>(0, data.toInteger()));
+            const qint64 raw = data.toInteger(-1);
+            if (raw >= 0) {
+                // mpv's estimated-frame-number is 0-indexed (0 = first decoded frame) and is not
+                // re-emitted via observe_property on subsequent frames; keep monotonic count >= raw + 1.
+                const uint64_t count = static_cast<uint64_t>(raw) + 1ULL;
+                if (count > m_estimatedFrameNumber) {
+                    m_estimatedFrameNumber = count;
+                }
+            }
         }
         break;
     case 25:
@@ -750,8 +790,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             }
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetTelemetryState();
             m_proc->disconnect(this);
             m_proc->terminate();
             const qint64 remainingTerminateMs = std::max<qint64>(1, kSyncTerminateBudgetMs - deadline.elapsed());
@@ -768,8 +807,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
             }
             m_ipc->disconnectSocket(true);
             m_activeVideoOutput.clear();
-            m_estimatedFrameNumber = 0;
-            m_droppedFrames = 0;
+            resetTelemetryState();
             QProcess *proc = m_proc;
             m_proc->disconnect(this);
             m_proc = nullptr;
@@ -793,8 +831,7 @@ void DirectHdrLauncher::stop(bool waitSynchronously) {
     } else {
         if (m_ipc) m_ipc->disconnectSocket(true);
         m_activeVideoOutput.clear();
-        m_estimatedFrameNumber = 0;
-        m_droppedFrames = 0;
+        resetTelemetryState();
         cleanupTempFiles();
     }
 
