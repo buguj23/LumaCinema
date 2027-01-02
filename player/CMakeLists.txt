@@ -38,107 +38,12 @@ pkg_check_modules(X11_RANDR QUIET IMPORTED_TARGET x11 xrandr)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 pkg_check_modules(WAYLAND_SERVER QUIET IMPORTED_TARGET wayland-server)
 find_program(WAYLAND_SCANNER_EXECUTABLE wayland-scanner)
-option(ENABLE_NATIVE_PLACEBO_ENGINE "Build the frozen Route A opt-in legacy FFmpeg/libplacebo experimental engine when dependencies exist" OFF)
-option(LUMA_REQUIRE_NATIVE_PLACEBO_ENGINE "Fail configuration when experimental native dependencies are missing" OFF)
-set(LUMA_HAS_NATIVE_PLACEBO 0)
-if(ENABLE_NATIVE_PLACEBO_ENGINE)
-    pkg_check_modules(NATIVE_PLACEBO QUIET IMPORTED_TARGET libplacebo>=6.338.2)
-    pkg_check_modules(NATIVE_FFMPEG QUIET IMPORTED_TARGET libavcodec>=60 libavformat>=60 libavutil>=58 libswresample>=4)
-    pkg_check_modules(NATIVE_ASS QUIET IMPORTED_TARGET libass>=0.17)
-    if(NATIVE_PLACEBO_FOUND AND NATIVE_FFMPEG_FOUND AND NATIVE_ASS_FOUND)
-        set(LUMA_HAS_NATIVE_PLACEBO 1)
-        enable_language(C)
-        add_library(luma-placebo-libav SHARED src/video/native/NativeLibav.c)
-        set_target_properties(luma-placebo-libav PROPERTIES
-            OUTPUT_NAME luma-placebo-libav
-            VERSION 1.0.0
-            SOVERSION 1
-        )
-        set_property(TARGET luma-placebo-libav APPEND PROPERTY INSTALL_RPATH
-            "$ORIGIN/..")
-        target_link_libraries(luma-placebo-libav PRIVATE PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG)
-        target_link_options(luma-placebo-libav PRIVATE
-            "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/src/video/native/NativeLibav.map")
-        set_property(TARGET luma-placebo-libav APPEND PROPERTY LINK_DEPENDS
-            "${CMAKE_CURRENT_SOURCE_DIR}/src/video/native/NativeLibav.map")
-        add_library(luma-native-video STATIC
-            src/video/native/NativeMediaDecoder.hpp
-            src/video/native/NativeMediaDecoder.cpp
-            src/video/native/NativePlaybackBuffers.hpp
-            src/video/native/NativeAudioOutput.hpp
-            src/video/native/NativeAudioOutput.cpp
-            src/video/native/NativeVideoEngine.hpp
-            src/video/native/NativeVideoEngine.cpp
-            src/video/native/NativeVulkanContext.hpp
-            src/video/native/NativeVulkanContext.cpp
-            src/video/native/NativePlaceboRenderer.hpp
-            src/video/native/NativePlaceboRenderer.cpp
-            src/video/native/NativeVulkanRing.hpp
-            src/video/native/NativeVulkanRing.cpp
-        )
-        set_target_properties(luma-native-video PROPERTIES AUTOMOC ON)
-        target_include_directories(luma-native-video PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-        target_link_libraries(luma-native-video PUBLIC luma-placebo-libav)
-        target_link_libraries(luma-native-video PUBLIC Qt6::Core Qt6::Gui Qt6::Quick Qt6::OpenGL Qt6::Multimedia
-            Vulkan::Vulkan luma-vulkan-lifecycle PkgConfig::NATIVE_PLACEBO PkgConfig::NATIVE_FFMPEG PkgConfig::NATIVE_ASS PkgConfig::PIPEWIRE)
-        if(BUILD_TESTING)
-            add_executable(luma_native_engine_tests tests/native_engine_tests.cpp)
-            target_link_libraries(luma_native_engine_tests PRIVATE luma-native-video Qt6::Network)
-            add_test(NAME luma_native_engine_tests COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/run_pipewire_test.py --output ${CMAKE_BINARY_DIR}/native-engine-evidence
-                --timeout 100 -- $<TARGET_FILE:luma_native_engine_tests>)
-            set_tests_properties(luma_native_engine_tests PROPERTIES TIMEOUT 120)
-            add_test(NAME luma_native_controller_fallback COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/run_pipewire_test.py --output ${CMAKE_BINARY_DIR}/native-controller-fallback-evidence
-                --timeout 120 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/native_controller_fallback.py
-                --player $<TARGET_FILE:luma-cinema>)
-            set_tests_properties(luma_native_controller_fallback PROPERTIES TIMEOUT 140)
-            add_executable(luma_native_audio_integration tests/native_audio_integration.cpp)
-            target_link_libraries(luma_native_audio_integration PRIVATE luma-native-video)
-            add_test(NAME luma_native_audio_integration COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/test_native_audio.py --driver $<TARGET_FILE:luma_native_audio_integration>
-                --output ${CMAKE_BINARY_DIR}/native-audio-evidence)
-            set_tests_properties(luma_native_audio_integration PROPERTIES TIMEOUT 90)
-            add_executable(luma_native_buffer_tests tests/native_buffer_tests.cpp)
-            target_link_libraries(luma_native_buffer_tests PRIVATE luma-native-video)
-            add_test(NAME luma_native_buffer_tests COMMAND luma_native_buffer_tests)
-            set_tests_properties(luma_native_buffer_tests PROPERTIES TIMEOUT 30)
-            add_executable(luma_native_decoder_tests tests/native_decoder_tests.cpp)
-            target_link_libraries(luma_native_decoder_tests PRIVATE luma-native-video)
-            add_test(NAME luma_native_decoder_tests COMMAND luma_native_decoder_tests)
-            set_tests_properties(luma_native_decoder_tests PROPERTIES TIMEOUT 60)
-            find_program(LUMA_XVFB_EXECUTABLE Xvfb REQUIRED)
-            add_executable(luma_native_render_tests tests/native_render_tests.cpp)
-            target_link_libraries(luma_native_render_tests PRIVATE luma-native-video)
-            add_test(NAME luma_native_render_tests COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
-                --timeout 80 -- $<TARGET_FILE:luma_native_render_tests>)
-            set_tests_properties(luma_native_render_tests PROPERTIES TIMEOUT 90
-                ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb")
-            add_test(NAME luma_native_color_controls COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
-                --timeout 140 -- ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tests/native_color_controls.py
-                --player $<TARGET_FILE:luma-cinema> --output ${CMAKE_BINARY_DIR}/native-color-evidence)
-            set_tests_properties(luma_native_color_controls PROPERTIES TIMEOUT 160)
-        endif()
-        message(STATUS "Native FFmpeg/libplacebo dependencies found; runtime experiment remains default off")
-    else()
-        message(STATUS "Native FFmpeg/libplacebo dependencies unavailable; retaining mpv with explicit diagnostics")
-    endif()
-endif()
-if(LUMA_REQUIRE_NATIVE_PLACEBO_ENGINE AND NOT LUMA_HAS_NATIVE_PLACEBO)
-    message(FATAL_ERROR "Native engine verification requires -DENABLE_NATIVE_PLACEBO_ENGINE=ON and FFmpeg >=6, libplacebo >=6.338.2 and libass >=0.17")
-endif()
 
 option(ENABLE_SANITIZERS "Enable AddressSanitizer + UndefinedBehaviorSanitizer" OFF)
 set(LUMA_SANITIZER_FLAGS "")
 if(ENABLE_SANITIZERS)
     set(LUMA_SANITIZER_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
     message(STATUS "LumaCinema sanitizers enabled: ASan + UBSan")
-endif()
-if(TARGET luma-native-video AND ENABLE_SANITIZERS)
-    target_compile_options(luma-native-video PUBLIC ${LUMA_SANITIZER_FLAGS})
-    target_link_options(luma-native-video PUBLIC ${LUMA_SANITIZER_FLAGS})
 endif()
 if(ENABLE_SANITIZERS)
     target_compile_options(luma-vulkan-lifecycle PUBLIC ${LUMA_SANITIZER_FLAGS})
@@ -324,8 +229,12 @@ add_library(luma-core STATIC
     src/sync/AvSyncArbiter.cpp
     src/sync/CacheBudgetPolicy.hpp
     src/sync/CacheBudgetPolicy.cpp
+    src/core/HomeLibraryFilterModel.hpp
+    src/core/HomeLibraryFilterModel.cpp
     src/core/HwDecRouter.hpp
     src/core/HwDecRouter.cpp
+    src/core/IptvChannelModel.hpp
+    src/core/IptvChannelModel.cpp
     src/core/MediaHelpers.hpp
     src/core/MediaLibraryModel.hpp
     src/core/MediaLibraryModel.cpp
@@ -344,10 +253,6 @@ add_library(luma-core STATIC
     src/gpu/VulkanWsiProbe.cpp
 )
 target_include_directories(luma-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
-target_compile_definitions(luma-core PUBLIC LUMA_HAS_NATIVE_PLACEBO=${LUMA_HAS_NATIVE_PLACEBO})
-if(LUMA_HAS_NATIVE_PLACEBO)
-    target_link_libraries(luma-core PUBLIC luma-native-video)
-endif()
 target_link_libraries(luma-core PUBLIC
     luma-vulkan-lifecycle
     Qt6::Core
@@ -395,7 +300,6 @@ set(LUMA_VIDEO_VIEWPORT_SRCS
     src/display/VideoStageNode.hpp
     src/display/VideoStageNodePrivate.hpp
     src/display/VideoStageNode.cpp
-    src/display/VideoStageNativePath.cpp
     src/display/VideoViewportItem.hpp
     src/display/VideoViewportItem.cpp
 )
@@ -431,8 +335,6 @@ set(LUMA_MPV_CONTROLLER_SRCS
     src/backend/MpvPlayerShaders.cpp
     src/backend/MpvPlayerAudio.cpp
     src/backend/MpvPlayerEvents.cpp
-    src/backend/MpvPlayerNative.hpp
-    src/backend/MpvPlayerNative.cpp
 )
 
 qt_add_executable(luma-cinema
@@ -480,6 +382,7 @@ qt_add_qml_module(luma-cinema
         src/core/AppFonts.hpp
         src/core/DisplayColorProbe.hpp
         src/core/DesktopBridge.hpp
+        src/core/HomeLibraryFilterModelQml.hpp
         src/core/WaylandNativeBridge.hpp
         src/gpu/VulkanTelemetry.hpp
         src/audio/PipeWireController.hpp
@@ -653,21 +556,6 @@ endif()
 
 # Relocatable standard GNUInstallDirs install rules
 install(TARGETS luma-cinema RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-if(TARGET luma-placebo-libav)
-    install(TARGETS luma-placebo-libav
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}/lumacinema NAMELINK_SKIP)
-    cmake_path(ABSOLUTE_PATH CMAKE_INSTALL_BINDIR
-        BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE
-        OUTPUT_VARIABLE LUMA_NATIVE_BINDIR_ABSOLUTE)
-    cmake_path(ABSOLUTE_PATH CMAKE_INSTALL_LIBDIR
-        BASE_DIRECTORY "${CMAKE_INSTALL_PREFIX}" NORMALIZE
-        OUTPUT_VARIABLE LUMA_NATIVE_LIBDIR_ABSOLUTE)
-    file(RELATIVE_PATH LUMA_NATIVE_HELPER_RELATIVE_DIR
-        "${LUMA_NATIVE_BINDIR_ABSOLUTE}"
-        "${LUMA_NATIVE_LIBDIR_ABSOLUTE}/lumacinema")
-    set_property(TARGET luma-cinema APPEND PROPERTY INSTALL_RPATH
-        "$ORIGIN/${LUMA_NATIVE_HELPER_RELATIVE_DIR}")
-endif()
 install(FILES
         "${CMAKE_SOURCE_DIR}/shaders/luma_direct_pipeline.glsl"
         "${CMAKE_SOURCE_DIR}/shaders/luma_mvtools_interp.vpy"
@@ -714,33 +602,6 @@ if(BUILD_TESTING)
             --driver $<TARGET_FILE:luma_camilladsp_integration>)
     set_tests_properties(luma_camilladsp_live_reload PROPERTIES TIMEOUT 60)
 
-    if(LUMA_HAS_NATIVE_PLACEBO)
-        add_executable(luma_native_surface_integration
-            tests/native_surface_integration.cpp
-            ${LUMA_VIDEO_VIEWPORT_SRCS}
-            ${LUMA_VULKAN_RING_SRCS})
-        target_link_libraries(luma_native_surface_integration PRIVATE
-            luma-core Qt6::OpenGL Qt6::GuiPrivate ${LUMA_EGL_LIBRARY} ${LUMA_GL_LIBRARY})
-        target_compile_options(luma_native_surface_integration PRIVATE
-            -Wall -Wextra -Wno-unused-parameter ${LUMA_SANITIZER_FLAGS})
-        if(LUMA_SANITIZER_FLAGS)
-            target_link_options(luma_native_surface_integration PRIVATE ${LUMA_SANITIZER_FLAGS})
-        endif()
-        qt_add_shaders(luma_native_surface_integration "native_surface_vertex_shader"
-            PREFIX "/luma" BASE "shaders" BATCHABLE GLSL "100es,300es,120,150"
-            FILES shaders/luma_post.vert)
-        qt_add_shaders(luma_native_surface_integration "native_surface_fragment_shader"
-            PREFIX "/luma" BASE "shaders" GLSL "100es,300es,120,150"
-            FILES shaders/luma_post.frag)
-        foreach(native_backend IN ITEMS opengl vulkan)
-            add_test(NAME luma_native_surface_${native_backend} COMMAND ${Python3_EXECUTABLE}
-                ${CMAKE_SOURCE_DIR}/tests/run_xvfb_test.py --xvfb ${LUMA_XVFB_EXECUTABLE}
-                --timeout 170 -- $<TARGET_FILE:luma_native_surface_integration> ${native_backend}
-                ${CMAKE_BINARY_DIR}/native-surface-${native_backend}-evidence)
-            set_tests_properties(luma_native_surface_${native_backend} PROPERTIES TIMEOUT 180
-                ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;QT_QPA_PLATFORM=xcb;MALLOC_PERTURB_=1")
-        endforeach()
-    endif()
     add_executable(luma_verification_transport_tests
         tests/verification_transport_tests.cpp
         src/verify/VerificationTransport.cpp)

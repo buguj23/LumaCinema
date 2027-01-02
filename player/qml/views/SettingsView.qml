@@ -82,7 +82,7 @@ Item {
 
     readonly property bool showAppearanceTheme: (activeSection === "appearance" || searching) && matches("外观 主题 浅色 深色 跟随系统 首页样式 欢迎页 片库 媒体中心 原生 圆角 窗口 边框 theme dark light system home native rounded window frame corners")
     readonly property bool showAppearanceAccent: (activeSection === "appearance" || searching) && matches("强调色 颜色 hex accent color")
-    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 模糊 毛玻璃 blur motion")
+    readonly property bool showAppearanceMotion: (activeSection === "appearance" || searching) && matches("一致性 动效 motion")
     readonly property bool showPlayback: (activeSection === "playback" || searching) && matches("播放 hdr 色调映射 色域 dp3 display p3 srgb adobe bt2020 icc 显示器 色彩管理 校色 观感 标准 层次 明亮 动态 快进 步长 字幕 编码 音轨 语言 缓存 缓冲 超分 着色器 补帧 硬解 软解 自动连播 播完 截图 格式 png webp jxl 全屏 隐藏 gamut color profile native libplacebo ffmpeg 实验引擎诊断")
     readonly property bool showShortcuts: (activeSection === "shortcuts" || searching) && matches("快捷键 热键 键盘 空格 方向键 倍速 全屏 截图 示波器 shortcut key")
     readonly property bool showAudio: (activeSection === "audio" || searching) && matches("音频 pipewire 直通 深夜 对白 耳机 空间 声道 响度 均衡 重采样 soxr loudnorm sofa hrtf bs2b passthrough night camilla camilladsp dsp 分频 crossover linkwitz butterworth 抖动 噪声整形 dither lipshitz shibata")
@@ -166,9 +166,9 @@ Item {
                         width: parent.width
                         height: 36
                         radius: Theme.radiusControlLg
-                        color: Theme.darkMode ? "#1c202a" : Theme.bgRaised
+                        color: Theme.surfaceContainerHighest
                         border.width: 1
-                        border.color: Theme.darkMode ? "#38ffffff" : Theme.borderSubtle
+                        border.color: Theme.borderSubtle
                         readonly property real targetY: Math.max(0, parent.activeCatIdx) * 40
                         transform: Translate {
                             y: activeCatPill.targetY
@@ -179,7 +179,7 @@ Item {
                             anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
                             anchors.leftMargin: 3
                             width: 2.5; height: 16; radius: 1.25
-                            color: Theme.darkMode ? "#e8b44c" : Theme.accent
+                            color: Theme.uiAccent
                         }
                     }
 
@@ -203,14 +203,20 @@ Item {
                                 activeFocusOnTab: true
                                 Accessible.role: Accessible.PageTab
                                 Accessible.name: modelData.label
-                                function activateSection() {
+                                function activateSection(instant) {
                                     setSearch.text = ""
                                     settingsView.sectionSelected(modelData.id)
-                                    if (!Theme.reducedMotion) settingsSwapAnim.restart()
+                                    if (instant || Theme.reducedMotion) {
+                                        settingsSwapAnim.stop()
+                                        rightCol.opacity = 1.0
+                                        settingsColTx.y = 0
+                                    } else {
+                                        settingsSwapAnim.restart()
+                                    }
                                 }
-                                Keys.onReturnPressed: activateSection()
-                                Keys.onEnterPressed: activateSection()
-                                Keys.onSpacePressed: activateSection()
+                                Keys.onReturnPressed: activateSection(true)
+                                Keys.onEnterPressed: activateSection(true)
+                                Keys.onSpacePressed: activateSection(true)
 
                                 Rectangle {
                                     anchors.fill: parent; radius: Theme.radiusControlLg
@@ -248,8 +254,8 @@ Item {
 
             ParallelAnimation {
                 id: settingsSwapAnim
-                NumberAnimation { target: rightCol; property: "opacity"; from: 0.0; to: 1.0; duration: 220; easing.type: Easing.OutCubic }
-                NumberAnimation { target: settingsColTx; property: "y"; from: 10; to: 0; duration: 300; easing.type: Easing.OutExpo }
+                NumberAnimation { target: rightCol; property: "opacity"; from: 0.0; to: 1.0; duration: Theme.durFeedbackSlow; easing.type: Theme.easeOut }
+                NumberAnimation { target: settingsColTx; property: "y"; from: 10; to: 0; duration: Theme.durDrawerEnter; easing.type: Theme.easeOutEmphasized }
             }
 
             Column {
@@ -754,70 +760,6 @@ Item {
                         anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top; anchors.margins: 16; spacing: 12
 
                         Item {
-                            width: parent.width
-                            height: Math.max(64, nativeEngineText.implicitHeight + 24)
-                            Row {
-                                anchors.left: parent.left; anchors.verticalCenter: parent.verticalCenter
-                                width: Math.max(120, parent.width - 92); spacing: 12
-                                Rectangle {
-                                    width: 34; height: 34; radius: Theme.radiusCapsule
-                                    color: Theme.bgSunken; border.width: 1; border.color: Theme.cardRim
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    VectorIcon { anchors.centerIn: parent; name: "cpu"; size: 16; color: Theme.ink2 }
-                                }
-                                Column {
-                                    id: nativeEngineText
-                                    width: parent.width - 46
-                                    anchors.verticalCenter: parent.verticalCenter
-                                    spacing: 3
-                                    Text {
-                                        text: Player.nativeVideoEngineDiagnostics.compiled === false
-                                            ? "实验性 FFmpeg + libplacebo 引擎（已冻结）"
-                                            : "实验性 FFmpeg + libplacebo 引擎"
-                                        color: Theme.ink1; font.pixelSize: 14; font.weight: Font.Medium; width: parent.width
-                                    }
-                                    Text { text: Player.nativeVideoEngineReason; color: Theme.ink3; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap }
-                                    Text {
-                                        readonly property var diagnostics: Player.nativeVideoEngineDiagnostics
-                                        visible: diagnostics.selected === true
-                                        text: {
-                                            if (!diagnostics.active)
-                                                return "等待原生引擎呈现画面"
-
-                                            const media = Player.mediaInfo
-                                            const playback = diagnostics.playback || {}
-                                            let source = "未知"
-                                            if (media.nativeCpuDecode === true) {
-                                                if (media.gamma === "pq")
-                                                    source = "HDR (PQ)"
-                                                else if (media.gamma === "hlg")
-                                                    source = "HDR (HLG)"
-                                                else if (media.isHdr === false)
-                                                    source = "SDR"
-                                            }
-                                            const output = playback.outputColorSpace === "rec709_bt1886_100nits_sdr"
-                                                ? "SDR (Rec.709 / BT.1886 / 100 nits)"
-                                                : String(playback.outputColorSpace || "未知")
-                                            return "片源 " + source + " · 输出 " + output
-                                        }
-                                        color: Theme.ink3; font.family: Theme.fontMono; font.pixelSize: 10; width: parent.width; wrapMode: Text.Wrap
-                                    }
-                                }
-                            }
-                            ToggleSwitch {
-                                objectName: "nativeEngineToggle"
-                                anchors.right: parent.right; anchors.verticalCenter: parent.verticalCenter
-                                checked: Player.nativeVideoEngineEnabled
-                                onToggled: function(v) {
-                                    Player.setNativeVideoEngineEnabled(v)
-                                    Hub.setSetting("nativeVideoEngine", v ? "1" : "0")
-                                }
-                            }
-                        }
-
-                        Rectangle { width: parent.width; height: 1; color: Theme.borderSubtle }
-
-                                                Item {
                             width: parent.width
                             height: Math.max(64, pb1Col.implicitHeight + 24)
                             Row {
@@ -2115,9 +2057,6 @@ Item {
                             visible: !!WaylandBridge
                             text: "Wayland 协议: 休眠抑制 " + (WaylandBridge && WaylandBridge.idleInhibitAvailable ? "就绪" : "回退 DBus")
                                   + " · 视频内容标记 " + (WaylandBridge && WaylandBridge.contentTypeAvailable ? "就绪" : "无")
-                                  + " · 合成器背景模糊 " + (WaylandBridge && WaylandBridge.nativeBlurActive
-                                                        ? "已启用"
-                                                        : (WaylandBridge && WaylandBridge.nativeBlurAvailable ? "协议支持（应用未启用）" : "无"))
                             color: Theme.ink2; font.family: Theme.fontMono; font.pixelSize: 12; width: parent.width; wrapMode: Text.Wrap
                         }
                     }

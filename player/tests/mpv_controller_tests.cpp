@@ -3,7 +3,6 @@
 #include "display/VideoViewportItem.hpp"
 #include "gpu/VulkanTelemetry.hpp"
 #include "video/ShaderChainManager.hpp"
-#include "video/native/NativeVideoBridge.hpp"
 
 #include <mpv/client.h>
 
@@ -314,16 +313,6 @@ void testGaplessPreQueueAndClearBehaviors() {
     }, 4000);
     expect(loadedLocalBeforeVideo, "Video queue item is NOT pre-queued via gapless audio append");
     ctrl.stop();
-
-    // 8. stop() clears stale native fallbackReason so prior diagnostics do not linger
-    ctrl.setNativeVideoEngineEnabled(true);
-    ctrl.loadMedia(t0, 0.0, QStringLiteral("Audio Fallback Check"));
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "Audio-only load with native engine enabled records a non-empty fallbackReason");
-    ctrl.stop();
-    expect(ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "stop() clears stale native fallbackReason");
-    ctrl.setNativeVideoEngineEnabled(false);
 }
 
 void testBoundedCueClipPlaybackAndReset() {
@@ -528,8 +517,8 @@ void testSingleFileLoadClearsOldQueue() {
     ctrl.stop();
 }
 
-void testNativeSdrIccAndDebandContract() {
-    // 1. ShaderChainManager preset deband flags
+void testShaderChainDebandContract() {
+    // ShaderChainManager preset deband flags
     for (const char *preset : {"artcnn", "artcnn-lite", "cunny", "chroma"}) {
         ShaderChainRequest req;
         req.preset = QString::fromLatin1(preset);
@@ -542,107 +531,6 @@ void testNativeSdrIccAndDebandContract() {
         const ResolvedShaderChain chain = ShaderChainManager::resolve(req);
         expect(!chain.deband, "ShaderChainManager leaves deband disabled for fsrcnnx/ssim/none presets");
     }
-
-    // 2. NativeVideoBridge renderSettingsDiagnostics exposes deband, dither, ICC, and LUT fields
-    {
-        NativeVideoBridge bridge;
-        const auto defaults = bridge.renderSettingsDiagnostics();
-        expect(!defaults.value(QStringLiteral("requestedDeband")).toBool()
-               && defaults.value(QStringLiteral("requestedDitherMethod")).toString() == QStringLiteral("fruit")
-               && defaults.value(QStringLiteral("requestedDitherDepth")).toInt() == 8
-               && !defaults.value(QStringLiteral("requestedIccActive")).toBool()
-               && !defaults.value(QStringLiteral("requestedLutActive")).toBool(),
-               "NativeVideoBridge defaults expose 8-bit fruit dithering and inactive deband/ICC/LUT");
-
-        NativeRenderSettings updated;
-        updated.deband = true;
-        updated.ditherMethod = QStringLiteral("ordered");
-        updated.ditherDepth = 10;
-        updated.iccProfile = QByteArray("icc");
-        updated.lutCubePath = QStringLiteral("/tmp/test.cube");
-        bridge.setSettings(updated);
-        const auto after = bridge.renderSettingsDiagnostics();
-        expect(after.value(QStringLiteral("requestedDeband")).toBool()
-               && after.value(QStringLiteral("requestedDitherMethod")).toString() == QStringLiteral("ordered")
-               && after.value(QStringLiteral("requestedDitherDepth")).toInt() == 10
-               && after.value(QStringLiteral("requestedIccActive")).toBool()
-               && after.value(QStringLiteral("requestedLutActive")).toBool()
-               && after.value(QStringLiteral("requestedLutPath")).toString() == QStringLiteral("/tmp/test.cube"),
-               "NativeVideoBridge renderSettingsDiagnostics reflects updated deband, dither, ICC, and LUT settings");
-    }
-
-    // 3. MpvPlayerController custom SDR .icc admission vs HDR/display override rejection
-    QTemporaryDir tmp;
-    expect(tmp.isValid(), "Temporary directory created for SDR ICC admission test");
-    const QString iccPath = tmp.filePath(QStringLiteral("srgb.icc"));
-    {
-        QFile f(iccPath);
-        const QByteArray iccBytes = QColorSpace(QColorSpace::SRgb).iccProfile();
-        expect(f.open(QIODevice::WriteOnly) && !iccBytes.isEmpty() && f.write(iccBytes) == iccBytes.size(),
-               "Valid sRGB ICC fixture written");
-    }
-    const QString dummyVideo = tmp.filePath(QStringLiteral("sample.mkv"));
-    {
-        QFile f(dummyVideo);
-        expect(f.open(QIODevice::WriteOnly), "Dummy video path created for compatibility gate checks");
-    }
-
-    PipeWireController pipewire(nullptr);
-    AudioCapabilitySnapshot nullCaps;
-    nullCaps.pipewireAvailable = false;
-    nullCaps.alsaAvailable = false;
-    pipewire.outputArbiter()->setCapabilities(nullCaps);
-
-    MpvPlayerController ctrl(nullptr, &pipewire, nullptr);
-    ctrl.ensureInitialized();
-    mpv_set_property_string(ctrl.rawHandle(), "ao", "null");
-    ctrl.setNativeVideoEngineEnabled(true);
-
-    ctrl.setDisplayColorMode(QStringLiteral("icc"));
-    ctrl.setCustomIccPath(iccPath);
-    expect(ctrl.displayColorMode() == QStringLiteral("icc") && ctrl.customIccPath() == iccPath,
-           "Controller accepts displayColorMode='icc' and customIccPath");
-    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("SDR ICC Admission"));
-#if LUMA_HAS_NATIVE_PLACEBO
-    expect(ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "Custom SDR .icc profile + displayColorMode='icc' is admitted on native path");
-#else
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("compiled")).toBool(),
-           "Native-OFF build reports compiled=false cleanly");
-#endif
-    ctrl.stop();
-
-    // Unsupported display overrides must still route to mpv
-    ctrl.setDisplayColorMode(QStringLiteral("manual"));
-    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Manual Mode Rejection"));
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "displayColorMode='manual' is rejected by native compatibility gate");
-    ctrl.stop();
-
-    ctrl.setDisplayColorMode(QStringLiteral("auto"));
-    ctrl.setDisplayPrimaries(QStringLiteral("display-p3"));
-    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Non-Rec709 Primaries Rejection"));
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "Non-Rec.709 displayPrimaries override is rejected by native compatibility gate");
-    ctrl.stop();
-
-    ctrl.setDisplayPrimaries(QStringLiteral("auto"));
-    ctrl.setDisplayTrc(QStringLiteral("pq"));
-    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("Non-BT1886 TRC Rejection"));
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "Non-BT.1886 displayTrc override is rejected by native compatibility gate");
-    ctrl.stop();
-
-    ctrl.setDisplayTrc(QStringLiteral("auto"));
-    ctrl.setSdrToHdrEnabled(true);
-    ctrl.loadMedia(dummyVideo, 0.0, QStringLiteral("SDR-to-HDR Rejection"));
-    expect(!ctrl.nativeVideoEngineDiagnostics().value(QStringLiteral("fallbackReason")).toString().isEmpty(),
-           "SDR-to-HDR override is rejected by native compatibility gate");
-    ctrl.stop();
-
-    ctrl.setSdrToHdrEnabled(false);
-    ctrl.setCustomIccPath(QString());
-    ctrl.setNativeVideoEngineEnabled(false);
 }
 
 void testMidQueueShuffleEofTraversal() {
@@ -810,7 +698,6 @@ void testAsyncPropertyReadsWritesAndWorkerOffload() {
                   QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=black:s=64x64:d=2"),
                   QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
     if (ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath)) {
-        ctrl.setNativeVideoEngineEnabled(false);
         mpv_set_property_string(ctrl.rawHandle(), "vo", "null");
         ctrl.setRenderContextReady(true);
         ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Gamma"));
@@ -1012,6 +899,85 @@ void testDefaultWaylandSubsurfaceGracefulFallbackAndLifecycle() {
     DirectHdrLauncher::clearMpvProbeCache();
 }
 
+void testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc() {
+    std::cout << "\n[TEST] Lazy libmpv/Vulkan init, consolidated async VS/shader probes, and Route A zero-eager-alloc\n";
+    MpvPlayerController::clearNvofPluginPathCacheForTest();
+    MpvPlayerController::resetVapourSynthFsScanCountForTest();
+    MpvPlayerController::resetCustomShaderScanCountForTest();
+
+    VulkanTelemetry vk(nullptr);
+    PipeWireController pw(nullptr);
+    MpvPlayerController ctrl(&vk, &pw, nullptr, nullptr);
+
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "MpvPlayerController constructor does not eagerly initialize libmpv");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous VapourSynth filesystem scans");
+    expect(MpvPlayerController::customShaderScanCountForTest() == 0,
+           "MpvPlayerController constructor performs zero synchronous custom shader directory scans");
+
+    VideoViewportItem vp;
+    ctrl.attachViewport(&vp);
+    expect(ctrl.rawHandle() == nullptr && !ctrl.engineActive(),
+           "attachViewport() does not eagerly initialize embedded libmpv");
+    expect(vp.bridge() != nullptr && vp.bridge()->mpv.load(std::memory_order_acquire) == nullptr,
+           "attachViewport() leaves VideoViewportItem bridge mpv handle null until embedded playback starts");
+    expect(!vp.renderReady(),
+           "attachViewport() does not eagerly initialize Tier-2 render context or VulkanRingInterop");
+
+    // Consolidated async VapourSynth + custom shader probes run off the constructor path.
+    ctrl.ensureVapourSynthProbed();
+    const bool asyncProbesDone = waitForCondition([&]() {
+        return ctrl.vapourSynthProbeStateForTest() == 2
+               && MpvPlayerController::customShaderScanCountForTest() >= 1;
+    }, 5000);
+    expect(asyncProbesDone,
+           "ensureVapourSynthProbed() completes async VapourSynth and custom shader discovery");
+    expect(MpvPlayerController::vapourSynthFsScanCountForTest() == 1,
+           "ensureVapourSynthProbed() consolidates VapourSynth filesystem enumeration into a single scan");
+
+    // Route A WaylandSubsurface launch attempt does not allocate libmpv prior to Tier-2 fallback;
+    // when fallback triggers, libmpv is lazily initialized and attached to the viewport bridge.
+    QTemporaryDir tmp;
+    const QString videoPath = tmp.filePath(QStringLiteral("lazy_route_test.mkv"));
+    QProcess ffmpeg;
+    ffmpeg.start(QStringLiteral("ffmpeg"),
+                 {QStringLiteral("-y"), QStringLiteral("-loglevel"), QStringLiteral("error"),
+                  QStringLiteral("-f"), QStringLiteral("lavfi"), QStringLiteral("-i"), QStringLiteral("color=c=green:s=64x64:d=1"),
+                  QStringLiteral("-c:v"), QStringLiteral("mpeg4"), videoPath});
+    if (tmp.isValid() && ffmpeg.waitForFinished(5000) && ffmpeg.exitCode() == 0 && QFile::exists(videoPath)) {
+        DirectHdrLauncher::clearMpvProbeCache();
+        bool mpvNullAtRouteAProbe = false;
+        DirectHdrLauncher::setMpvProbeFnForTest([&](QString *diagOut, DirectHdrLauncher::MpvVersion *) -> QString {
+            mpvNullAtRouteAProbe = (ctrl.rawHandle() == nullptr);
+            if (diagOut) *diagOut = QStringLiteral("stock mpv unavailable for lazy fallback test");
+            return {};
+        });
+
+        ctrl.setDefaultPlaybackRouteOverrideForTest(DefaultPlaybackRoute::WaylandSubsurface);
+        ctrl.setRenderContextReady(true);
+        ctrl.loadMedia(videoPath, 0.0, QStringLiteral("Lazy Route Fallback"));
+
+        const bool lazyFallbackReady = waitForCondition([&]() {
+            return ctrl.rawHandle() != nullptr
+                   && ctrl.engineActive()
+                   && ctrl.hasMedia()
+                   && vp.bridge()->mpv.load(std::memory_order_acquire) == ctrl.rawHandle();
+        }, 4000);
+        expect(mpvNullAtRouteAProbe,
+               "WaylandSubsurface Route A attempt does not allocate embedded libmpv prior to fallback");
+        expect(lazyFallbackReady,
+               "Tier-2 fallback lazily initializes libmpv and attaches handle to VideoViewportItem bridge");
+
+        ctrl.stop();
+        ctrl.setDefaultPlaybackRouteOverrideForTest(std::nullopt);
+        DirectHdrLauncher::setMpvProbeFnForTest({});
+        DirectHdrLauncher::clearMpvProbeCache();
+    }
+
+    ctrl.attachViewport(nullptr);
+}
+
 void testPositionSignalThrottlingAndImmediateFlushes() {
     std::cout << "\n[TEST] MpvPlayerController positionChanged throttling, positionSeconds, lyric sync, and immediate flushes\n";
     QTemporaryDir tmp;
@@ -1123,12 +1089,13 @@ void testPositionSignalThrottlingAndImmediateFlushes() {
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     std::setlocale(LC_NUMERIC, "C");
+    testLazyMpvInitAsyncProbesAndNoEagerViewportAlloc();
     testRuntimeAoAndAlsaReleaseSignals();
     testGaplessPreQueueAndClearBehaviors();
     testBoundedCueClipPlaybackAndReset();
     testExternalPrimaryAndSecondarySubtitles();
     testSingleFileLoadClearsOldQueue();
-    testNativeSdrIccAndDebandContract();
+    testShaderChainDebandContract();
     testMidQueueShuffleEofTraversal();
     testDeferredVapourSynthProbeAndNvofCache();
     testAsyncPropertyReadsWritesAndWorkerOffload();

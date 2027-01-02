@@ -115,12 +115,6 @@
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">MIT copyright &amp; permission notice</td>
               </tr>
               <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
-                <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libluma-placebo-libav.so.1</td>
-                <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1+</span></td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Dynamic shared library (SOVERSION 1, 2 symbols)</td>
-                <td class="py-3.5 px-5 text-[13px] text-ink-secondary">Relinkable / replaceable <code class="font-mono text-[11px] text-ink-primary">.so</code> boundary</td>
-              </tr>
-              <tr class="hover:bg-surface-container-low/60 transition-colors" data-category="lgpl">
                 <td class="py-3.5 px-5 font-mono text-[12px] text-ink-primary">libplacebo</td>
                 <td class="py-3.5 px-5"><span class="inline-flex items-center px-2 py-0.5 rounded-full font-mono text-[11px] bg-spec-blue/10 text-spec-blue border border-spec-blue/25">LGPL-2.1+</span></td>
                 <td class="py-3.5 px-5 text-[13px] text-ink-secondary">System shared lib (Arch AUR / NixOS) or Flatpak bundled</td>
@@ -214,13 +208,13 @@
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">
           <div class="space-y-3 min-w-0">
-            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-spec-blue"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">hub</span>NATIVE-ON GATE</span><span class="font-mono text-[11px] text-ink-muted">C ABI BOUNDARY</span></div>
-            <h3 class="font-serif text-[20px] text-ink-primary">2-Symbol Export Check</h3>
-            <p class="text-[13px] text-ink-secondary">Confirms <code class="font-mono text-[11px] text-ink-primary">libluma-placebo-libav.so.1</code> exports only <code class="font-mono text-[11px]">pl_map_avframe_ex</code> and <code class="font-mono text-[11px]">pl_unmap_avframe</code>.</p>
+            <div class="flex items-center justify-between gap-2"><span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-spec-blue"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">hub</span>PACKAGE GATE</span><span class="font-mono text-[11px] text-ink-muted">NOTICES &amp; METAINFO</span></div>
+            <h3 class="font-serif text-[20px] text-ink-primary">Package Compliance Audit</h3>
+            <p class="text-[13px] text-ink-secondary">Verifies AppStream <code class="font-mono text-[11px] text-ink-primary">project_license</code>, CamillaDSP notices, unified <code class="font-mono text-[11px]">RUST_CRATES.txt</code>, and absence of retired native helpers.</p>
           </div>
           <div class="bento-control bg-theater-backdrop border border-outline-variant/30 pl-3 pr-1.5 py-1.5 flex items-center justify-between gap-2 min-w-0">
-            <code tabindex="0" role="region" aria-label="2-symbol export check command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded tabular-nums">nm -D --defined-only libluma-placebo-libav.so.1</code>
-            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="nm -D --defined-only libluma-placebo-libav.so.1" data-copy-label="2-symbol export check command" aria-label="Copy 2-symbol export check command" title="Copy 2-symbol export check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
+            <code tabindex="0" role="region" aria-label="Package compliance check command" class="flex-1 min-w-0 font-mono text-[11px] text-ink-secondary overflow-x-auto whitespace-nowrap px-1.5 py-2 rounded tabular-nums">python3 tests/test_package_compliance.py</code>
+            <button class="inline-flex items-center justify-center min-w-[44px] min-h-[44px] bento-control text-ink-tertiary hover:text-gold-accent hover:bg-surface-container transition-colors shrink-0" data-copy-text="python3 tests/test_package_compliance.py" data-copy-label="package compliance check command" aria-label="Copy package compliance check command" title="Copy package compliance check command" type="button"><span class="material-symbols-outlined text-[16px]" aria-hidden="true">content_copy</span></button>
           </div>
         </div>
         <div class="min-w-0 bento-tile bg-raised-card p-5 flex flex-col justify-between space-y-4">

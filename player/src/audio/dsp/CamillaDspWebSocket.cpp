@@ -193,25 +193,38 @@ void CamillaDspManager::onWsReadyRead() {
     }
 }
 
-void CamillaDspManager::sendWebSocketJson(const QByteArray &jsonText) {
-    if (!m_ws || !m_wsHandshakeDone || m_ws->state() != QAbstractSocket::ConnectedState) {
-        return;
-    }
+namespace {
+QByteArray makeMaskedWebSocketTextFrame(const QByteArray &jsonText) {
     uint8_t maskKey[4];
     const quint32 r = QRandomGenerator::global()->generate();
     maskKey[0] = static_cast<uint8_t>((r >> 24) & 0xFFu);
     maskKey[1] = static_cast<uint8_t>((r >> 16) & 0xFFu);
     maskKey[2] = static_cast<uint8_t>((r >> 8) & 0xFFu);
     maskKey[3] = static_cast<uint8_t>(r & 0xFFu);
-    m_ws->write(buildWebSocketTextFrame(jsonText, maskKey));
+    return CamillaDspManager::buildWebSocketTextFrame(jsonText, maskKey);
+}
+} // namespace
+
+void CamillaDspManager::sendWebSocketJson(const QByteArray &jsonText) {
+    if (!m_ws || !m_wsHandshakeDone || m_ws->state() != QAbstractSocket::ConnectedState) {
+        return;
+    }
+    m_ws->write(makeMaskedWebSocketTextFrame(jsonText));
     m_ws->flush();
 }
 
 void CamillaDspManager::pollTelemetry() {
-    if (!m_status.wsConnected) return;
-    sendWebSocketJson(QByteArrayLiteral("\"GetState\""));
-    sendWebSocketJson(QByteArrayLiteral("\"GetProcessingLoad\""));
-    sendWebSocketJson(QByteArrayLiteral("\"GetBufferLevel\""));
+    if (!m_status.wsConnected || !m_ws || !m_wsHandshakeDone
+        || m_ws->state() != QAbstractSocket::ConnectedState) {
+        return;
+    }
+    QByteArray batch;
+    batch.reserve(128);
+    batch.append(makeMaskedWebSocketTextFrame(QByteArrayLiteral("\"GetState\"")));
+    batch.append(makeMaskedWebSocketTextFrame(QByteArrayLiteral("\"GetProcessingLoad\"")));
+    batch.append(makeMaskedWebSocketTextFrame(QByteArrayLiteral("\"GetBufferLevel\"")));
+    m_ws->write(batch);
+    m_ws->flush();
 }
 
 QByteArray CamillaDspManager::buildSetConfigCommand(const QString &yaml) {

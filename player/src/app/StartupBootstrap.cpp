@@ -2,9 +2,6 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVulkanContext.hpp"
-#endif
 #include "display/VideoViewportItem.hpp"
 #include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
@@ -306,8 +303,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
 
     QCommandLineOption directHdrOpt(QStringLiteral("direct-hdr"),
                                     QStringLiteral("Launch opened file directly in Wayland/Vulkan gpu-next HDR mode"));
-    QCommandLineOption nativeVideoOpt(QStringLiteral("native-video-engine"),
-                                      QStringLiteral("Enable experimental FFmpeg/libplacebo video engine (default off, diagnosed mpv fallback)"));
     QCommandLineOption newInstanceOpt(QStringLiteral("new-instance"),
                                       QStringLiteral("Launch an independent window instead of forwarding to an existing instance"));
     QCommandLineOption enableVerifyOpt(QStringLiteral("enable-verify"),
@@ -335,7 +330,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
                                  QStringLiteral("Do not mute audio during --self-test"));
 
     parser.addOption(directHdrOpt);
-    parser.addOption(nativeVideoOpt);
     parser.addOption(newInstanceOpt);
     parser.addOption(enableVerifyOpt);
     parser.addOption(verifySockOpt);
@@ -349,8 +343,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
     parser.process(app);
 
     StartupCliOptions cli;
-    cli.nativeVideoRequested = parser.isSet(nativeVideoOpt)
-                               || qEnvironmentVariableIntValue("LUMA_NATIVE_VIDEO_ENGINE") == 1;
     cli.selfTestMode = parser.isSet(selfTestOpt);
     cli.dumpJsonPath = parser.value(dumpPipelineJsonOpt);
     cli.selfTestDurationMs = std::clamp(parser.value(selfTestDurationOpt).toInt(), 200, 30000);
@@ -426,8 +418,6 @@ std::jthread maybeAutoStartHub(const QString &hubSockPath) {
 
 void configureMainWindowGraphics(QQuickWindow *win,
                                  RhiBootstrapPlan &rhiPlan,
-                                 std::shared_ptr<NativeVulkanContext> &nativeVulkanContext,
-                                 MpvPlayerController &player,
                                  VulkanTelemetry &vulkan) {
     // Enable root window alpha so the transparent video-hole cutout cleanly
     // reveals the underlying Wayland subsurface / X11 child window without an
@@ -445,17 +435,12 @@ void configureMainWindowGraphics(QQuickWindow *win,
         }
         gfxCfg.setDeviceExtensions(exts);
         win->setGraphicsConfiguration(gfxCfg);
-
         auto fallbackToOpenGl = [&](const QString &reason) {
             win->destroy();
             win->setVulkanInstance(nullptr);
             win->setGraphicsDevice(QQuickGraphicsDevice());
             rhiPlan.releaseProbeVulkanInstance();
             rhiPlan.vkProbe.resetInstance();
-#if LUMA_HAS_NATIVE_PLACEBO
-            nativeVulkanContext.reset();
-            player.setNativeVideoVulkanContext(nullptr);
-#endif
             rhiPlan.choice = RhiChoice::OpenGL;
             rhiPlan.reason = reason;
             rhiPlan.fallbackReason = reason;
@@ -471,20 +456,6 @@ void configureMainWindowGraphics(QQuickWindow *win,
                 << "); falling back cleanly to OpenGL RHI backend.";
         };
 
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (nativeVulkanContext) {
-            // Preserve NativeVulkanContext::prepareForWindow() ownership of its Vulkan 1.3 instance/device.
-            rhiPlan.releaseProbeVulkanInstance();
-            if (!nativeVulkanContext->prepareForWindow(win, exts)) {
-                fallbackToOpenGl(
-                    QStringLiteral("NativeVulkanContext::prepareForWindow failed: %1")
-                        .arg(nativeVulkanContext->error()));
-            }
-        } else
-#else
-        Q_UNUSED(nativeVulkanContext);
-        Q_UNUSED(player);
-#endif
         {
             std::unique_ptr<QVulkanInstance> winVkInst = std::move(rhiPlan.probeVulkanInstance);
             if (!winVkInst) {
@@ -653,30 +624,31 @@ int runSelfTestMode(QGuiApplication &app,
             (cli.selfTestProfile == QLatin1String("video") || cli.selfTestProfile == QLatin1String("hdr"))
             && !cli.firstMedia.isEmpty();
         const bool missingHdrMetadata =
-            (cli.selfTestProfile == QLatin1String("hdr")) && player.hdrFormatTag().trimmed().isEmpty();
+            (cli.selfTestProfile == QLatin1String("hdr") && player.hdrFormatTag().trimmed().isEmpty());
         if (forcedExitCode < 0 && requiresVideoFrame && player.lastError().isEmpty()
             && (player.decodedFrameCount() == 0 || missingHdrMetadata) && !*deferredForFirstFrame) {
             *deferredForFirstFrame = true;
             auto resumed = std::make_shared<bool>(false);
             auto connFrame = std::make_shared<QMetaObject::Connection>();
-            auto connColor = std::make_shared<QMetaObject::Connection>();
-            auto resumeNow = [finishSelfTestFn, forcedExitCode, connFrame, connColor, resumed]() {
+            auto connInfo = std::make_shared<QMetaObject::Connection>();
+            auto tryResume = [&player, cli, finishSelfTestFn, forcedExitCode, connFrame, connInfo, resumed](bool force) {
                 if (*resumed) return;
+                const bool haveFrame = player.decodedFrameCount() > 0;
+                const bool haveHdr = (cli.selfTestProfile != QLatin1String("hdr"))
+                    || !player.hdrFormatTag().trimmed().isEmpty();
+                if (!force && (!haveFrame || !haveHdr)) return;
                 *resumed = true;
                 QObject::disconnect(*connFrame);
-                QObject::disconnect(*connColor);
+                QObject::disconnect(*connInfo);
                 (*finishSelfTestFn)(forcedExitCode);
             };
-            auto maybeResume = [&player, &cli, resumeNow]() {
-                if (player.decodedFrameCount() == 0) return;
-                if (cli.selfTestProfile == QLatin1String("hdr") && player.hdrFormatTag().trimmed().isEmpty()) return;
-                resumeNow();
-            };
-            *connFrame = QObject::connect(
-                &player, &MpvPlayerController::firstFrameRendered, &app, maybeResume, Qt::QueuedConnection);
-            *connColor = QObject::connect(
-                &player, &MpvPlayerController::colorManagementChanged, &app, maybeResume, Qt::QueuedConnection);
-            QTimer::singleShot(3000, &app, resumeNow);
+            *connFrame = QObject::connect(&player, &MpvPlayerController::firstFrameRendered, &app, [tryResume]() {
+                tryResume(false);
+            });
+            *connInfo = QObject::connect(&player, &MpvPlayerController::mediaInfoChanged, &app, [tryResume]() {
+                tryResume(false);
+            });
+            QTimer::singleShot(3000, &app, [tryResume]() { tryResume(true); });
             return;
         }
         if (forcedExitCode != 3 && !pipewire.audioProbeReady() && !*deferredForAudio) {

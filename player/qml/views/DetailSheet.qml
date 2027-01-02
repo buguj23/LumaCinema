@@ -82,16 +82,14 @@ Item {
         MouseArea { anchors.fill: parent; enabled: modal.isOpen; onClicked: modal.closed() }
     }
 
-    Rectangle {
+    BentoTile {
         id: sheetCard
         anchors.centerIn: parent
         width: Math.min(700, parent.width - 56)
         height: Math.min(parent.height - 64, outerCol.implicitHeight + 52)
-        radius: 18
-        clip: true
-        color: Theme.surfaceContainerHigh
-        border.width: 1
-        border.color: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, Theme.darkMode ? 0.42 : 0.55)
+        radius: Theme.radiusBentoTile
+        surfaceColor: Theme.surfaceContainerHigh
+        borderColor: Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, Theme.darkMode ? 0.42 : 0.55)
         scale: modal.isOpen ? 1.0 : 0.96
         transform: Translate {
             y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 12)
@@ -122,12 +120,6 @@ Item {
                 GradientStop { position: 0.62; color: Qt.rgba(Theme.surfaceContainerHigh.r, Theme.surfaceContainerHigh.g, Theme.surfaceContainerHigh.b, 0.86) }
                 GradientStop { position: 1.0; color: Theme.surfaceContainerHigh }
             }
-        }
-        // Top optical catch-light hairline
-        Rectangle {
-            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.topMargin: 1
-            height: 1; color: Theme.cardTopHighlight
         }
 
         MouseArea { anchors.fill: parent }

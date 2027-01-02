@@ -42,7 +42,11 @@ README_MD = REPO_ROOT / "README.md"
 ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
 ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
 NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
+REFERENCES_BOTTOM_MD = REPO_ROOT / "docs/REFERENCES_BOTTOM_LAYER.md"
+CONFIG_EXTENSIONS_MD = REPO_ROOT / "docs/CONFIGURATION_EXTENSIONS.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
+HUB_PROVIDERS_DIR = REPO_ROOT / "hub/src/providers"
+HUB_PROVIDERS_MOD_RS = HUB_PROVIDERS_DIR / "mod.rs"
 
 # Official CMake Presets schema version -> minimum CMake (major, minor) required.
 CMAKE_PRESET_SCHEMA_MIN_CMAKE: dict[int, tuple[int, int]] = {
@@ -220,6 +224,75 @@ def find_stale_commit_badges(html_text: str) -> list[str]:
     for pattern in STALE_COMMIT_BADGE_PATTERNS:
         for match in pattern.finditer(html_text):
             findings.append(match.group(0))
+    return findings
+
+
+def extract_readme_workflow_links(readme_text: str) -> tuple[list[str], list[str]]:
+    """Return sorted unique workflow filenames referenced in README badge images and links."""
+    badge_svgs = sorted(
+        set(
+            re.findall(
+                r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
+                readme_text,
+            )
+        )
+    )
+    badge_targets = sorted(
+        set(
+            re.findall(
+                r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)(?!/)",
+                readme_text,
+            )
+        )
+    )
+    return badge_svgs, badge_targets
+
+
+def extract_wired_provider_modules(providers_dir: Path, mod_rs_text: str) -> set[str]:
+    """Derive wired provider module names from pub mod declarations in hub/src/providers/mod.rs."""
+    declared = set(re.findall(r"^\s*pub\s+mod\s+([a-z0-9_]+)\s*;", mod_rs_text, re.MULTILINE))
+    wired: set[str] = set()
+    for mod_name in declared:
+        if (providers_dir / f"{mod_name}.rs").is_file():
+            wired.add(mod_name)
+    return wired
+
+
+def find_stale_provider_doc_claims(
+    ref_doc_text: str,
+    cfg_doc_text: str,
+    wired_modules: set[str],
+) -> list[str]:
+    """Verify docs/REFERENCES_BOTTOM_LAYER.md and docs/CONFIGURATION_EXTENSIONS.md match wired providers."""
+    findings: list[str] = []
+    if "plex" in wired_modules:
+        if "providers/plex.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/plex.rs reference")
+        if "no claim of current Plex support" in ref_doc_text or "Future Plex provider" in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks Plex as reserved/unimplemented")
+        if "hub/src/providers/plex.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/plex.rs reference")
+
+    if "subsonic" in wired_modules:
+        if "providers/subsonic.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/subsonic.rs reference")
+        if "Reserved; not implemented by a fake provider" in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks Navidrome as reserved/unimplemented")
+        if re.search(r"^\|\s*\[OpenSubsonic\].*\|\s*Reserved\s*\|$", ref_doc_text, re.MULTILINE):
+            findings.append("REFERENCES_BOTTOM_LAYER.md still marks OpenSubsonic row as Reserved")
+        if "hub/src/providers/subsonic.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/subsonic.rs reference")
+        if re.search(r"Navidrome,.*require separate real implementations", cfg_doc_text, re.DOTALL):
+            findings.append("CONFIGURATION_EXTENSIONS.md still lists Navidrome as unimplemented")
+
+    if "subtitles" in wired_modules:
+        if "providers/subtitles.rs" not in ref_doc_text:
+            findings.append("REFERENCES_BOTTOM_LAYER.md missing wired providers/subtitles.rs reference")
+        if "hub/src/providers/subtitles.rs" not in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md missing wired hub/src/providers/subtitles.rs reference")
+        if "remote progress/subtitle synchronization" in cfg_doc_text:
+            findings.append("CONFIGURATION_EXTENSIONS.md still marks remote subtitle search/sync as unimplemented")
+
     return findings
 
 
@@ -495,7 +568,6 @@ class TestSiteDocsParity(unittest.TestCase):
             README_MD,
             ARCH_MD,
             ARCH_BOTTOM_MD,
-            NATIVE_ENGINE_MD,
             LICENSING_MD,
             *sorted(SITE_DIR.glob("*.html")),
         ]
@@ -587,21 +659,27 @@ class TestSiteDocsParity(unittest.TestCase):
         )
         self.assertNotIn("/home/", readme_text, "README.md must not contain local /home/ paths")
 
-        # 3. Verify all 3 CI badge links in README.md match actual .github/workflows/*.yml filenames
+        # 3. Verify all 3 CI badge images and clickable targets in README.md match .github/workflows/*.yml
         actual_workflows = sorted(p.name for p in WORKFLOWS_DIR.glob("*.yml"))
-        badge_workflows = sorted(
-            set(
-                re.findall(
-                    r"https://github\.com/buguj23/LumaCinema/actions/workflows/([A-Za-z0-9_.-]+\.yml)/badge\.svg",
-                    readme_text,
-                )
-            )
-        )
+        badge_workflows, target_workflows = extract_readme_workflow_links(readme_text)
         self.assertEqual(
             badge_workflows,
             actual_workflows,
-            f"README.md CI badge workflows {badge_workflows} != .github/workflows {actual_workflows}",
+            f"README.md CI badge image workflows {badge_workflows} != .github/workflows {actual_workflows}",
         )
+        self.assertEqual(
+            target_workflows,
+            actual_workflows,
+            f"README.md CI badge link targets {target_workflows} != .github/workflows {actual_workflows}",
+        )
+        # Synthetic negative regression check: missing workflow badges must be detected.
+        synthetic_missing = (
+            "[![Cross-Distro](https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml/badge.svg)]"
+            "(https://github.com/buguj23/LumaCinema/actions/workflows/ci-cross-distro.yml)"
+        )
+        syn_svgs, syn_targets = extract_readme_workflow_links(synthetic_missing)
+        self.assertNotEqual(syn_svgs, actual_workflows)
+        self.assertNotEqual(syn_targets, actual_workflows)
 
         # 4. Zero live backdrop-filter: blur regressions in site/public/
         for asset_path in sorted(SITE_DIR.rglob("*")):
@@ -678,25 +756,27 @@ class TestSiteDocsParity(unittest.TestCase):
     def test_architecture_hil_caption_matches_snippet(self) -> None:
         arch_text, _ = self.site_pages["architecture.html"]
         self.assertIn("hil_hardware_evidence.json", arch_text)
-        self.assertIn("scripts/luma-hil-check.sh --check-native-hdr", arch_text)
-        self.assertIn("Archived Native HDR10-to-SDR HIL Evidence", arch_text)
-        self.assertIn("not active flagship HDR-01 work", arch_text)
+        self.assertIn("scripts/luma-hil-check.sh", arch_text)
+        self.assertNotIn("--check-native-hdr", arch_text)
         self.assertNotIn(
             "Experimental Native HDR10 Probe Output",
             arch_text,
-            "site/public/architecture.html must frame retained HIL evidence as archived frozen-engine baseline",
+            "site/public/architecture.html must not reference removed experimental native HDR10 probe output",
         )
         self.assertNotIn(
-            ">luma-cinema --native-video-engine --self-test --dump-pipeline-json<",
+            "--native-video-engine",
             arch_text,
-            "site/public/architecture.html must not pair --dump-pipeline-json caption with HIL JSON output",
+            "site/public/architecture.html must not reference removed --native-video-engine flag",
         )
 
     def test_route_a_docs_and_site_parity(self) -> None:
+        self.assertFalse(
+            NATIVE_ENGINE_MD.exists(),
+            "Removed docs/NATIVE_PLACEBO_ENGINE.md must not be reintroduced",
+        )
         readme_text = README_MD.read_text(encoding="utf-8")
         arch_md_text = ARCH_MD.read_text(encoding="utf-8")
         arch_bottom_text = ARCH_BOTTOM_MD.read_text(encoding="utf-8")
-        native_md_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
         index_html, _ = self.site_pages["index.html"]
         arch_html, _ = self.site_pages["architecture.html"]
 
@@ -708,54 +788,49 @@ class TestSiteDocsParity(unittest.TestCase):
             arch_bottom_text,
         )
 
-        # 2. Prominent top-level freeze banner in docs/NATIVE_PLACEBO_ENGINE.md
-        native_header = "\n".join(native_md_text.splitlines()[:15])
-        self.assertIn("ROUTE A FREEZE NOTICE", native_header)
-        self.assertIn("NativeVideoEngine", native_header)
-        self.assertIn("no new feature investment", native_header.lower())
-        self.assertNotIn(
-            "HDR-01 remains an experimental, default-off second engine.",
-            native_md_text,
-            "docs/NATIVE_PLACEBO_ENGINE.md must not frame HDR-01 as an active experimental milestone",
-        )
-
-        # 3. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
+        # 2. Consistent Route A 3-tier playback matrix across docs & site
         mpv_route_a_flags = "--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan"
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
-            ("docs/NATIVE_PLACEBO_ENGINE.md", native_md_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
         ):
             self.assertIn("Route A", text, f"{label} missing Route A architectural framing")
             self.assertIn("Tier 0", text, f"{label} missing Route A Tier 0 entry")
             self.assertIn("Tier 1", text, f"{label} missing Route A Tier 1 entry")
-            self.assertIn("Frozen", text, f"{label} missing Frozen NativeVideoEngine tier")
+            self.assertIn("Tier 2", text, f"{label} missing Route A Tier 2 entry")
             self.assertIn(
                 "WaylandSubsurfaceMpvHost",
                 text,
-                f"{label} missing planned Tier 0 WaylandSubsurfaceMpvHost reference",
+                f"{label} missing Tier 0 WaylandSubsurfaceMpvHost reference",
             )
             self.assertIn("wl_subsurface", text, f"{label} missing wl_subsurface reference")
             self.assertIn(mpv_route_a_flags, text, f"{label} missing stock Vulkan mpv Route A flags")
-            self.assertIn("NativeVideoEngine", text, f"{label} missing NativeVideoEngine freeze reference")
-            self.assertIn("frozen", text.lower(), f"{label} missing explicit NativeVideoEngine freeze notice")
 
-        # 4. Separate shipped main baseline from planned Route A target and reject pre-Route-A flagship framing
+        # 3. Reject reintroduced removed NativeVideoEngine flags/options in active docs & site
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
+            ("site/public/downloads.html", self.site_pages["downloads.html"][0]),
+            ("site/public/compliance.html", self.site_pages["compliance.html"][0]),
         ):
-            self.assertIn(
-                "not yet shipped in",
-                text.lower(),
-                f"{label} must clearly separate planned WaylandSubsurfaceMpvHost from shipped main baseline",
-            )
+            for forbidden in (
+                "ENABLE_NATIVE_PLACEBO_ENGINE",
+                "--native-video-engine",
+                "LUMA_NATIVE_VIDEO_ENGINE",
+                "NATIVE_PLACEBO_ENGINE.md",
+                "--check-native-hdr",
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    text,
+                    f"Removed NativeVideoEngine reference {forbidden!r} found in {label}",
+                )
 
         self.assertNotIn("Dual-Engine Precision Pipeline", index_html)
         self.assertNotIn("DUAL-BACKEND CONTRACT", arch_html)
@@ -879,6 +954,41 @@ class TestSiteDocsParity(unittest.TestCase):
             f"RUST &ge; {rust_msrv}",
             downloads_text,
             f"site/public/downloads.html missing declared Rust MSRV 'RUST &ge; {rust_msrv}'",
+        )
+
+    def test_hub_provider_docs_match_wired_modules(self) -> None:
+        wired_modules = extract_wired_provider_modules(
+            HUB_PROVIDERS_DIR,
+            HUB_PROVIDERS_MOD_RS.read_text(encoding="utf-8"),
+        )
+        self.assertTrue(
+            {"plex", "subsonic", "subtitles"}.issubset(wired_modules),
+            f"Expected plex, subsonic, subtitles in hub/src/providers/, found {sorted(wired_modules)}",
+        )
+
+        ref_doc_text = REFERENCES_BOTTOM_MD.read_text(encoding="utf-8")
+        cfg_doc_text = CONFIG_EXTENSIONS_MD.read_text(encoding="utf-8")
+        self.assertEqual(
+            find_stale_provider_doc_claims(ref_doc_text, cfg_doc_text, wired_modules),
+            [],
+            "Provider docs drifted from wired hub/src/providers/ modules",
+        )
+
+        # Synthetic negative regression checks must catch reverting wired providers to reserved.
+        stale_ref = (
+            "| [Plex mpv shim](x) | MIT | 2025 | d | Future Plex provider | Reserved; no claim of current Plex support |\n"
+            "| [Navidrome](x) | GPL | 2026 | d | Future client | Reserved; not implemented by a fake provider |\n"
+            "| [OpenSubsonic](x) | Apache-2.0 | 2026 | d | Provider interface | Reserved |\n"
+        )
+        stale_cfg = (
+            "Native Placebo/subsurface, Navidrome, remote progress/subtitle synchronization, "
+            "lyric rendering and full configuration migrations require separate real implementations."
+        )
+        stale_findings = find_stale_provider_doc_claims(stale_ref, stale_cfg, wired_modules)
+        self.assertGreaterEqual(
+            len(stale_findings),
+            6,
+            f"Synthetic stale provider docs must be flagged, got: {stale_findings}",
         )
 
     def test_site_theme_tokens_match_theme_qml_and_wcag_aa_contrast(self) -> None:

@@ -1,6 +1,8 @@
 #include "audio/AudioCapabilityProbe.hpp"
+#include "audio/AudioMeterTap.hpp"
 #include "audio/AudioOutputArbiter.hpp"
 #include "audio/AudioTypes.hpp"
+#include "audio/PipeWireInit.hpp"
 #include "audio/dsp/AudioDspPipeline.hpp"
 #include "audio/dsp/CamillaDspManager.hpp"
 #include "audio/dsp/DspConfig.hpp"
@@ -100,6 +102,26 @@ void expect(bool cond, const char *desc) {
 }
 
 using namespace luma;
+
+void testAudioMeterTapLazyPipeWireInit() {
+    expect(pipeWireInitCallCountForTest() == 0,
+           "PipeWire is not initialized before AudioMeterTap or PipeWireController activation");
+    AudioMeterTap tap(nullptr);
+    expect(pipeWireInitCallCountForTest() == 0,
+           "AudioMeterTap construction does not eagerly invoke pw_init()");
+    std::vector<std::thread> workers;
+    workers.reserve(4);
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([]() { ensurePipeWireInitialized(); });
+    }
+    tap.setEnabled(true);
+    tap.setEnabled(false);
+    for (auto &t : workers) {
+        t.join();
+    }
+    expect(pipeWireInitCallCountForTest() == 1,
+           "Concurrent PipeWire init and AudioMeterTap activation invoke pw_init() exactly once");
+}
 
 void testGpuDeviceIdentity() {
     GpuDeviceIdentity vulkan;
@@ -1101,9 +1123,9 @@ void testPipelineDiagnosticsSchemaV1() {
     }
     const QJsonObject inv = root.value(QStringLiteral("invariants")).toObject();
     const QJsonObject levels = root.value(QStringLiteral("capabilities")).toObject();
-    expect(!levels.value(QStringLiteral("nativePlaceboEngine")).toObject().value(QStringLiteral("available")).toBool()
+    expect(!levels.contains(QStringLiteral("nativePlaceboEngine"))
                && !levels.value(QStringLiteral("waylandExplicitSync")).toObject().value(QStringLiteral("active")).toBool(),
-           "Capability grading distinguishes reserved interfaces and advertised protocols from active features");
+           "Capability grading omits removed nativePlaceboEngine and distinguishes advertised protocols from active features");
     PipelineDiagnosticReport sharing = rep;
     sharing.system.gpu.dmabufZeroCopy = true;
     sharing.system.gpu.rhiBackend = QStringLiteral("vulkan");
@@ -1938,6 +1960,7 @@ void testPendingWaylandSyncTeardownStress() {
 int main(int argc, char **argv) {
     QCoreApplication app(argc, argv);
 
+    testAudioMeterTapLazyPipeWireInit();
     testGpuDeviceIdentity();
     testCapabilityProbeAndJson();
     testDecodePolicyEngineAndQuirks();

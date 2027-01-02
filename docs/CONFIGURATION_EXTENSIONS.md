@@ -77,7 +77,10 @@ later work.
 ## Remaining contracts
 
 Audio bridges/latency/bypass interfaces remain intact; further audio detail is
-deferred by the latest amendment. Native Placebo/subsurface, Navidrome, remote
-progress/subtitle synchronization, lyric rendering and full configuration
-migrations require separate real implementations and validation. Reserved
+deferred by the latest amendment. Plex (`hub/src/providers/plex.rs`),
+Navidrome/OpenSubsonic (`hub/src/providers/subsonic.rs`), and remote/online
+subtitle search & download (`hub/src/providers/subtitles.rs`) are wired in the
+hub. Protocol-aware SMB/NFS/SFTP delegation, executable/provider add-on
+signing/isolation, lyric rendering, and full configuration migrations remain
+reserved and require separate real implementations and validation. Reserved
 interfaces are not advertised as working backends.

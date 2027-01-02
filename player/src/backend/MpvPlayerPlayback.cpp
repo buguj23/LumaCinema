@@ -1,9 +1,5 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
-#include "backend/MpvPlayerNative.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVideoEngine.hpp"
-#endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
@@ -62,7 +58,7 @@ PlaybackSession::Request MpvPlayerController::makeSessionRequest(const QString &
     req.originalTarget = target;
     req.safePath = trimmedLogical.isEmpty() ? UrlSanitizer::redact(target)
                                             : UrlSanitizer::redact(trimmedLogical);
-    req.httpHeaders = httpHeaders;
+    req.httpHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(httpHeaders);
     req.sourceId = sourceId;
     req.resumeSec = (std::isfinite(resumeSec) && resumeSec > 0.0) ? resumeSec : 0.0;
     const double cleanStart = (std::isfinite(clipStartSec) && clipStartSec > 0.0) ? clipStartSec : 0.0;
@@ -159,7 +155,6 @@ void MpvPlayerController::loadMediaDirectHdr(const QString &pathOrUrl,
     }
     flushProgress();
     clearPreQueuedEntries(true);
-    cancelNativePlayback();
     m_autoSubsurfaceLaunchPending = false;
     if (m_directHdrActive) {
         stopDirectPlayback();
@@ -197,13 +192,7 @@ void MpvPlayerController::loadLiveChannel(const QString &url,
                                           const QString &channelName,
                                           const QString &userAgent,
                                           const QString &referrer) {
-    QStringList hdrs;
-    if (!userAgent.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("User-Agent: %1").arg(userAgent.trimmed());
-    }
-    if (!referrer.trimmed().isEmpty()) {
-        hdrs << QStringLiteral("Referer: %1").arg(referrer.trimmed());
-    }
+    const QStringList hdrs = MpvAsyncHelpers::buildLiveChannelHeaders(userAgent, referrer);
     loadMedia(url, 0.0, channelName, hdrs, 0, true);
 }
 
@@ -235,17 +224,12 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         return;
     }
 
-    ensureInitialized();
-    if (!m_mpv) return;
-
     if (!consumeQueueLoadMatch(pathOrUrl, sourceId, clipStartSec, clipEndSec, logicalPath)) {
         resetQueueState();
     }
     flushProgress();
     clearPreQueuedEntries(false);
-    cancelNativePlayback();
     m_autoSubsurfaceLaunchPending = false;
-    m_native->fallbackAudio = m_native->fallbackSubtitle = -2;
     if (m_directHdrActive) {
         stopDirectPlayback();
     }
@@ -271,15 +255,6 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
     m_isAudioOnly = req.audioOnly;
     m_isLiveStream = req.liveStream;
 
-    if (nativeVideoEngineEnabled()) {
-        if (resolveSessionStream(req, false) || tryNativePlayback(req)) {
-            emit mediaStateChanged();
-            emit mediaInfoChanged();
-            emit tracksChanged();
-            return;
-        }
-    }
-
     // Tier 0: Default Wayland single-window subsurface routing when Wayland + wl_subcompositor
     // are available (strictly capability-based; falls back cleanly to Tier 2 on failure).
     if (evaluateDefaultPlaybackRoute(req, forceEmbeddedFallback) == DefaultPlaybackRoute::WaylandSubsurface) {
@@ -302,6 +277,9 @@ void MpvPlayerController::loadMediaInternal(const QString &pathOrUrl,
         }
         return;
     }
+
+    ensureInitialized();
+    if (!m_mpv) return;
 
     if (!m_renderContextReady && !m_isAudioOnly) {
         m_session.deferUntilRenderContextReady(req);
@@ -389,22 +367,14 @@ bool MpvPlayerController::resolveSessionStream(const PlaybackSession::Request &r
             m_session.setPhase(PlaybackSession::Phase::Loading);
             m_currentSourceId = effective.sourceId;
             if (directHdr) launchCinemaDirectHdrInternal(m_autoSubsurfaceLaunchPending);
-            else if (!tryNativePlayback(effective)) loadMediaDirectToMpv(effective);
+            else loadMediaDirectToMpv(effective);
         });
     return true;
 }
 
 void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &req, bool preciseResume, std::optional<bool> paused) {
+    ensureInitialized();
     if (!m_mpv) return;
-    if (m_native->suppressMpv && !m_native->startingMpv) {
-        m_native->generation = m_session.generation();
-        m_native->pendingNative.reset();
-        m_native->pendingMpv = req;
-        m_native->desiredPaused = paused.value_or(false);
-        m_native->deadline.start();
-        continueNativeTransition();
-        return;
-    }
     const bool isRemote = req.target.contains(QStringLiteral("://"));
     CacheBudgetRequest cacheReq;
     if (req.liveStream) {
@@ -424,12 +394,8 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
     mpvSetStringAsync("demuxer-max-back-bytes",
                       QStringLiteral("%1MiB").arg(cacheDec.demuxerMaxBackBytesMB));
 
-    if (!req.httpHeaders.isEmpty()) {
-        const QByteArray joined = req.httpHeaders.join(QLatin1Char(',')).toUtf8();
-        mpvSetStringAsync("http-header-fields", joined);
-    } else {
-        mpvSetStringAsync("http-header-fields", "");
-    }
+    const QStringList cleanHeaders = MpvAsyncHelpers::sanitizeHttpHeaderList(req.httpHeaders);
+    mpvSetStringListAsync("http-header-fields", cleanHeaders);
 
     const double clipStart = (!m_isLiveStream && std::isfinite(req.clipStartSec) && req.clipStartSec > 0.0)
                                  ? req.clipStartSec
@@ -474,7 +440,7 @@ void MpvPlayerController::loadMediaDirectToMpv(const PlaybackSession::Request &r
 
     const QByteArray utf8 = req.target.toUtf8();
     const char *cmd[] = {"loadfile", utf8.constData(), "replace", nullptr};
-    mpv_command_async(m_mpv, m_native->startingMpv ? m_native->loadReply : 0, cmd);
+    mpv_command_async(m_mpv, 0, cmd);
 
     int pauseFlag = paused.value_or(false) ? 1 : 0;
     if (paused) m_paused = *paused;
@@ -653,16 +619,6 @@ void MpvPlayerController::togglePause() {
 }
 
 void MpvPlayerController::setPaused(bool pause) {
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        if (pause) flushProgress();
-        m_native->desiredPaused = m_paused = pause;
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (nativePlaybackSelected()) m_native->engine->setPaused(pause);
-#endif
-        syncTimers();
-        emit playbackStateChanged();
-        return;
-    }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     if (!tx->isIpcTransport()) {
@@ -699,7 +655,6 @@ void MpvPlayerController::stop() {
     clearPreQueuedEntries(true);
     m_alsaDetachedForPause = false;
     m_autoSubsurfaceLaunchPending = false;
-    cancelNativePlayback();
     stopDirectPlayback();
 
     // Clear ANY pending deferred load so closing before renderContextReady NEVER causes zombie playback!
@@ -813,19 +768,6 @@ void MpvPlayerController::seekAbsolute(double seconds) {
     if (wasEof) {
         emit playbackStateChanged();
     }
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        m_seekTarget = clamped;
-        m_seekPending = true;
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (nativePlaybackSelected()) m_native->engine->seekAbsolute(clamped);
-#endif
-        if (m_native->pendingNative) m_native->pendingNative->resumeSec = clamped;
-        if (m_native->pendingMpv) m_native->pendingMpv->resumeSec = clamped;
-        if (m_native->startingMpv) deferNativeUnsupported(QStringLiteral("seek during fallback"), [this, clamped] { seekAbsolute(clamped); });
-        emit seekPendingChanged();
-        applyPositionUpdate(clamped, /*forceEmitPosition=*/true, /*forceEmitSeconds=*/true);
-        return;
-    }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     if (!tx->isIpcTransport()) {
@@ -846,7 +788,6 @@ void MpvPlayerController::seekAbsolute(double seconds) {
 
 void MpvPlayerController::seekRelative(double deltaSeconds) {
     if (!std::isfinite(deltaSeconds)) return;
-    if (nativePlaybackSelected() || nativeTransitionPending()) { seekAbsolute(m_position + deltaSeconds); return; }
     if (isBoundedClipActive()) {
         seekAbsolute(m_position + deltaSeconds);
         showOsd(deltaSeconds >= 0 ? QStringLiteral("快进 %1 秒").arg(static_cast<int>(std::round(deltaSeconds)))
@@ -878,7 +819,6 @@ void MpvPlayerController::seekFraction(double frac) {
 }
 
 void MpvPlayerController::frameStep() {
-    if (deferNativeUnsupported(QStringLiteral("frame step"), [this] { frameStep(); })) return;
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     tx->command({QStringLiteral("frame-step")});
@@ -886,7 +826,6 @@ void MpvPlayerController::frameStep() {
 }
 
 void MpvPlayerController::frameBackStep() {
-    if (deferNativeUnsupported(QStringLiteral("reverse frame step"), [this] { frameBackStep(); })) return;
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     tx->command({QStringLiteral("frame-back-step")});
@@ -898,12 +837,6 @@ void MpvPlayerController::setVolume(double vol) {
     vol = std::clamp(vol, 0.0, 150.0);
     if (qFuzzyCompare(m_volume + 1.0, vol + 1.0) && !m_muted) return;
     m_volume = vol;
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        if (m_muted && vol > 0.0) m_muted = false;
-        if (nativePlaybackSelected()) { m_native->engine->setVolume(vol); m_native->engine->setMuted(m_muted); }
-    } else
-#endif
     if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
         if (m_muted && vol > 0.0) {
             m_muted = false;
@@ -918,11 +851,6 @@ void MpvPlayerController::setVolume(double vol) {
 void MpvPlayerController::setMuted(bool mute) {
     if (m_muted == mute) return;
     m_muted = mute;
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        if (nativePlaybackSelected()) m_native->engine->setMuted(mute);
-    } else
-#endif
     if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
         tx->setPropertyBool("mute", mute);
     }
@@ -935,7 +863,6 @@ void MpvPlayerController::setReplayGainMode(const QString &mode) {
                              ? mode
                              : QStringLiteral("no");
     if (m_replayGainMode == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("ReplayGain"), [this, mode] { setReplayGainMode(mode); })) return;
     m_replayGainMode = norm;
     if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
         tx->setPropertyString("replaygain", m_replayGainMode);
@@ -950,7 +877,6 @@ void MpvPlayerController::setSpeed(double spd) {
     if (!std::isfinite(spd)) return;
     spd = std::clamp(spd, 0.25, 4.0);
     if (qFuzzyCompare(m_speed, spd)) return;
-    if (deferNativeUnsupported(QStringLiteral("playback speed"), [this, spd] { setSpeed(spd); })) return;
     m_speed = spd;
     if (auto *tx = activeTransport(); tx && tx->isAvailable()) {
         tx->setPropertyDouble("speed", spd);
@@ -962,17 +888,6 @@ void MpvPlayerController::setSpeed(double spd) {
 void MpvPlayerController::setHwdecEnabled(bool enabled) {
     if (m_hwdecEnabled == enabled) return;
     m_hwdecEnabled = enabled;
-    if (nativePlaybackSelected()) {
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (m_native->engine) {
-            m_native->engine->applyHwdecOption(enabled ? QStringLiteral("auto") : QStringLiteral("no"));
-            refreshNativeMetadata();
-        }
-#endif
-        emit mediaInfoChanged();
-        showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
-        return;
-    }
     applyHwDecRouting(m_mediaInfo.value(QStringLiteral("videoCodec")).toString());
     emit mediaInfoChanged();
     showOsd(enabled ? QStringLiteral("已开启硬件解码") : QStringLiteral("已切换为 CPU 软解"));
@@ -1105,7 +1020,6 @@ void MpvPlayerController::flushProgress() {
 }
 
 void MpvPlayerController::takeScreenshot(const QString &outputPath) {
-    if (deferNativeUnsupported(QStringLiteral("mpv screenshot"), [this, outputPath] { takeScreenshot(outputPath); })) return;
     const QString mode = m_screenshotMode;
     const QString ext = (m_screenshotFormat == QStringLiteral("webp") || m_screenshotFormat == QStringLiteral("jxl"))
                             ? m_screenshotFormat
@@ -1155,9 +1069,6 @@ void MpvPlayerController::launchCinemaDirectHdr() {
 }
 
 void MpvPlayerController::launchCinemaDirectHdrInternal(bool autoRoutedSubsurface) {
-    if (deferNativeUnsupported(QStringLiteral("external Direct HDR"), [this, autoRoutedSubsurface] {
-            launchCinemaDirectHdrInternal(autoRoutedSubsurface);
-        })) return;
     if (m_currentPath.isEmpty()) return;
     if (m_session.phase() == PlaybackSession::Phase::Resolving) {
         showOsd(QStringLiteral("正在解析媒体流，请稍后重试"));

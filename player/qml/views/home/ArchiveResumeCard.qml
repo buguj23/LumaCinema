@@ -166,7 +166,7 @@ Item {
             anchors.bottom: parent.bottom; anchors.bottomMargin: 14
             color: cardMa.containsMouse ? "#ffffff" : "#f2ffffff"
             scale: card.hovered ? 1.06 : 1.0
-            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutBack } }
+            Behavior on scale { enabled: !Theme.reducedMotion; NumberAnimation { duration: Theme.durFeedbackSlow; easing.type: Theme.easeOutEmphasized } }
 
             VectorIcon { anchors.centerIn: parent; name: "play"; size: 20; color: "#14181a" }
 

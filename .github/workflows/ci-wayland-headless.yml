@@ -95,7 +95,7 @@ jobs:
           player_bin="build-ci-headless/player/luma-cinema"
           test -x "$player_bin"
           if compgen -G "build-ci-headless/player/libluma-placebo-libav.so*" > /dev/null; then
-            echo "[FAIL] Unexpected libluma-placebo-libav helper built in default frozen configuration" >&2
+            echo "[FAIL] Unexpected libluma-placebo-libav helper built" >&2
             exit 1
           fi
           needed="$(readelf -d "$player_bin" | awk '/\(NEEDED\)/ { print }')"

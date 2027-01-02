@@ -71,14 +71,16 @@ Item {
     property string nextEpDismissedForPath: ""
     property real watchedSeconds: 0.0
     property string watchedPath: ""
+    property double watchSegmentStartMs: -1
     property int pausedClockTick: 0
     property string activeAspectGuide: "off"
+    property bool suppressNextPauseRipple: false
     readonly property bool midnightMode: !!(PipeWire && PipeWire.nightModeEnabled)
 
-    function captureScrapbookMoment() {
+    function captureScrapbookMoment(instant) {
         if (!Player.hasMedia || Player.isAudioOnly || Player.isLiveStream) return
         var subLine = Player.currentSubtitleText()
-        if (!Theme.reducedMotion) shutterFlashAnim.restart()
+        if (!instant && !Theme.reducedMotion) shutterFlashAnim.restart()
         Hub.captureScrapbookFrame(Player.currentPath, Player.mediaTitle, Player.position, subLine, "")
     }
 
@@ -149,17 +151,45 @@ Item {
         return parts.join(" · ")
     }
 
-    Timer {
-        id: watchAccumulator
-        interval: 1000
-        repeat: true
-        running: Player.hasMedia && !Player.paused && !Player.eofReached && !Player.isLiveStream
-        onTriggered: {
-            if (Player.currentPath === playerRoot.watchedPath) {
-                playerRoot.watchedSeconds += 1.0
-            }
+    function flushWatchSegment(nowMs) {
+        if (playerRoot.watchSegmentStartMs >= 0) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            playerRoot.watchedSeconds += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+            playerRoot.watchSegmentStartMs = -1
         }
     }
+
+    function syncWatchTracking(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            playerRoot.watchSegmentStartMs = -1
+            playerRoot.watchedPath = Player.currentPath
+            playerRoot.watchedSeconds = 0.0
+        }
+        var active = Player.hasMedia && !Player.paused && !Player.eofReached
+                     && !Player.isLiveStream && Player.currentPath.length > 0
+        if (active) {
+            if (playerRoot.watchSegmentStartMs < 0) {
+                playerRoot.watchSegmentStartMs = (nowMs !== undefined) ? nowMs : Date.now()
+            }
+        } else {
+            playerRoot.flushWatchSegment(nowMs)
+        }
+    }
+
+    function currentWatchedSeconds(nowMs) {
+        if (Player.currentPath !== playerRoot.watchedPath) {
+            return 0.0
+        }
+        var total = playerRoot.watchedSeconds
+        if (playerRoot.watchSegmentStartMs >= 0 && Player.hasMedia && !Player.paused
+            && !Player.eofReached && !Player.isLiveStream) {
+            var t = (nowMs !== undefined) ? nowMs : Date.now()
+            total += Math.max(0.0, (t - playerRoot.watchSegmentStartMs) / 1000.0)
+        }
+        return total
+    }
+
+    Component.onCompleted: playerRoot.syncWatchTracking()
 
     signal backToLibrary()
     signal toggleFullscreen()
@@ -250,9 +280,9 @@ Item {
             if (Player.resumedFromSec > 5.0) resumeCueTimer.restart()
         }
         function onMediaStateChanged() {
-            if (Player.currentPath !== playerRoot.watchedPath) {
-                playerRoot.watchedPath = Player.currentPath
-                playerRoot.watchedSeconds = 0.0
+            var pathChanged = (Player.currentPath !== playerRoot.watchedPath)
+            playerRoot.syncWatchTracking()
+            if (pathChanged) {
                 playerRoot.syncPlaybackAmbient()
                 if (Player.currentPath.length > 0 && !Player.isAudioOnly && !Theme.reducedMotion) {
                     cinemaOpeningAnim.restart()
@@ -262,10 +292,13 @@ Item {
                 playerRoot.ticketCueVisible = false
             }
         }
+        function onPlaybackStateChanged() {
+            playerRoot.syncWatchTracking()
+        }
         function onPositionSecondsChanged() {
             var minWatch = Math.min(30.0, Player.duration * 0.5)
             if (!Player.isLiveStream && !Player.isAudioOnly && Player.duration >= 15.0 &&
-                playerRoot.watchedSeconds >= minWatch &&
+                playerRoot.currentWatchedSeconds() >= minWatch &&
                 Player.positionSeconds >= Player.duration * 0.90 &&
                 Player.currentPath.length > 0 &&
                 Player.currentPath !== playerRoot.ticketCueShownForPath) {
@@ -275,6 +308,9 @@ Item {
             }
         }
         function onPlaybackFinished(path, pos, dur, sourceId) {
+            if (path === playerRoot.watchedPath) {
+                playerRoot.flushWatchSegment()
+            }
             // Only auto-launch the Ticket Forging Ceremony if the viewer genuinely watched the film
             // (never on scrubbing to the final second!) AND not when auto-advancing to the next episode!
             var minWatch = (dur > 0) ? Math.min(30.0, dur * 0.5) : 30.0
@@ -593,7 +629,7 @@ Item {
         Loader {
             id: videoLoader
             anchors.fill: parent
-            active: Player.engineActive && !Player.externalDirectWindowActive
+            active: (Player.engineActive || Player.videoHoleActive) && !Player.externalDirectWindowActive
             sourceComponent: VideoViewportItem {
                 id: viewport
                 videoHoleMode: Player.videoHoleActive
@@ -681,7 +717,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     anchors.centerIn: parent
@@ -905,8 +941,8 @@ Item {
             visible: opacity > 0.005
             SequentialAnimation {
                 id: shutterFlashAnim
-                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.34; duration: 45; easing.type: Easing.OutQuad }
-                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.0; duration: 165; easing.type: Easing.OutCubic }
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.34; duration: 45; easing.type: Theme.easeOut }
+                NumberAnimation { target: shutterFlashOverlay; property: "opacity"; to: 0.0; duration: Theme.durFeedback; easing.type: Theme.easeOut }
             }
         }
 
@@ -1075,7 +1111,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     id: fatalErrCol
@@ -1116,14 +1152,10 @@ Item {
                                 var pos = Math.max(0, Player.position)
                                 Player.clearError()
                                 if (live) {
-                                    let ua = "", ref = ""
-                                    for (let i = 0; i < Hub.iptvChannels.length; ++i) {
-                                        if (Hub.iptvChannels[i].url === p) {
-                                            ua = Hub.iptvChannels[i].userAgent || ""
-                                            ref = Hub.iptvChannels[i].referrer || ""
-                                            break
-                                        }
-                                    }
+                                    let ch = Hub.iptvModel.findByUrl(p)
+                                    if (!ch || !ch.url) ch = Hub.playerIptvModel.findByUrl(p)
+                                    let ua = (ch && ch.userAgent) ? ch.userAgent : ""
+                                    let ref = (ch && ch.referrer) ? ch.referrer : ""
                                     Player.loadLiveChannel(p, t, ua, ref)
                                 } else {
                                     Player.loadMedia(p, pos, t, [], sid, false)
@@ -1193,8 +1225,8 @@ Item {
 
             ParallelAnimation {
                 id: rippleAnim
-                NumberAnimation { target: centerRipple; property: "scale"; from: 0.85; to: 1.14; duration: 260; easing.type: Easing.OutCubic }
-                NumberAnimation { target: centerRipple; property: "opacity"; from: 0.90; to: 0.0; duration: 260; easing.type: Easing.OutQuad }
+                NumberAnimation { target: centerRipple; property: "scale"; from: 0.85; to: 1.14; duration: Theme.durDrawerExit; easing.type: Theme.easeOut }
+                NumberAnimation { target: centerRipple; property: "opacity"; from: 0.90; to: 0.0; duration: Theme.durDrawerExit; easing.type: Theme.easeOut }
             }
 
             Connections {
@@ -1203,7 +1235,13 @@ Item {
                 function onPlaybackStateChanged() {
                     if (Player.hasMedia && Player.paused !== lastPaused) {
                         lastPaused = Player.paused
+                        if (playerRoot.suppressNextPauseRipple) {
+                            playerRoot.suppressNextPauseRipple = false
+                            return
+                        }
                         centerRipple.pulse(Player.paused)
+                    } else if (!Player.hasMedia) {
+                        playerRoot.suppressNextPauseRipple = false
                     }
                 }
             }
@@ -1225,21 +1263,27 @@ Item {
         }
 
         // Resume-From-xx:xx Floating Pill
-        Rectangle {
+        BentoMotion {
             id: resumeHintPill
             z: 28
-            visible: Player.hasMedia && Player.resumedFromSec > 5.0 && !Player.isLiveStream
+            active: Player.hasMedia && Player.resumedFromSec > 5.0 && !Player.isLiveStream
+            manageVisible: true
+            enterOffsetY: 8
             anchors.left: parent.left; anchors.bottom: parent.bottom
             anchors.leftMargin: 18; anchors.bottomMargin: playerRoot.bottomSafeMargin
-            height: 36; width: resRow.implicitWidth + 24; radius: 18
-            color: "#e612141a"; border.width: 1; border.color: "#44ffffff"
-            Row {
-                id: resRow
-                anchors.centerIn: parent; spacing: 10
-                Text { text: "已从 " + Theme.formatTime(Player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
-                IconButton {
-                    label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
-                    onClicked: { Player.seekAbsolute(0); Player.clearResumeHint() }
+            height: 36; width: resRow.implicitWidth + 24
+
+            Rectangle {
+                anchors.fill: parent; radius: 18
+                color: "#e612141a"; border.width: 1; border.color: "#44ffffff"
+                Row {
+                    id: resRow
+                    anchors.centerIn: parent; spacing: 10
+                    Text { text: "已从 " + Theme.formatTime(Player.resumedFromSec) + " 继续播放 · 按 Home 从头开始"; color: "#f3f5f8"; font.pixelSize: 12; anchors.verticalCenter: parent.verticalCenter }
+                    IconButton {
+                        label: "从头播放"; compact: true; buttonHeight: 24; onDarkSurface: true; active: true
+                        onClicked: { Player.seekAbsolute(0); Player.clearResumeHint() }
+                    }
                 }
             }
         }
@@ -1504,7 +1548,8 @@ Item {
         y: Math.min(Math.max(12, playerRoot.contextMenuY), Math.max(12, playerRoot.height - height - 16))
         width: 214
         height: ctxCol.implicitHeight + 16
-        radius: 12
+        motionActive: false
+        radius: Theme.radiusControlLg
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }

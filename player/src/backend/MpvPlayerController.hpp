@@ -50,8 +50,6 @@ class QTimer;
 namespace luma {
 
 class HubClient;
-struct NativePlaybackState;
-class NativeVulkanContext;
 
 // Lock-guarded render-thread frame-interval ring buffer shared with MpvRhiRenderer.
 // Records CPU clocks near the end of render(), keeps the last 300 intervals, and ignores
@@ -128,11 +126,6 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(bool directHdrActive READ directHdrActive NOTIFY backendChanged)
     Q_PROPERTY(bool videoHoleActive READ videoHoleActive NOTIFY backendChanged)
     Q_PROPERTY(bool externalDirectWindowActive READ externalDirectWindowActive NOTIFY backendChanged)
-    Q_PROPERTY(bool nativeVideoEngineEnabled READ nativeVideoEngineEnabled WRITE setNativeVideoEngineEnabled NOTIFY nativeVideoEngineChanged)
-    Q_PROPERTY(bool nativeVideoEngineAvailable READ nativeVideoEngineAvailable NOTIFY nativeVideoEngineChanged)
-    Q_PROPERTY(bool nativeVideoEngineActive READ nativeVideoEngineActive NOTIFY nativeVideoEngineChanged)
-    Q_PROPERTY(QString nativeVideoEngineReason READ nativeVideoEngineReason NOTIFY nativeVideoEngineChanged)
-    Q_PROPERTY(QVariantMap nativeVideoEngineDiagnostics READ nativeVideoEngineDiagnostics NOTIFY nativeVideoEngineChanged)
     Q_PROPERTY(bool hwdecEnabled READ hwdecEnabled WRITE setHwdecEnabled NOTIFY mediaInfoChanged)
     Q_PROPERTY(QString endAction READ endAction WRITE setEndAction NOTIFY playbackStateChanged)
     Q_PROPERTY(QString screenshotMode READ screenshotMode WRITE setScreenshotMode NOTIFY playbackStateChanged)
@@ -168,9 +161,9 @@ class MpvPlayerController : public QObject, public IVideoEngine {
     Q_PROPERTY(QString effectiveTargetPrimaries READ effectiveTargetPrimaries NOTIFY colorManagementChanged)
     Q_PROPERTY(QString shaderPreset READ shaderPreset WRITE setShaderPreset NOTIFY enhanceChanged)
     Q_PROPERTY(QString interpolationMode READ interpolationMode WRITE setInterpolationMode NOTIFY enhanceChanged)
-    Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable CONSTANT)
-    Q_PROPERTY(bool rifeAvailable READ rifeAvailable CONSTANT)
-    Q_PROPERTY(bool nvofAvailable READ nvofAvailable CONSTANT)
+    Q_PROPERTY(bool mvtoolsAvailable READ mvtoolsAvailable NOTIFY enhanceChanged)
+    Q_PROPERTY(bool rifeAvailable READ rifeAvailable NOTIFY enhanceChanged)
+    Q_PROPERTY(bool nvofAvailable READ nvofAvailable NOTIFY enhanceChanged)
     Q_PROPERTY(double toneLiftFactor READ toneLiftFactor NOTIFY enhanceChanged)
     Q_PROPERTY(int hdrAnalysisMode READ hdrAnalysisMode WRITE setHdrAnalysisMode NOTIFY enhanceChanged)
     Q_PROPERTY(bool abSplitEnabled READ abSplitEnabled WRITE setAbSplitEnabled NOTIFY enhanceChanged)
@@ -284,7 +277,6 @@ public:
     int currentSourceId() const { return m_currentSourceId; }
     QString mediaTitle() const { return m_mediaTitle; }
     QString backendMode() const {
-        if (nativePlaybackSelected()) return engineName();
         if (m_directHdrActive) {
             if (m_directLauncher) {
                 switch (m_directLauncher->activeEmbedMode()) {
@@ -499,23 +491,11 @@ public:
     Q_INVOKABLE void seekAbsolute(double seconds) override;
     VideoEngineKind engineKind() const override;
     bool supportsLibplacebo() const override {
-        return nativePlaybackSelected() || (m_directHdrActive && m_directLauncher->activeVideoOutput() == QLatin1String("gpu-next"));
+        return m_directHdrActive && m_directLauncher->activeVideoOutput() == QLatin1String("gpu-next");
     }
     bool supportsDolbyVisionP7() const override { return false; }
-    bool supportsVulkanDirectSurface() const override;
-    bool nativeVideoEngineEnabled() const;
-    bool nativeVideoEngineAvailable() const;
-    bool nativeVideoEngineActive() const;
-    QString nativeVideoEngineReason() const;
-    QVariantMap nativeVideoEngineDiagnostics() const;
-    Q_INVOKABLE void setNativeVideoEngineEnabled(bool enabled);
-    void setNativeVideoEngineCliOverride(bool enabled);
-    Q_INVOKABLE void restoreNativeVideoEnginePreference(bool enabled);
+    bool supportsVulkanDirectSurface() const override { return false; }
     PipeWireController *pipewireController() const { return m_pipewire; }
-    bool nativePlaybackSelected() const;
-    bool nativeTransitionPending() const;
-    void setNativeVideoVulkanContext(std::shared_ptr<NativeVulkanContext> context);
-    void setNativeVideoWindow(QQuickWindow *window);
     bool openMedia(const MediaOpenRequest &request) override;
     void applyHwdecOption(const QString &hwdecOption) override;
     void applyShaderChain(const QStringList &shaderPaths, bool linearDownscaling) override;
@@ -652,6 +632,10 @@ public:
     static QString resolveNvofPluginPathForTest() { return resolveNvofPluginPath(); }
     static int nvofResolveScanCountForTest();
     static void clearNvofPluginPathCacheForTest();
+    static int vapourSynthFsScanCountForTest();
+    static void resetVapourSynthFsScanCountForTest();
+    static int customShaderScanCountForTest();
+    static void resetCustomShaderScanCountForTest();
     int vapourSynthProbeStateForTest() const { return m_vsProbeState ? m_vsProbeState->load(std::memory_order_acquire) : 0; }
     void feedTimePosForTest(double rawPos);
     void flushPositionForTest(bool forceEmitSeconds = false) { flushPositionSignals(true, forceEmitSeconds); }
@@ -664,7 +648,6 @@ public:
     QString shaderPath(const QString &filename) const;
 
 signals:
-    void nativeVideoEngineChanged();
     void engineStateChanged();
     void mediaStateChanged();
     void resumeHintChanged();
@@ -705,21 +688,6 @@ private slots:
     void onAlsaDevicePreempted(int cardIndex);
 
 private:
-    void initializeNativePlayback();
-    void ensureNativeProbeSurface();
-    void cancelNativePlayback();
-    QString nativeCompatibilityReason(const PlaybackSession::Request &request) const;
-    bool tryNativePlayback(const PlaybackSession::Request &request, bool paused = false);
-    void startNativePlayback(PlaybackSession::Request request);
-    void continueNativeTransition();
-    void requestNativeFallback(const QString &reason);
-    bool deferNativeUnsupported(const QString &key, std::function<void()> action);
-    bool filterNativeMpvEvent(const mpv_event &event);
-    void nativeFallbackFileLoaded();
-    int mpvTrackIdForNativeStream(const QVariantList &tracks, int streamIndex) const;
-    void refreshNativeMetadata();
-    void applyNativeRenderSettings();
-    std::unique_ptr<NativePlaybackState> m_native;
     void initMpv();
     uint64_t nextAsyncPropertyReplyId();
     void mpvSetStringAsync(const char *prop,
@@ -731,6 +699,9 @@ private:
     void mpvSetStringAsync(const char *prop,
                            const QString &value,
                            std::function<void(int)> onReply = {});
+    void mpvSetStringListAsync(const char *prop,
+                               const QStringList &values,
+                               std::function<void(int)> onReply = {});
     void mpvGetAsync(const char *prop,
                      int format,
                      std::function<void(int, const QVariant &)> onReply);
@@ -768,11 +739,10 @@ private:
     void syncViewportHoleState();
     QString buildH273ColorUserData() const;
     QStringList resolvePresetShaderPaths(bool vulkanDp4aCapable) const;
-    static bool probeMvtoolsAvailable();
-    static bool probeRifeAvailable();
     static QString resolveNvofPluginPath();
-    bool probeNvofAvailable() const;
     void probeVapourSynthCapabilitiesAsync();
+    void refreshCustomShadersAsync();
+    void applyDiscoveredCustomShaders(const QStringList &found);
     bool isVsInterpolationActive() const;
     void autoDiscoverExternalSubtitles();
     void loadSyncedLyrics(const QString &mediaPath);
@@ -947,7 +917,9 @@ private:
     bool m_mvtoolsAvailable = false;
     bool m_rifeAvailable = false;
     bool m_nvofAvailable = false;
+    bool m_vsNvofPluginReady = false;
     std::shared_ptr<std::atomic<int>> m_vsProbeState = std::make_shared<std::atomic<int>>(0); // 0=Idle, 1=InFlight, 2=Done
+    std::shared_ptr<std::atomic<bool>> m_customShadersScanned = std::make_shared<std::atomic<bool>>(false);
     int m_hdrAnalysisMode = 0;
     bool m_abSplitEnabled = false;
     double m_abSplitPos = 0.5;

@@ -31,8 +31,22 @@ constexpr int kHistoryPageSize = 200;
 HubClient::HubClient(QObject *parent)
     : QObject(parent),
       m_libraryModel(new MediaLibraryModel(this)),
+      m_iptvModel(new IptvChannelModel(this)),
+      m_playerIptvModel(new IptvChannelModel(this)),
       m_emitter(std::make_shared<SafeEmitter<HubClient>>(this)) {
     m_libraryModel->setServerOrdered(true);
+    m_parsePool.setMaxThreadCount(1);
+    bool thresholdOk = false;
+    const qsizetype envThreshold = qEnvironmentVariable("LUMA_HUB_ASYNC_PARSE_THRESHOLD").trimmed().toLongLong(&thresholdOk);
+    if (thresholdOk && envThreshold > 0) {
+        m_asyncParseThresholdBytes = std::min<qsizetype>(envThreshold, 16 * 1024 * 1024);
+    }
+    m_iptvModel->setFetchCallbacks(
+        [this]() { return m_iptvPager.hasMore && !m_iptvPager.loading; },
+        [this]() { loadMoreIptv(); });
+    m_playerIptvModel->setFetchCallbacks(
+        [this]() { return m_playerIptvPager.hasMore && !m_playerIptvPager.loading; },
+        [this]() { loadMorePlayerIptv(); });
     const QString envSock = qEnvironmentVariable("LUMA_HUB_SOCKET").trimmed();
     m_socketPath = !envSock.isEmpty()
                        ? envSock
@@ -62,6 +76,15 @@ HubClient::HubClient(QObject *parent)
     connect(m_sortRefreshTimer, &QTimer::timeout, this, [this]() {
         if (!m_connected) return;
         refreshCurrentLibrary();
+    });
+
+    m_iptvImportEpgTimer = new QTimer(this);
+    m_iptvImportEpgTimer->setSingleShot(true);
+    m_iptvImportEpgTimer->setInterval(3000);
+    connect(m_iptvImportEpgTimer, &QTimer::timeout, this, [this]() {
+        if (m_iptvRequest.isCurrent(m_iptvImportEpgSeq)) {
+            refreshIptv(m_iptvPager.group, m_iptvPager.query);
+        }
     });
 
     m_reconnectTimer = new QTimer(this);
@@ -98,12 +121,17 @@ HubClient::HubClient(QObject *parent)
 }
 
 HubClient::~HubClient() {
+    m_connectionEpoch.fetch_add(1, std::memory_order_acq_rel);
     m_emitter->invalidate();
+    m_parsePool.clear();
+    m_parsePool.waitForDone();
+    m_responseQueue.clear();
     if (m_reconnectTimer) m_reconnectTimer->stop();
     if (m_watchdogTimer) m_watchdogTimer->stop();
     if (m_progressRetryTimer) m_progressRetryTimer->stop();
     if (m_thumbPollTimer) m_thumbPollTimer->stop();
     if (m_sortRefreshTimer) m_sortRefreshTimer->stop();
+    if (m_iptvImportEpgTimer) m_iptvImportEpgTimer->stop();
     if (m_sock) {
         m_sock->disconnect(this);
         m_sock->abort();
@@ -153,6 +181,10 @@ bool HubClient::isWatchdogTimerActiveForTest() const {
     return m_watchdogTimer && m_watchdogTimer->isActive();
 }
 
+bool HubClient::isThumbPollTimerActiveForTest() const {
+    return m_thumbPollTimer && m_thumbPollTimer->isActive();
+}
+
 void HubClient::setBackgroundIdle(bool idle) {
     if (m_backgroundIdle == idle) {
         return;
@@ -162,6 +194,10 @@ void HubClient::setBackgroundIdle(bool idle) {
         if (m_watchdogTimer) {
             m_watchdogTimer->stop();
         }
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
+        evictAllSecondaryCaches();
     } else if (m_connState == ConnState::Ready) {
         if (m_watchdogTimer) {
             m_watchdogTimer->start(m_watchdogIntervalMs);
@@ -169,7 +205,114 @@ void HubClient::setBackgroundIdle(bool idle) {
         if (!m_pingInFlight) {
             sendPing(true);
         }
+        if (m_pendingThumbs > 0) {
+            m_thumbPollFailures = 0;
+            m_thumbPollResumeOnReconnect = false;
+            if (m_thumbPollTimer) {
+                m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
+                if (!m_thumbPollTimer->isActive()) {
+                    m_thumbPollTimer->start();
+                }
+            }
+            pollThumbStatus();
+        }
     }
+}
+
+void HubClient::setAsyncParseThresholdForTest(qsizetype bytes) {
+    m_asyncParseThresholdBytes = std::max<qsizetype>(1, bytes);
+}
+
+void HubClient::bumpLibraryRevision() {
+    ++m_libraryRevision;
+    emit libraryRevisionChanged();
+}
+
+QVariantMap HubClient::lookupLibraryItem(const QString &path) const {
+    const QString cleanPath = path.trimmed();
+    if (cleanPath.isEmpty()) return {};
+    if (m_libraryModel) {
+        const QVariantMap item = m_libraryModel->rawItemByPath(cleanPath);
+        if (!item.isEmpty()) return item;
+    }
+    const auto catIt = m_catalogPathIndex.constFind(cleanPath);
+    if (catIt != m_catalogPathIndex.constEnd()) {
+        const int idx = catIt.value();
+        if (idx >= 0 && idx < m_catalogProjection.size()) {
+            return m_catalogProjection[idx].toVariantMap();
+        }
+    }
+    for (const QVariant &v : m_historyItems) {
+        const QVariantMap item = v.toMap();
+        if (item.value(QStringLiteral("path")).toString() == cleanPath) {
+            return item;
+        }
+    }
+    for (const QVariant &v : m_favoriteItems) {
+        const QVariantMap item = v.toMap();
+        if (item.value(QStringLiteral("path")).toString() == cleanPath) {
+            return item;
+        }
+    }
+    return {};
+}
+
+void HubClient::evictRouteCache(const QString &route) {
+    const QString r = route.trimmed().toLower();
+    if (r == QStringLiteral("history")) {
+        m_historyRequest.invalidate();
+        const bool hadData = !m_historyItems.isEmpty() || m_historyTotal != 0
+                             || m_historyHasMore || m_historyLoading || !m_historyNextCursor.isEmpty();
+        if (hadData) {
+            m_historyItems.clear();
+            m_historyTotal = 0;
+            m_historyHasMore = false;
+            m_historyLoading = false;
+            m_historyNextCursor.clear();
+            emit historyChanged();
+        }
+    } else if (r == QStringLiteral("favorites")) {
+        m_favoritesRequest.invalidate();
+        if (!m_favoriteItems.isEmpty()) {
+            m_favoriteItems.clear();
+            emit favoritesChanged();
+        }
+    } else if (r == QStringLiteral("tickets")) {
+        m_ticketsRequest.invalidate();
+        m_scrapbookRequest.invalidate();
+        m_dialogueCuesRequest.invalidate();
+        if (!m_tickets.isEmpty()) {
+            m_tickets.clear();
+            emit ticketsChanged();
+        }
+        if (!m_scrapbookFrames.isEmpty()) {
+            m_scrapbookFrames.clear();
+            emit scrapbookChanged();
+        }
+        if (!m_activeDialogueCues.isEmpty()) {
+            m_activeDialogueCues.clear();
+            emit activeDialogueCuesChanged();
+        }
+    } else if (r == QStringLiteral("search")) {
+        clearSearchResults();
+        clearDialogueHits();
+    } else if (r == QStringLiteral("player")) {
+        m_dialogueCuesRequest.invalidate();
+        if (!m_activeDialogueCues.isEmpty()) {
+            m_activeDialogueCues.clear();
+            emit activeDialogueCuesChanged();
+        }
+        clearSearchResults();
+        clearDialogueHits();
+    }
+}
+
+void HubClient::evictAllSecondaryCaches() {
+    evictRouteCache(QStringLiteral("history"));
+    evictRouteCache(QStringLiteral("favorites"));
+    evictRouteCache(QStringLiteral("tickets"));
+    evictRouteCache(QStringLiteral("search"));
+    evictRouteCache(QStringLiteral("player"));
 }
 
 void HubClient::setThumbPollIntervalForTest(int intervalMs) {
@@ -344,7 +487,116 @@ int extractFastJsonRpcId(const QByteArray &line) {
     }
     return 0;
 }
+struct ParsedJsonRpcLine {
+    bool valid = false;
+    int reqId = 0;
+    bool ok = false;
+    QVariantMap result;
+};
+
+ParsedJsonRpcLine parseJsonRpcLine(const QByteArray &line) {
+    ParsedJsonRpcLine out;
+    QJsonParseError err{};
+    const QJsonDocument doc = QJsonDocument::fromJson(line, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return out;
+    }
+    const QJsonObject obj = doc.object();
+    const int reqId = obj.value(QStringLiteral("id")).toInt(0);
+    if (reqId == 0) {
+        return out;
+    }
+    const bool transportOk = !obj.contains(QStringLiteral("error"));
+    QVariantMap result;
+    if (transportOk) {
+        result = obj.value(QStringLiteral("result")).toObject().toVariantMap();
+    } else {
+        const QJsonObject error = obj.value(QStringLiteral("error")).toObject();
+        result.insert(QStringLiteral("rpcErrorCode"), error.value(QStringLiteral("code")).toVariant());
+        result.insert(QStringLiteral("error"), error.value(QStringLiteral("message")).toString());
+    }
+    // JSON-RPC transport success is not business success: many hub methods return
+    // {"ok":false,"error":...} in `result`. Treat that as a failed operation so no
+    // caller shows a success toast or mutates local state on a rejected request.
+    bool ok = transportOk;
+    if (ok && result.contains(QStringLiteral("ok")) && !result.value(QStringLiteral("ok")).toBool()) {
+        ok = false;
+    }
+    out.valid = true;
+    out.reqId = reqId;
+    out.ok = ok;
+    out.result = std::move(result);
+    return out;
+}
 } // namespace
+
+void HubClient::drainResponseQueue() {
+    const uint64_t epoch = m_connectionEpoch.load(std::memory_order_acquire);
+    bool receivedAnyResponse = false;
+
+    while (!m_responseQueue.empty()) {
+        const auto &front = m_responseQueue.front();
+        const int st = front->status.load(std::memory_order_acquire);
+        if (st == ResponseSlot::Pending) {
+            break;
+        }
+        std::shared_ptr<ResponseSlot> slot = std::move(m_responseQueue.front());
+        m_responseQueue.pop_front();
+
+        if (slot->epoch != epoch) {
+            continue;
+        }
+        if (st == ResponseSlot::DroppedStale) {
+            receivedAnyResponse = true;
+            continue;
+        }
+        if (!slot->parsedValid) {
+            continue;
+        }
+
+        PendingRpc entry;
+        if (slot->hasEntry) {
+            entry = std::move(slot->entry);
+        } else {
+            auto it = m_pending.find(slot->parsedReqId);
+            if (it == m_pending.end()) {
+                continue;
+            }
+            entry = std::move(*it);
+            m_pending.erase(it);
+            if (entry.timer) {
+                entry.timer->stop();
+                entry.timer->deleteLater();
+                entry.timer = nullptr;
+            }
+        }
+
+        receivedAnyResponse = true;
+        if (entry.isStale && entry.isStale()) {
+            ++m_staleDroppedPreParseCount;
+            continue;
+        }
+
+        if (slot->promoteReady && m_connState == ConnState::TransportConnecting && !m_pingInFlight) {
+            m_connState = ConnState::Ready;
+            setConnectedState(true);
+        }
+        if (entry.cb) {
+            entry.cb(slot->ok, slot->result);
+        }
+        if (m_connectionEpoch.load(std::memory_order_acquire) != epoch) {
+            return;
+        }
+    }
+
+    if (receivedAnyResponse && m_connState == ConnState::Ready && m_watchdogTimer) {
+        if (m_backgroundIdle) {
+            m_watchdogTimer->stop();
+        } else {
+            m_watchdogTimer->start(m_watchdogIntervalMs);
+        }
+    }
+}
 
 void HubClient::onSocketReadyRead() {
     if (!m_sock) return;
@@ -361,6 +613,11 @@ void HubClient::onSocketReadyRead() {
         m_readBuf.append(m_sock->readAll());
     }
 
+    // Drain any already-settled leading slots (e.g. worker-dropped stale responses) before scanning.
+    if (!m_responseQueue.empty()) {
+        drainResponseQueue();
+    }
+
     // P3-06: O(n) read-cursor scan + single post-loop compaction eliminates O(n^2) per-line
     // remove(0, nl + 1) memmoves and avoids .left()/.trimmed() heap copies. Callbacks are
     // dispatched in FIFO order AFTER compacting m_readBuf so re-entrant handlers stay safe.
@@ -372,6 +629,16 @@ void HubClient::onSocketReadyRead() {
     };
     QVector<CompletedRpc> readyCallbacks;
     bool receivedRpcResponse = false;
+    bool enqueuedOrderedSlot = false;
+    const uint64_t currentEpoch = m_connectionEpoch.load(std::memory_order_acquire);
+
+    auto markPendingWakeOnDrop = [this]() {
+        for (const auto &pendingSlot : m_responseQueue) {
+            if (pendingSlot->status.load(std::memory_order_acquire) == ResponseSlot::Pending) {
+                pendingSlot->wakeOnDrop.store(true, std::memory_order_seq_cst);
+            }
+        }
+    };
 
     qsizetype readPos = 0;
     while (readPos < m_readBuf.size()) {
@@ -438,48 +705,126 @@ void HubClient::onSocketReadyRead() {
             }
         }
 
-        QJsonParseError err{};
-        const QJsonDocument doc = QJsonDocument::fromJson(lineView, &err);
-        if (err.error != QJsonParseError::NoError || !doc.isObject()) continue;
+        const bool shouldOffload = (lineView.size() >= m_asyncParseThresholdBytes);
+        if (shouldOffload) {
+            QByteArray lineCopy(lineView.constData(), lineView.size());
+            auto slot = std::make_shared<ResponseSlot>();
+            slot->epoch = currentEpoch;
+            std::function<bool()> isStaleFn;
+            if (fastId > 0) {
+                auto it = m_pending.find(fastId);
+                if (it != m_pending.end()) {
+                    PendingRpc entry = std::move(*it);
+                    m_pending.erase(it);
+                    if (entry.timer) {
+                        entry.timer->stop();
+                        entry.timer->deleteLater();
+                        entry.timer = nullptr;
+                    }
+                    isStaleFn = entry.isStale;
+                    slot->entry = std::move(entry);
+                    slot->hasEntry = true;
+                }
+            }
+            markPendingWakeOnDrop();
+            m_responseQueue.push_back(slot);
+            enqueuedOrderedSlot = true;
 
-        const QJsonObject obj = doc.object();
-        const int reqId = obj.value(QStringLiteral("id")).toInt(0);
-        if (reqId == 0) continue;
+            m_parsePool.start([this,
+                               emitter = m_emitter,
+                               slot = std::move(slot),
+                               lineCopy = std::move(lineCopy),
+                               isStaleFn = std::move(isStaleFn),
+                               currentEpoch]() {
+                if (m_connectionEpoch.load(std::memory_order_acquire) != currentEpoch) {
+                    return;
+                }
+                if (isStaleFn && isStaleFn()) {
+                    m_workerStaleDroppedCount.fetch_add(1, std::memory_order_acq_rel);
+                    slot->status.store(ResponseSlot::DroppedStale, std::memory_order_seq_cst);
+                    if (slot->wakeOnDrop.load(std::memory_order_seq_cst)) {
+                        emitter->post([currentEpoch](HubClient *self) {
+                            if (self->m_connectionEpoch.load(std::memory_order_acquire) == currentEpoch) {
+                                self->drainResponseQueue();
+                            }
+                        });
+                    }
+                    return;
+                }
 
-        auto it = m_pending.find(reqId);
+                ParsedJsonRpcLine parsed = parseJsonRpcLine(lineCopy);
+                if (m_connectionEpoch.load(std::memory_order_acquire) != currentEpoch) {
+                    return;
+                }
+                if (isStaleFn && isStaleFn()) {
+                    m_workerStaleDroppedCount.fetch_add(1, std::memory_order_acq_rel);
+                    slot->status.store(ResponseSlot::DroppedStale, std::memory_order_seq_cst);
+                    if (slot->wakeOnDrop.load(std::memory_order_seq_cst)) {
+                        emitter->post([currentEpoch](HubClient *self) {
+                            if (self->m_connectionEpoch.load(std::memory_order_acquire) == currentEpoch) {
+                                self->drainResponseQueue();
+                            }
+                        });
+                    }
+                    return;
+                }
+
+                slot->parsedValid = parsed.valid;
+                slot->parsedReqId = parsed.reqId;
+                slot->ok = parsed.ok;
+                slot->result = std::move(parsed.result);
+                slot->promoteReady = parsed.ok;
+                m_workerParsedCount.fetch_add(1, std::memory_order_acq_rel);
+                slot->status.store(ResponseSlot::Ready, std::memory_order_seq_cst);
+                emitter->post([currentEpoch](HubClient *self) {
+                    if (self->m_connectionEpoch.load(std::memory_order_acquire) == currentEpoch) {
+                        self->drainResponseQueue();
+                    }
+                });
+            });
+            continue;
+        }
+
+        ParsedJsonRpcLine parsed = parseJsonRpcLine(lineView);
+        if (!parsed.valid) continue;
+
+        auto it = m_pending.find(parsed.reqId);
         if (it == m_pending.end()) continue;
         PendingRpc entry = std::move(*it);
         m_pending.erase(it);
         if (entry.timer) {
             entry.timer->stop();
             entry.timer->deleteLater();
+            entry.timer = nullptr;
         }
         receivedRpcResponse = true;
         if (entry.isStale && entry.isStale()) {
             ++m_staleDroppedPreParseCount;
             continue;
         }
-        const bool transportOk = !obj.contains(QStringLiteral("error"));
-        QVariantMap result;
-        if (transportOk) {
-            result = obj.value(QStringLiteral("result")).toObject().toVariantMap();
-        } else {
-            const QJsonObject error = obj.value(QStringLiteral("error")).toObject();
-            result.insert(QStringLiteral("rpcErrorCode"), error.value(QStringLiteral("code")).toVariant());
-            result.insert(QStringLiteral("error"), error.value(QStringLiteral("message")).toString());
+
+        if (!m_responseQueue.empty()) {
+            auto slot = std::make_shared<ResponseSlot>();
+            slot->epoch = currentEpoch;
+            slot->hasEntry = true;
+            slot->entry = std::move(entry);
+            slot->parsedValid = true;
+            slot->parsedReqId = parsed.reqId;
+            slot->ok = parsed.ok;
+            slot->result = std::move(parsed.result);
+            slot->promoteReady = parsed.ok;
+            slot->status.store(ResponseSlot::Ready, std::memory_order_release);
+            markPendingWakeOnDrop();
+            m_responseQueue.push_back(std::move(slot));
+            enqueuedOrderedSlot = true;
+            continue;
         }
-        // JSON-RPC transport success is not business success: many hub methods return
-        // {"ok":false,"error":...} in `result`. Treat that as a failed operation so no
-        // caller shows a success toast or mutates local state on a rejected request.
-        bool ok = transportOk;
-        if (ok && result.contains(QStringLiteral("ok")) && !result.value(QStringLiteral("ok")).toBool()) {
-            ok = false;
-        }
+
         readyCallbacks.push_back(CompletedRpc{
             std::move(entry.cb),
-            ok,
-            result,
-            ok,
+            parsed.ok,
+            std::move(parsed.result),
+            parsed.ok,
         });
     }
 
@@ -500,6 +845,13 @@ void HubClient::onSocketReadyRead() {
         if (done.cb) {
             done.cb(done.ok, done.result);
         }
+        if (m_connectionEpoch.load(std::memory_order_acquire) != currentEpoch) {
+            return;
+        }
+    }
+
+    if (enqueuedOrderedSlot && !m_responseQueue.empty()) {
+        drainResponseQueue();
     }
 
     // Active hub traffic proves liveness: reset the watchdog countdown so we avoid redundant hub.ping wakeups.
@@ -513,9 +865,20 @@ void HubClient::onSocketReadyRead() {
 }
 
 void HubClient::failAllPending() {
+    m_connectionEpoch.fetch_add(1, std::memory_order_acq_rel);
+    m_parsePool.clear();
+    auto queuedCopy = std::move(m_responseQueue);
+    m_responseQueue.clear();
     auto pendingCopy = std::move(m_pending);
     m_pending.clear();
     m_writeQueue.clear();
+    for (auto &slot : queuedCopy) {
+        if (!slot || !slot->hasEntry) continue;
+        if (slot->status.load(std::memory_order_acquire) == ResponseSlot::DroppedStale) continue;
+        if (slot->entry.cb) {
+            slot->entry.cb(false, {});
+        }
+    }
     for (auto it = pendingCopy.begin(); it != pendingCopy.end(); ++it) {
         if (it->timer) {
             it->timer->stop();
@@ -595,7 +958,7 @@ void HubClient::startThumbPolling(int initialPending) {
     m_thumbPollFailures = 0;
     m_thumbPollResumeOnReconnect = false;
     emit thumbStatusChanged();
-    if (initialPending > 0) {
+    if (initialPending > 0 && !m_backgroundIdle) {
         m_thumbPollTimer->setInterval(m_thumbPollBaseIntervalMs);
         if (!m_thumbPollTimer->isActive()) {
             m_thumbPollTimer->start();
@@ -606,18 +969,11 @@ void HubClient::startThumbPolling(int initialPending) {
 }
 
 void HubClient::refreshLoadedLibraryArtwork() {
-    if (m_libraryItems.isEmpty()) {
+    if (!m_libraryModel || m_libraryModel->rawCount() == 0) {
         refreshCurrentLibrary();
         return;
     }
-    QVariantList paths;
-    paths.reserve(m_libraryItems.size());
-    for (const QVariant &v : m_libraryItems) {
-        const QString p = v.toMap().value(QStringLiteral("path")).toString();
-        if (!p.isEmpty()) {
-            paths.append(p);
-        }
-    }
+    const QVariantList paths = m_libraryModel->rawPaths();
     if (paths.isEmpty()) return;
 
     const uint64_t expectedGen = m_libRequest.token();
@@ -630,42 +986,9 @@ void HubClient::refreshLoadedLibraryArtwork() {
             const QVariantList patches = res.value(QStringLiteral("items")).toList();
             if (patches.isEmpty()) return;
 
-            bool rawChanged = false;
-            for (const QVariant &pv : patches) {
-                const QVariantMap pm = pv.toMap();
-                const QString p = pm.value(QStringLiteral("path")).toString();
-                if (p.isEmpty()) continue;
-                const auto idxIt = m_libraryPathIndex.constFind(p);
-                if (idxIt == m_libraryPathIndex.constEnd()) continue;
-                const int i = idxIt.value();
-                if (i < 0 || i >= m_libraryItems.size()) continue;
-                QVariantMap item = m_libraryItems[i].toMap();
-                bool touched = false;
-                for (const QString &k : {QStringLiteral("posterPath"), QStringLiteral("backdropPath"),
-                                         QStringLiteral("clearlogoPath"), QStringLiteral("accentColor")}) {
-                    const QString val = pm.value(k).toString();
-                    if (!val.isEmpty() && item.value(k).toString() != val) {
-                        item[k] = val;
-                        touched = true;
-                    }
-                }
-                const QVariantList badges = pm.value(QStringLiteral("badges")).toList();
-                if (!badges.isEmpty() && item.value(QStringLiteral("badges")).toList() != badges) {
-                    item[QStringLiteral("badges")] = badges;
-                    touched = true;
-                }
-                const double dur = pm.value(QStringLiteral("durationSec")).toDouble();
-                if (dur > 0.5 && std::abs(item.value(QStringLiteral("durationSec")).toDouble() - dur) > 0.5) {
-                    item[QStringLiteral("durationSec")] = dur;
-                    touched = true;
-                }
-                if (touched) {
-                    m_libraryItems[i] = item;
-                    rawChanged = true;
-                }
-            }
             const int rowsUpdated = m_libraryModel ? m_libraryModel->patchArtworkBatch(patches) : 0;
-            if (rawChanged || rowsUpdated > 0) {
+            if (rowsUpdated > 0) {
+                bumpLibraryRevision();
                 emit libraryChanged();
             }
         },
@@ -673,6 +996,12 @@ void HubClient::refreshLoadedLibraryArtwork() {
 }
 
 void HubClient::pollThumbStatus() {
+    if (m_backgroundIdle) {
+        if (m_thumbPollTimer) {
+            m_thumbPollTimer->stop();
+        }
+        return;
+    }
     callRpcAsync(QStringLiteral("library.thumb_status"), {}, 3000, [this](bool ok, const QVariantMap &res) {
         if (!ok) {
             // Bounded backoff retry (P2-01): NEVER stop permanently on a single transient timeout
@@ -681,7 +1010,7 @@ void HubClient::pollThumbStatus() {
             if (m_thumbPollFailures >= 5) {
                 m_thumbPollTimer->stop();
                 m_thumbPollResumeOnReconnect = true;
-            } else {
+            } else if (!m_backgroundIdle) {
                 const int backoff = std::min(10000, m_thumbPollBaseIntervalMs * (1 << std::min(m_thumbPollFailures, 4)));
                 m_thumbPollTimer->setInterval(backoff);
                 if (!m_thumbPollTimer->isActive()) {
@@ -828,14 +1157,7 @@ bool HubClient::patchHistoryProgressInPlace(const QString &path,
     if (m_lastHistStatus == QStringLiteral("watching") && finished) return false;
     if (m_lastHistStatus == QStringLiteral("finished") && !finished) return false;
 
-    QVariantMap item;
-    const auto libIt = m_libraryPathIndex.constFind(path);
-    if (libIt != m_libraryPathIndex.constEnd()) {
-        const int idx = libIt.value();
-        if (idx >= 0 && idx < m_libraryItems.size()) {
-            item = m_libraryItems[idx].toMap();
-        }
-    }
+    QVariantMap item = m_libraryModel ? m_libraryModel->rawItemByPath(path) : QVariantMap{};
     item[QStringLiteral("path")] = path;
     if (!title.isEmpty()) item[QStringLiteral("title")] = title;
     else if (item.value(QStringLiteral("title")).toString().isEmpty()) {
@@ -935,7 +1257,7 @@ void HubClient::dispatchDirtyProgress() {
                              if (res.value(QStringLiteral("enrichmentStarted")).toBool()) {
                                  m_pendingThumbs = std::max(m_pendingThumbs, 1);
                                  emit thumbStatusChanged();
-                                 if (!m_thumbPollTimer->isActive()) {
+                                 if (!m_backgroundIdle && !m_thumbPollTimer->isActive()) {
                                      m_thumbPollTimer->start();
                                  }
                              }
@@ -1171,15 +1493,19 @@ void HubClient::patchHistoryFavoritesInPlace(const QSet<QString> &paths, bool fa
         emit historyChanged();
     }
     bool allMutated = false;
-    for (int i = 0; i < m_allLibraryItems.size(); ++i) {
-        QVariantMap item = m_allLibraryItems[i].toMap();
-        if (paths.contains(item.value(QStringLiteral("path")).toString())) {
-            item[QStringLiteral("isFavorite")] = favorite;
-            m_allLibraryItems[i] = item;
-            allMutated = true;
+    for (const QString &p : paths) {
+        const auto catIt = m_catalogPathIndex.constFind(p);
+        if (catIt == m_catalogPathIndex.constEnd()) continue;
+        const int idx = catIt.value();
+        if (idx >= 0 && idx < m_catalogProjection.size()) {
+            if (m_catalogProjection[idx].isFavorite != favorite) {
+                m_catalogProjection[idx].isFavorite = favorite;
+                allMutated = true;
+            }
         }
     }
     if (allMutated) {
+        bumpLibraryRevision();
         emit allLibraryChanged();
     }
 }
@@ -1212,18 +1538,18 @@ void HubClient::patchFavoritesInPlace(const QStringList &paths, bool favorite) {
     }
 
     auto findCachedItem = [this](const QString &path, QVariantMap &out) -> bool {
-        const auto libIt = m_libraryPathIndex.constFind(path);
-        if (libIt != m_libraryPathIndex.constEnd()) {
-            const int idx = libIt.value();
-            if (idx >= 0 && idx < m_libraryItems.size()) {
-                out = m_libraryItems[idx].toMap();
+        if (m_libraryModel) {
+            const QVariantMap libItem = m_libraryModel->rawItemByPath(path);
+            if (!libItem.isEmpty()) {
+                out = libItem;
                 return true;
             }
         }
-        for (const QVariant &v : m_allLibraryItems) {
-            const QVariantMap item = v.toMap();
-            if (item.value(QStringLiteral("path")).toString() == path) {
-                out = item;
+        const auto catIt = m_catalogPathIndex.constFind(path);
+        if (catIt != m_catalogPathIndex.constEnd()) {
+            const int idx = catIt.value();
+            if (idx >= 0 && idx < m_catalogProjection.size()) {
+                out = m_catalogProjection[idx].toVariantMap();
                 return true;
             }
         }
@@ -1270,24 +1596,10 @@ void HubClient::toggleFavorite(const QString &path, int sourceId) {
                      if (ok) {
                          const bool fav = res.value(QStringLiteral("isFavorite")).toBool();
                          emit toastMessage(fav ? QStringLiteral("已加入收藏") : QStringLiteral("已取消收藏"), false);
-                         bool mutated = false;
-                         const auto idxIt = m_libraryPathIndex.constFind(path);
-                         if (idxIt != m_libraryPathIndex.constEnd()) {
-                             const int i = idxIt.value();
-                             if (i >= 0 && i < m_libraryItems.size()) {
-                                 if (!fav && m_lastLibFilter == QStringLiteral("favorites")) {
-                                     m_libraryItems.removeAt(i);
-                                     rebuildLibraryPathIndex();
-                                 } else {
-                                     QVariantMap item = m_libraryItems[i].toMap();
-                                     item[QStringLiteral("isFavorite")] = fav;
-                                     m_libraryItems[i] = item;
-                                 }
-                                 mutated = true;
-                             }
-                         }
+                         const bool mutated = m_libraryModel
+                                                  && m_libraryModel->patchFavorite({path}, fav, m_lastLibFilter == QStringLiteral("favorites"));
                          if (mutated) {
-                             m_libraryModel->patchFavorite({path}, fav, m_lastLibFilter == QStringLiteral("favorites"));
+                             bumpLibraryRevision();
                              emit libraryChanged();
                          }
                          patchHistoryFavoritesInPlace({path}, fav);
@@ -1315,43 +1627,11 @@ void HubClient::setFavoriteBatch(const QStringList &paths, bool favorite, int so
                          emit toastMessage(favorite ? QStringLiteral("已收藏全部 %1 集").arg(n)
                                                     : QStringLiteral("已取消全部 %1 集收藏").arg(n),
                                            false);
-                         QSet<QString> pathSet(paths.begin(), paths.end());
-                         bool mutated = false;
-                         const bool removeOnUnfav = (!favorite && m_lastLibFilter == QStringLiteral("favorites"));
-                         if (removeOnUnfav) {
-                             QList<int> toRemove;
-                             toRemove.reserve(pathSet.size());
-                             for (const QString &p : pathSet) {
-                                 const auto idxIt = m_libraryPathIndex.constFind(p);
-                                 if (idxIt != m_libraryPathIndex.constEnd()) {
-                                     const int i = idxIt.value();
-                                     if (i >= 0 && i < m_libraryItems.size()) {
-                                         toRemove.append(i);
-                                     }
-                                 }
-                             }
-                             if (!toRemove.isEmpty()) {
-                                 std::sort(toRemove.begin(), toRemove.end(), std::greater<int>());
-                                 for (const int i : toRemove) {
-                                     m_libraryItems.removeAt(i);
-                                 }
-                                 rebuildLibraryPathIndex();
-                                 mutated = true;
-                             }
-                         } else {
-                             for (const QString &p : pathSet) {
-                                 const auto idxIt = m_libraryPathIndex.constFind(p);
-                                 if (idxIt == m_libraryPathIndex.constEnd()) continue;
-                                 const int i = idxIt.value();
-                                 if (i < 0 || i >= m_libraryItems.size()) continue;
-                                 QVariantMap item = m_libraryItems[i].toMap();
-                                 item[QStringLiteral("isFavorite")] = favorite;
-                                 m_libraryItems[i] = item;
-                                 mutated = true;
-                             }
-                         }
+                         const QSet<QString> pathSet(paths.begin(), paths.end());
+                         const bool mutated = m_libraryModel
+                                                  && m_libraryModel->patchFavorite(pathSet, favorite, m_lastLibFilter == QStringLiteral("favorites"));
                          if (mutated) {
-                             m_libraryModel->patchFavorite(pathSet, favorite, m_lastLibFilter == QStringLiteral("favorites"));
+                             bumpLibraryRevision();
                              emit libraryChanged();
                          }
                          patchHistoryFavoritesInPlace(pathSet, favorite);
@@ -1369,24 +1649,10 @@ void HubClient::toggleWatched(const QString &path) {
                      if (ok) {
                          const bool watched = res.value(QStringLiteral("isWatched")).toBool();
                          emit toastMessage(watched ? QStringLiteral("已标记为已看") : QStringLiteral("已标记为未看"), false);
-                         bool mutated = false;
-                         const auto idxIt = m_libraryPathIndex.constFind(path);
-                         if (idxIt != m_libraryPathIndex.constEnd()) {
-                             const int i = idxIt.value();
-                             if (i >= 0 && i < m_libraryItems.size()) {
-                                 if (watched && m_lastLibFilter == QStringLiteral("unwatched")) {
-                                     m_libraryItems.removeAt(i);
-                                     rebuildLibraryPathIndex();
-                                 } else {
-                                     QVariantMap item = m_libraryItems[i].toMap();
-                                     item[QStringLiteral("isWatched")] = watched;
-                                     m_libraryItems[i] = item;
-                                 }
-                                 mutated = true;
-                             }
-                         }
+                         const bool mutated = m_libraryModel
+                                                  && m_libraryModel->patchWatched({path}, watched, m_lastLibFilter == QStringLiteral("unwatched"));
                          if (mutated) {
-                             m_libraryModel->patchWatched({path}, watched, m_lastLibFilter == QStringLiteral("unwatched"));
+                             bumpLibraryRevision();
                              emit libraryChanged();
                          }
                      }
@@ -1408,43 +1674,11 @@ void HubClient::setWatchedBatch(const QStringList &paths, bool watched) {
                          emit toastMessage(watched ? QStringLiteral("已将全部 %1 集标为已看").arg(n)
                                                    : QStringLiteral("已将全部 %1 集标为未看").arg(n),
                                            false);
-                         QSet<QString> pathSet(paths.begin(), paths.end());
-                         bool mutated = false;
-                         const bool removeOnWatched = (watched && m_lastLibFilter == QStringLiteral("unwatched"));
-                         if (removeOnWatched) {
-                             QList<int> toRemove;
-                             toRemove.reserve(pathSet.size());
-                             for (const QString &p : pathSet) {
-                                 const auto idxIt = m_libraryPathIndex.constFind(p);
-                                 if (idxIt != m_libraryPathIndex.constEnd()) {
-                                     const int i = idxIt.value();
-                                     if (i >= 0 && i < m_libraryItems.size()) {
-                                         toRemove.append(i);
-                                     }
-                                 }
-                             }
-                             if (!toRemove.isEmpty()) {
-                                 std::sort(toRemove.begin(), toRemove.end(), std::greater<int>());
-                                 for (const int i : toRemove) {
-                                     m_libraryItems.removeAt(i);
-                                 }
-                                 rebuildLibraryPathIndex();
-                                 mutated = true;
-                             }
-                         } else {
-                             for (const QString &p : pathSet) {
-                                 const auto idxIt = m_libraryPathIndex.constFind(p);
-                                 if (idxIt == m_libraryPathIndex.constEnd()) continue;
-                                 const int i = idxIt.value();
-                                 if (i < 0 || i >= m_libraryItems.size()) continue;
-                                 QVariantMap item = m_libraryItems[i].toMap();
-                                 item[QStringLiteral("isWatched")] = watched;
-                                 m_libraryItems[i] = item;
-                                 mutated = true;
-                             }
-                         }
+                         const QSet<QString> pathSet(paths.begin(), paths.end());
+                         const bool mutated = m_libraryModel
+                                                  && m_libraryModel->patchWatched(pathSet, watched, m_lastLibFilter == QStringLiteral("unwatched"));
                          if (mutated) {
-                             m_libraryModel->patchWatched(pathSet, watched, m_lastLibFilter == QStringLiteral("unwatched"));
+                             bumpLibraryRevision();
                              emit libraryChanged();
                          }
                      } else {
@@ -1463,7 +1697,8 @@ void HubClient::refreshFavorites() {
                          m_favoriteItems = res.value(QStringLiteral("items")).toList();
                          emit favoritesChanged();
                      }
-                 });
+                 },
+                 [this, seq]() { return !m_favoritesRequest.isCurrent(seq); });
 }
 
 } // namespace luma
