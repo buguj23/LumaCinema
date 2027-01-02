@@ -81,16 +81,13 @@ Item {
         MouseArea { anchors.fill: parent; enabled: modal.isOpen; onClicked: modal.closed() }
     }
 
-    Rectangle {
+    BentoTile {
         id: sheetCard
         anchors.centerIn: parent
         width: Math.min(700, parent.width - 56)
         height: Math.min(parent.height - 64, outerCol.implicitHeight + 52)
-        radius: 18
-        clip: true
-        color: Theme.bgRaised
-        border.width: 1
-        border.color: Theme.darkMode ? "#14ffffff" : Theme.borderStrong
+        radius: Theme.radiusBentoTile
+        borderColor: Theme.darkMode ? Theme.borderSubtle : Theme.borderStrong
         scale: modal.isOpen ? 1.0 : 0.96
         transform: Translate {
             y: modal.isOpen ? 0 : (Theme.reducedMotion ? 0 : 12)
@@ -121,12 +118,6 @@ Item {
                 GradientStop { position: 0.62; color: Qt.rgba(Theme.bgRaised.r, Theme.bgRaised.g, Theme.bgRaised.b, 0.86) }
                 GradientStop { position: 1.0; color: Theme.bgRaised }
             }
-        }
-        // Top optical catch-light hairline
-        Rectangle {
-            anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-            anchors.leftMargin: 24; anchors.rightMargin: 24; anchors.topMargin: 1
-            height: 1; color: Theme.cardTopHighlight
         }
 
         MouseArea { anchors.fill: parent }

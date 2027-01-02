@@ -194,18 +194,9 @@ Item {
                 Behavior on Layout.preferredHeight { enabled: !Theme.reducedMotion; NumberAnimation { duration: 320; easing.type: Easing.OutExpo } }
                 Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: 240; easing.type: Easing.OutCubic } }
 
-                Rectangle {
+                BentoTile {
                     anchors.fill: parent
-                    radius: 14
-                    color: Theme.darkMode ? "#cc13161c" : Theme.bgRaised
-                    border.width: 1; border.color: Theme.borderStrong
-
-                    // Optical top specular hairline
-                    Rectangle {
-                        anchors.left: parent.left; anchors.right: parent.right; anchors.top: parent.top
-                        anchors.leftMargin: 16; anchors.rightMargin: 16; anchors.topMargin: 1
-                        height: 1; color: Theme.darkMode ? "#24ffffff" : "#40ffffff"
-                    }
+                    borderColor: Theme.borderStrong
 
                     Column {
                         id: impCol
@@ -338,13 +329,10 @@ Item {
             Item {
                 visible: Hub.iptvChannels.length === 0
                 Layout.fillWidth: true; Layout.fillHeight: true
-                Rectangle {
+                BentoTile {
                     anchors.centerIn: parent
                     width: Math.min(480, parent.width)
                     height: iptvEmptyCol.implicitHeight + 52
-                    radius: 16
-                    color: Theme.darkMode ? "#d414171e" : Theme.bgRaised
-                    border.width: 1; border.color: Theme.cardRim
 
                     Column {
                         id: iptvEmptyCol

@@ -655,7 +655,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     anchors.centerIn: parent
@@ -1048,7 +1048,7 @@ Item {
 
             GlassIsland {
                 anchors.fill: parent
-                radius: 16
+                radius: Theme.radiusBentoTile
 
                 Column {
                     id: fatalErrCol
@@ -1475,7 +1475,8 @@ Item {
         y: Math.min(Math.max(12, playerRoot.contextMenuY), Math.max(12, playerRoot.height - height - 16))
         width: 214
         height: ctxCol.implicitHeight + 16
-        radius: 12
+        motionActive: false
+        radius: Theme.radiusControlLg
         transformOrigin: Item.TopLeft
         scale: isOpen ? 1.0 : 0.96
         Behavior on opacity { enabled: !Theme.reducedMotion; NumberAnimation { duration: ctxMenuCard.isOpen ? Theme.durFast : 100; easing.type: Easing.OutQuint } }
