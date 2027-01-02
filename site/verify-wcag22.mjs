@@ -47,7 +47,7 @@ const PAGES = [
   },
   {
     file: "compliance.html",
-    expectedScrollRegions: 1,
+    expectedScrollRegions: 3,
     expectedCopyButtons: 2,
     expectedIconCopyButtons: 2,
     expectedMobileLinks: 4,
@@ -351,6 +351,23 @@ async function run() {
         if (screenshotsDir && vp.name === "320x568") {
           await page.screenshot({ path: path.join(screenshotsDir, `${stem}-320px.png`) });
         }
+
+        // Verify zero clipped truncate command blocks (code.truncate / pre.truncate with scrollWidth > clientWidth)
+        const clippedTruncateBlocks = await page.evaluate(() => {
+          return Array.from(document.querySelectorAll("code.truncate, pre.truncate"))
+            .filter((el) => el.scrollWidth > el.clientWidth)
+            .map((el) => ({
+              tag: el.tagName,
+              text: (el.textContent || "").trim().slice(0, 80),
+              scrollWidth: el.scrollWidth,
+              clientWidth: el.clientWidth,
+            }));
+        });
+        assert(
+          clippedTruncateBlocks.length === 0,
+          failures,
+          `[${entry.file} @ ${vp.name}] Clipped truncate command block(s) detected: ${JSON.stringify(clippedTruncateBlocks)}`
+        );
 
         // Verify keyboard ArrowRight/ArrowLeft scrolling & :focus-visible on overflowing scroll regions at 390x844
         if (vp.name === "390x844") {
@@ -943,7 +960,7 @@ async function run() {
       }
     }
 
-    assert(totalScrollRegions === 10, failures, `Expected 10 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
+    assert(totalScrollRegions === 12, failures, `Expected 12 total overflow-x-auto containers across 4 pages, got ${totalScrollRegions}`);
     assert(totalCopyButtons === 10, failures, `Expected 10 total copy buttons across 4 pages, got ${totalCopyButtons}`);
     assert(totalIconCopyButtons === 8, failures, `Expected 8 total icon-only copy buttons across 4 pages, got ${totalIconCopyButtons}`);
   } finally {
