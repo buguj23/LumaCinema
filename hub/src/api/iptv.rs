@@ -1,11 +1,29 @@
 use super::*;
 
+const MAX_CONCURRENT_EPG_FEEDS: usize = 4;
+
 async fn refresh_epg_feeds(db: LibraryDb, urls: Vec<String>) -> Value {
+    refresh_epg_feeds_with_fetcher(db, urls, |url| async move {
+        crate::providers::iptv::fetch_epg_xml(&url).await
+    })
+    .await
+}
+
+pub(super) async fn refresh_epg_feeds_with_fetcher<F, Fut>(
+    db: LibraryDb,
+    urls: Vec<String>,
+    fetcher: F,
+) -> Value
+where
+    F: Fn(String) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<String, String>> + Send + 'static,
+{
     let now_utc = chrono::Utc::now().timestamp();
     let db_prune = db.clone();
     let _ = tokio::task::spawn_blocking(move || db_prune.prune_expired_iptv_epg(now_utc)).await;
 
     let feeds: Vec<String> = urls.into_iter().take(MAX_EPG_FEEDS_PER_REFRESH).collect();
+    let feeds_attempted = feeds.len();
     if feeds.is_empty() {
         return json!({
             "ok": true,
@@ -17,30 +35,59 @@ async fn refresh_epg_feeds(db: LibraryDb, urls: Vec<String>) -> Value {
         });
     }
 
+    let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_EPG_FEEDS));
+    let fetcher = Arc::new(fetcher);
+    let mut join_set = tokio::task::JoinSet::new();
+
+    for (idx, feed_url) in feeds.into_iter().enumerate() {
+        let sem = Arc::clone(&semaphore);
+        let fetch = Arc::clone(&fetcher);
+        let db_store = db.clone();
+        join_set.spawn(async move {
+            let _permit = match sem.acquire_owned().await {
+                Ok(p) => p,
+                Err(_) => return (idx, Err("EPG 刷新并发信号量已关闭".to_string())),
+            };
+            let outcome = match fetch(feed_url.clone()).await {
+                Ok(xml) => {
+                    let parse_and_store = tokio::task::spawn_blocking(move || {
+                        let parsed = crate::providers::iptv::parse_xmltv_programs(&xml, now_utc)?;
+                        db_store
+                            .replace_iptv_epg_programs(&feed_url, &parsed, now_utc)
+                            .map_err(|e| format!("EPG 数据库写入失败: {e}"))
+                    })
+                    .await;
+                    match parse_and_store {
+                        Ok(Ok(stored)) => Ok(stored),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(e.to_string()),
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            (idx, outcome)
+        });
+    }
+
+    let mut indexed_results: Vec<(usize, Result<usize, String>)> =
+        Vec::with_capacity(feeds_attempted);
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(item) => indexed_results.push(item),
+            Err(e) => indexed_results.push((usize::MAX, Err(e.to_string()))),
+        }
+    }
+    indexed_results.sort_by_key(|(idx, _)| *idx);
+
     let mut feeds_succeeded = 0usize;
     let mut programs_stored = 0usize;
     let mut errors: Vec<String> = Vec::new();
 
-    for feed_url in &feeds {
-        match crate::providers::iptv::fetch_epg_xml(feed_url).await {
-            Ok(xml) => {
-                let db_store = db.clone();
-                let url_owned = feed_url.clone();
-                let parse_and_store = tokio::task::spawn_blocking(move || {
-                    let parsed = crate::providers::iptv::parse_xmltv_programs(&xml, now_utc)?;
-                    db_store
-                        .replace_iptv_epg_programs(&url_owned, &parsed, now_utc)
-                        .map_err(|e| format!("EPG 数据库写入失败: {e}"))
-                })
-                .await;
-                match parse_and_store {
-                    Ok(Ok(stored)) => {
-                        feeds_succeeded += 1;
-                        programs_stored += stored;
-                    }
-                    Ok(Err(e)) => errors.push(e),
-                    Err(e) => errors.push(e.to_string()),
-                }
+    for (_, outcome) in indexed_results {
+        match outcome {
+            Ok(stored) => {
+                feeds_succeeded += 1;
+                programs_stored += stored;
             }
             Err(e) => errors.push(e),
         }
@@ -57,7 +104,7 @@ async fn refresh_epg_feeds(db: LibraryDb, urls: Vec<String>) -> Value {
     };
     json!({
         "ok": ok,
-        "feedsAttempted": feeds.len(),
+        "feedsAttempted": feeds_attempted,
         "feedsSucceeded": feeds_succeeded,
         "programsStored": programs_stored,
         "errors": errors,
