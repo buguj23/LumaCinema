@@ -159,12 +159,15 @@ pub(super) struct SubtitleIndexStats {
     pub(super) updated_items: usize,
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) deleted_items: usize,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) indexed_dirs: usize,
 }
 
 fn index_batch_sidecar_subtitles(
     db: &LibraryDb,
     batch: &[MediaItem],
     dir_cache: &HashMap<PathBuf, HashSet<String>>,
+    subtitle_index: &mut HashMap<PathBuf, Vec<subtitles::IndexedSubtitleEntry>>,
     pending_updates: &mut Vec<SubtitleBatchUpdate>,
     stats: &mut SubtitleIndexStats,
 ) {
@@ -177,7 +180,6 @@ fn index_batch_sidecar_subtitles(
         return;
     }
 
-    let subtitle_index = subtitles::build_subtitle_index(dir_cache);
     let existing_fps = db
         .get_subtitle_fingerprints(&candidate_paths)
         .unwrap_or_default();
@@ -186,10 +188,18 @@ fn index_batch_sidecar_subtitles(
         if !item.backing_path.is_empty() {
             continue;
         }
-        let sidecars = subtitles::discover_sidecar_subtitles_from_index(
-            Path::new(&item.path),
-            &subtitle_index,
-        );
+        let media_path = Path::new(&item.path);
+        if let Some(parent) = media_path.parent()
+            && !subtitle_index.contains_key(parent)
+            && let Some(entries) = dir_cache.get(parent)
+        {
+            subtitle_index.insert(
+                parent.to_path_buf(),
+                subtitles::build_parent_subtitle_entries(parent, entries),
+            );
+            stats.indexed_dirs += 1;
+        }
+        let sidecars = subtitles::discover_sidecar_subtitles_from_index(media_path, subtitle_index);
         if let Some((fp, selected)) = subtitles::compute_sidecar_fingerprint(&sidecars) {
             if existing_fps.get(&item.path).is_some_and(|prev| prev == &fp) {
                 continue;
@@ -317,6 +327,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
     let mut seen_virtual_paths: HashSet<String> = HashSet::new();
     let mut needs_thumb_set: HashSet<String> = HashSet::new();
     let mut dir_cache: HashMap<PathBuf, HashSet<String>> = HashMap::new();
+    let mut subtitle_index: HashMap<PathBuf, Vec<subtitles::IndexedSubtitleEntry>> = HashMap::new();
     let mut pending_subtitle_updates: Vec<SubtitleBatchUpdate> =
         Vec::with_capacity(crate::db::SUBTITLE_BATCH_TX_SIZE);
     let mut subtitle_stats = SubtitleIndexStats::default();
@@ -337,111 +348,117 @@ fn scan_directory_with_limits_and_subtitle_stats(
     let mut visited_dirs: HashSet<PathBuf> = HashSet::new();
 
     #[allow(clippy::too_many_arguments)]
-    let flush_chunk = |chunk: &mut Vec<MediaItem>,
-                       needs_thumb_set: &mut HashSet<String>,
-                       claimed_backing_paths: &HashSet<PathBuf>,
-                       seen_virtual_paths: &mut HashSet<String>,
-                       flushed_audio_hashes: Option<&mut HashSet<u64>>,
-                       dir_cache: &mut HashMap<PathBuf, HashSet<String>>,
-                       pending_subtitle_updates: &mut Vec<SubtitleBatchUpdate>,
-                       subtitle_stats: &mut SubtitleIndexStats,
-                       pending_jobs: &mut Vec<PendingEnrichJob>,
-                       pending_jobs_deferred: &mut usize,
-                       indexed: &mut usize,
-                       sync_batches: &mut usize|
-     -> Result<(), ScanError> {
-        if chunk.is_empty() {
-            return Ok(());
-        }
-        // Deduplicate backing audio images already claimed by valid CUE sheets.
-        if !claimed_backing_paths.is_empty() {
-            chunk.retain(|item| {
-                if !item.backing_path.is_empty() {
-                    return true;
-                }
-                let p = Path::new(&item.path);
-                if claimed_backing_paths.contains(p) {
-                    return false;
-                }
-                if let Ok(canon) = std::fs::canonicalize(p)
-                    && claimed_backing_paths.contains(&canon)
-                {
-                    return false;
-                }
-                true
-            });
-        }
-        if chunk.is_empty() {
-            needs_thumb_set.clear();
-            return Ok(());
-        }
-        for item in chunk.iter() {
-            if !item.backing_path.is_empty() {
-                seen_virtual_paths.insert(item.path.clone());
+    let flush_chunk =
+        |chunk: &mut Vec<MediaItem>,
+         needs_thumb_set: &mut HashSet<String>,
+         claimed_backing_paths: &HashSet<PathBuf>,
+         seen_virtual_paths: &mut HashSet<String>,
+         flushed_audio_hashes: Option<&mut HashSet<u64>>,
+         dir_cache: &mut HashMap<PathBuf, HashSet<String>>,
+         subtitle_index: &mut HashMap<PathBuf, Vec<subtitles::IndexedSubtitleEntry>>,
+         pending_subtitle_updates: &mut Vec<SubtitleBatchUpdate>,
+         subtitle_stats: &mut SubtitleIndexStats,
+         pending_jobs: &mut Vec<PendingEnrichJob>,
+         pending_jobs_deferred: &mut usize,
+         indexed: &mut usize,
+         sync_batches: &mut usize|
+         -> Result<(), ScanError> {
+            if chunk.is_empty() {
+                return Ok(());
             }
-        }
-        if let Some(audio_hashes) = flushed_audio_hashes {
+            // Deduplicate backing audio images already claimed by valid CUE sheets.
+            if !claimed_backing_paths.is_empty() {
+                chunk.retain(|item| {
+                    if !item.backing_path.is_empty() {
+                        return true;
+                    }
+                    let p = Path::new(&item.path);
+                    if claimed_backing_paths.contains(p) {
+                        return false;
+                    }
+                    if let Ok(canon) = std::fs::canonicalize(p)
+                        && claimed_backing_paths.contains(&canon)
+                    {
+                        return false;
+                    }
+                    true
+                });
+            }
+            if chunk.is_empty() {
+                needs_thumb_set.clear();
+                return Ok(());
+            }
             for item in chunk.iter() {
-                if item.backing_path.is_empty() && NON_THUMB_EXTS.contains(&item.container.as_str())
-                {
-                    audio_hashes.insert(hash_path_str(&item.path));
+                if !item.backing_path.is_empty() {
+                    seen_virtual_paths.insert(item.path.clone());
                 }
             }
-        }
-        let upserted = db
-            .upsert_media_chunk(&root_str, chunk)
-            .map_err(ScanError::Db)?;
-        *indexed += upserted;
-        *sync_batches += 1;
+            if let Some(audio_hashes) = flushed_audio_hashes {
+                for item in chunk.iter() {
+                    if item.backing_path.is_empty()
+                        && NON_THUMB_EXTS.contains(&item.container.as_str())
+                    {
+                        audio_hashes.insert(hash_path_str(&item.path));
+                    }
+                }
+            }
+            let upserted = db
+                .upsert_media_chunk(&root_str, chunk)
+                .map_err(ScanError::Db)?;
+            *indexed += upserted;
+            *sync_batches += 1;
 
-        // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search,
-        // reusing `dir_cache`, skipping unchanged files by fingerprint, and batching FTS5 writes.
-        index_batch_sidecar_subtitles(
-            db,
-            chunk,
-            dir_cache,
-            pending_subtitle_updates,
-            subtitle_stats,
-        );
-        if dir_cache.len() >= DIR_ARTWORK_CACHE_LIMIT {
-            dir_cache.clear();
-        }
+            // Fast zero-fork sidecar subtitle indexing (.srt/.ass/.ssa/.vtt) for instant Dialogue Jump search,
+            // reusing `dir_cache` and a lazy per-parent sorted `subtitle_index`, skipping unchanged files
+            // by fingerprint, and batching FTS5 writes.
+            index_batch_sidecar_subtitles(
+                db,
+                chunk,
+                dir_cache,
+                subtitle_index,
+                pending_subtitle_updates,
+                subtitle_stats,
+            );
+            if dir_cache.len() >= DIR_ARTWORK_CACHE_LIMIT {
+                dir_cache.clear();
+                subtitle_index.clear();
+            }
 
-        // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
-        // duration_sec or accent_color, bounded to `max_pending_jobs` in memory.
-        let chunk_paths: Vec<String> = chunk.iter().map(|m| m.path.clone()).collect();
-        let missing_enrich = db.paths_missing_duration(&chunk_paths);
-        for item in chunk.drain(..) {
-            let needs_thumb = needs_thumb_set.contains(&item.path);
-            if needs_thumb || missing_enrich.contains(&item.path) {
-                if pending_jobs.len() < max_pending_jobs {
-                    let existing_art_path = if !item.backdrop_path.is_empty() {
-                        Some(PathBuf::from(&item.backdrop_path))
-                    } else if !item.poster_path.is_empty() {
-                        Some(PathBuf::from(&item.poster_path))
-                    } else {
-                        None
-                    };
-                    pending_jobs.push(PendingEnrichJob {
-                        path: PathBuf::from(item.path),
-                        needs_thumb,
-                        existing_art_path,
-                        backing_path: if item.backing_path.is_empty() {
-                            None
+            // Enqueue background ffprobe + ambient color extraction for ANY media file still missing
+            // duration_sec or accent_color, bounded to `max_pending_jobs` in memory.
+            let chunk_paths: Vec<String> = chunk.iter().map(|m| m.path.clone()).collect();
+            let missing_enrich = db.paths_missing_duration(&chunk_paths);
+            for item in chunk.drain(..) {
+                let needs_thumb = needs_thumb_set.contains(&item.path);
+                if needs_thumb || missing_enrich.contains(&item.path) {
+                    if pending_jobs.len() < max_pending_jobs {
+                        let existing_art_path = if !item.backdrop_path.is_empty() {
+                            Some(PathBuf::from(&item.backdrop_path))
+                        } else if !item.poster_path.is_empty() {
+                            Some(PathBuf::from(&item.poster_path))
                         } else {
-                            Some(PathBuf::from(item.backing_path))
-                        },
-                        clip_start_sec: item.clip_start_sec,
-                        clip_end_sec: item.clip_end_sec,
-                    });
-                } else {
-                    *pending_jobs_deferred += 1;
+                            None
+                        };
+                        pending_jobs.push(PendingEnrichJob {
+                            path: PathBuf::from(item.path),
+                            needs_thumb,
+                            existing_art_path,
+                            backing_path: if item.backing_path.is_empty() {
+                                None
+                            } else {
+                                Some(PathBuf::from(item.backing_path))
+                            },
+                            clip_start_sec: item.clip_start_sec,
+                            clip_end_sec: item.clip_end_sec,
+                        });
+                    } else {
+                        *pending_jobs_deferred += 1;
+                    }
                 }
             }
-        }
-        needs_thumb_set.clear();
-        Ok(())
-    };
+            needs_thumb_set.clear();
+            Ok(())
+        };
 
     let walker = WalkDir::new(root)
         .follow_links(follow_symlinks)
@@ -641,6 +658,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                     &mut seen_virtual_paths,
                     Some(&mut flushed_audio_hashes),
                     &mut dir_cache,
+                    &mut subtitle_index,
                     &mut pending_subtitle_updates,
                     &mut subtitle_stats,
                     &mut pending_jobs,
@@ -761,6 +779,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
                 &mut seen_virtual_paths,
                 Some(&mut flushed_audio_hashes),
                 &mut dir_cache,
+                &mut subtitle_index,
                 &mut pending_subtitle_updates,
                 &mut subtitle_stats,
                 &mut pending_jobs,
@@ -778,6 +797,7 @@ fn scan_directory_with_limits_and_subtitle_stats(
         &mut seen_virtual_paths,
         None,
         &mut dir_cache,
+        &mut subtitle_index,
         &mut pending_subtitle_updates,
         &mut subtitle_stats,
         &mut pending_jobs,
@@ -998,4 +1018,149 @@ pub(super) fn is_extra_media_path(path: &Path, root: &Path, stem: &str) -> bool 
         || low_stem.starts_with("nced ")
         || low_stem.starts_with("pv ")
         || low_stem.ends_with(" mv")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_subtitle_index_bounds_parent_builds_across_multi_chunk_scans() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("luma_lazy_sub_idx_{}_{nanos}", std::process::id()));
+        let flat_dir = base.join("flat_multi_chunk");
+        let nested_dir = base.join("nested_multi_chunk");
+        let thumb_dir = base.join("thumbs");
+        std::fs::create_dir_all(&flat_dir).unwrap();
+        std::fs::create_dir_all(&nested_dir).unwrap();
+
+        // Case 1: Single flat directory with 600 episodes spanning 3 chunks (256 + 256 + 88).
+        for i in 0..600 {
+            std::fs::write(flat_dir.join(format!("Ep_{i:04}.mkv")), b"mkv").unwrap();
+            if i % 10 == 0 {
+                std::fs::write(
+                    flat_dir.join(format!("Ep_{i:04}.zh.srt")),
+                    format!("1\n00:00:01,000 --> 00:00:02,000\nLine for ep {i:04}\n"),
+                )
+                .unwrap();
+            }
+        }
+        let db1 = LibraryDb::open(&base.join("flat.db")).unwrap();
+        let (rep1, stats1) = scan_directory_with_subtitle_stats(&db1, &flat_dir, &thumb_dir)
+            .expect("flat multi-chunk scan should succeed");
+        assert_eq!(rep1.indexed, 600);
+        assert_eq!(rep1.sync_batches, 3);
+        assert_eq!(stats1.parsed_files, 60);
+        assert_eq!(
+            stats1.indexed_dirs, 1,
+            "single parent directory spanning 3 chunks must be indexed once"
+        );
+
+        // Case 2: 20 nested movie directories scanned with chunk size 4 (5 chunk flushes).
+        for i in 0..20 {
+            let sub = nested_dir.join(format!("Movie_{i:02}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            std::fs::write(sub.join(format!("Movie_{i:02}.mkv")), b"mkv").unwrap();
+            std::fs::write(
+                sub.join(format!("Movie_{i:02}.srt")),
+                format!("1\n00:00:01,000 --> 00:00:02,000\nNested quote {i:02}\n"),
+            )
+            .unwrap();
+        }
+        let db2 = LibraryDb::open(&base.join("nested.db")).unwrap();
+        let (rep2, stats2) = scan_directory_with_limits_and_subtitle_stats(
+            &db2,
+            &nested_dir,
+            &thumb_dir,
+            MAX_SCAN_DEPTH,
+            4,
+            MAX_PENDING_ENRICH_JOBS,
+        )
+        .expect("nested multi-chunk scan should succeed");
+        assert_eq!(rep2.indexed, 20);
+        assert_eq!(rep2.sync_batches, 5);
+        assert_eq!(stats2.parsed_files, 20);
+        assert_eq!(
+            stats2.indexed_dirs, 20,
+            "each nested directory must be indexed once across 5 chunk flushes (full rebuild would index 60 times)"
+        );
+
+        // Case 3: Unreferenced directories in dir_cache are never indexed during index_batch_sidecar_subtitles.
+        let mut dir_cache = HashMap::new();
+        let active_dir = nested_dir.join("Movie_00");
+        let idle_dir_a = base.join("unreferenced_a");
+        let idle_dir_b = base.join("unreferenced_b");
+        dir_cache.insert(
+            active_dir.clone(),
+            HashSet::from(["Movie_00.mkv".to_string(), "Movie_00.srt".to_string()]),
+        );
+        dir_cache.insert(
+            idle_dir_a.clone(),
+            HashSet::from(["IdleA.mkv".to_string(), "IdleA.srt".to_string()]),
+        );
+        dir_cache.insert(
+            idle_dir_b.clone(),
+            HashSet::from(["IdleB.mkv".to_string(), "IdleB.srt".to_string()]),
+        );
+
+        let batch = vec![MediaItem {
+            id: 0,
+            path: active_dir
+                .join("Movie_00.mkv")
+                .to_string_lossy()
+                .to_string(),
+            title: "Movie 00".to_string(),
+            year: None,
+            season_episode: None,
+            container: "mkv".to_string(),
+            badges: Vec::new(),
+            size_bytes: 3,
+            resume_sec: 0.0,
+            duration_sec: 0.0,
+            progress: 0.0,
+            is_favorite: false,
+            is_watched: false,
+            last_played_at: None,
+            folder_root: nested_dir.to_string_lossy().to_string(),
+            poster_path: String::new(),
+            backdrop_path: String::new(),
+            source_id: 0,
+            is_extra: false,
+            overview: String::new(),
+            rating: 0.0,
+            clearlogo_path: String::new(),
+            accent_color: String::new(),
+            genres: Vec::new(),
+            director: String::new(),
+            studio: String::new(),
+            actors: Vec::new(),
+            tmdb_id: String::new(),
+            imdb_id: String::new(),
+            clip_start_sec: 0.0,
+            clip_end_sec: 0.0,
+            backing_path: String::new(),
+            mtime_sec: 0,
+        }];
+        let mut subtitle_index = HashMap::new();
+        let mut pending = Vec::new();
+        let mut batch_stats = SubtitleIndexStats::default();
+        index_batch_sidecar_subtitles(
+            &db2,
+            &batch,
+            &dir_cache,
+            &mut subtitle_index,
+            &mut pending,
+            &mut batch_stats,
+        );
+        assert_eq!(batch_stats.indexed_dirs, 1);
+        assert!(subtitle_index.contains_key(&active_dir));
+        assert!(!subtitle_index.contains_key(&idle_dir_a));
+        assert!(!subtitle_index.contains_key(&idle_dir_b));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
