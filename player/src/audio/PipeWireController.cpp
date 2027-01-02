@@ -855,33 +855,6 @@ void PipeWireController::setSelectedSink(const QString &sinkName) {
     emit selectedSinkChanged(m_selectedSink);
 }
 
-bool PipeWireController::loadAutoEqText(const QString &autoEqText) {
-    double preamp = 0.0;
-    const auto bands = DspConfigSnapshot::parseAutoEqText(autoEqText, &preamp);
-    if (bands.isEmpty()) {
-        return false;
-    }
-    m_peqBands = bands;
-    m_peqPreampDb = preamp;
-    m_peqEnabled = true;
-    publishDspSnapshot();
-    emit stateChanged();
-    emit audioConfigChanged();
-    return true;
-}
-
-bool PipeWireController::loadFirImpulseFile(const QString &wavPath) {
-    const FirConvolutionSpec spec = AudioDspPipeline::inspectWavImpulseResponse(wavPath);
-    if (!spec.enabled) {
-        return false;
-    }
-    m_firSpec = spec;
-    publishDspSnapshot();
-    emit stateChanged();
-    emit audioConfigChanged();
-    return true;
-}
-
 void PipeWireController::clearCustomDsp() {
     m_peqEnabled = false;
     m_peqBands.clear();

@@ -110,10 +110,6 @@ void X11DisplayAdapter::setVideoContentType(bool isVideo) {
     Q_UNUSED(isVideo);
 }
 
-void X11DisplayAdapter::setBlurRegions(const QVariantList &rects) {
-    Q_UNUSED(rects);
-}
-
 void X11DisplayAdapter::requestPresentationFeedback() {
     // X11 presentation cadence is tracked via QQuickWindow::frameSwapped + XRandR refreshHz.
 }

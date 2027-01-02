@@ -218,6 +218,7 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
         if (reason == QLatin1String("eof") && hasMedia()) {
             m_eofReached = true;
             m_session.setPhase(PlaybackSession::Phase::Ended);
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
             syncTimers();
             emit playbackStateChanged();
             if (!m_eofReported) {
@@ -235,6 +236,9 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     });
     connect(m_directLauncher, &DirectHdrLauncher::pausedChanged, this, [this](bool p) {
         m_paused = p;
+        if (p) {
+            flushPositionSignals(/*forceEmitPosition=*/true, /*forceEmitSeconds=*/false);
+        }
         emit playbackStateChanged();
         if (p) {
             flushProgress();
@@ -242,11 +246,8 @@ MpvPlayerController::MpvPlayerController(VulkanTelemetry *vulkan,
     });
     connect(m_directLauncher, &DirectHdrLauncher::positionSynced, this, [this](double pos, bool finalSync) {
         if (m_suppressDirectReturn) return;
-        const bool posMoved = std::abs(pos - m_position) >= 0.05;
-        m_position = pos;
-        if (posMoved || finalSync) {
-            emit positionChanged();
-        }
+        applyPositionUpdate(pos, /*forceEmitPosition=*/finalSync, /*forceEmitSeconds=*/finalSync);
+        updateCurrentLyricIndex();
         if (finalSync && !m_directHdrActive && !m_currentPath.isEmpty()) {
             const auto &sessionReq = m_session.request();
             const QString resumeTarget = sessionReq.originalTarget.isEmpty()
@@ -1285,5 +1286,63 @@ void MpvPlayerController::setRenderContextReady(bool ready) {
     }
 }
 
+void MpvPlayerController::applyPositionUpdate(double newPos, bool forceEmitPosition, bool forceEmitSeconds) {
+    static constexpr double kPositionEmitDeltaSec = 0.05;
+    static constexpr qint64 kPositionEmitIntervalMs = 50;
+
+    m_position = newPos;
+    const int newSeconds = std::max(0, static_cast<int>(std::floor(std::max(0.0, m_position))));
+    const bool secondsChanged = (newSeconds != m_positionSeconds);
+    if (secondsChanged) {
+        m_positionSeconds = newSeconds;
+    }
+
+    const bool hasPriorEmit = (m_lastEmittedPosition >= 0.0);
+    const bool moved = !hasPriorEmit || !qFuzzyCompare(m_position + 1.0, m_lastEmittedPosition + 1.0);
+    const bool deltaReached = !hasPriorEmit || (std::abs(m_position - m_lastEmittedPosition) >= kPositionEmitDeltaSec);
+    const bool intervalReached = moved && (!m_lastPositionEmitTimer.isValid()
+                                           || m_lastPositionEmitTimer.elapsed() >= kPositionEmitIntervalMs);
+
+    if (forceEmitPosition || m_forceNextPositionEmit || deltaReached || intervalReached) {
+        m_forceNextPositionEmit = false;
+        m_lastEmittedPosition = m_position;
+        m_lastPositionEmitTimer.restart();
+        emit positionChanged();
+    }
+
+    if (secondsChanged || forceEmitSeconds) {
+        emit positionSecondsChanged();
+    }
+}
+
+void MpvPlayerController::flushPositionSignals(bool forceEmitPosition, bool forceEmitSeconds) {
+    applyPositionUpdate(m_position, forceEmitPosition, forceEmitSeconds);
+}
+
+void MpvPlayerController::resetPositionState(double pos, bool emitSignals) {
+    m_position = std::max(0.0, pos);
+    m_positionSeconds = std::max(0, static_cast<int>(std::floor(m_position)));
+    if (emitSignals) {
+        m_forceNextPositionEmit = false;
+        m_lastEmittedPosition = m_position;
+        m_lastPositionEmitTimer.restart();
+        emit positionChanged();
+        emit positionSecondsChanged();
+    } else {
+        m_lastEmittedPosition = -1.0;
+        m_lastPositionEmitTimer.invalidate();
+        m_forceNextPositionEmit = true;
+    }
+}
+
+void MpvPlayerController::feedTimePosForTest(double rawPos) {
+    double nextPos = rawPos;
+    if (isBoundedClipActive()) {
+        const double relPos = std::max(0.0, rawPos - activeClipStartSec());
+        nextPos = (m_duration > 0.0) ? std::min(relPos, m_duration) : relPos;
+    }
+    applyPositionUpdate(nextPos, /*forceEmitPosition=*/false, /*forceEmitSeconds=*/false);
+    updateCurrentLyricIndex();
+}
 
 } // namespace luma

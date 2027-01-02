@@ -47,9 +47,9 @@ Item {
     }
 
     readonly property bool lightInk: bar.overDarkHero || Theme.darkMode
-    readonly property color navInk1: bar.overDarkHero ? "#f5f4f0" : Theme.ink1
-    readonly property color navInk2: bar.overDarkHero ? "#b8bcc4" : Theme.ink2
-    readonly property color navInk3: bar.overDarkHero ? "#868b96" : Theme.ink3
+    readonly property color navInk1: bar.overDarkHero ? "#f5f4f0" : Theme.onSurface
+    readonly property color navInk2: bar.overDarkHero ? "#b8bcc4" : Theme.onSurfaceVariant
+    readonly property color navInk3: bar.overDarkHero ? "#868b96" : Theme.onSurfaceVariant
 
     signal routeSelected(string route)
     signal searchSubmitted(string query)
@@ -158,10 +158,10 @@ Item {
                                             ? (Theme.blurDisabled ? Theme.theaterGlassSolid : "#d80c0e13")
                                             : (bar.customBackdropEnabled
                                                ? bar.customBackdropColor
-                                               : Theme.surfaceContainer)
+                                               : Theme.surfaceContainerHigh)
     readonly property color capsuleBorder: bar.overDarkHero
                                            ? "#2effffff"
-                                           : Theme.borderSubtle
+                                           : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, Theme.darkMode ? 0.42 : 0.48)
 
     // Drag & double-click maximize area on empty bar space (frameless mode only)
     MouseArea {
@@ -260,9 +260,9 @@ Item {
                 width: baseWidth
                 height: 28
                 radius: Theme.radiusCapsule
-                color: bar.overDarkHero ? "#24ffffff" : Theme.uiAccentSoft
+                color: bar.overDarkHero ? "#24ffffff" : Theme.primaryContainer
                 border.width: 1
-                border.color: bar.overDarkHero ? "#22ffffff" : Qt.rgba(Theme.uiAccent.r, Theme.uiAccent.g, Theme.uiAccent.b, 0.28)
+                border.color: bar.overDarkHero ? "#22ffffff" : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.45)
                 Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                 transform: [
@@ -333,11 +333,13 @@ Item {
                             id: tabLbl
                             anchors.centerIn: parent
                             text: navTab.modelData.label
-                            color: navTab.sel ? bar.navInk1 : (tabMa.containsMouse ? bar.navInk1 : bar.navInk2)
+                            color: navTab.sel
+                                   ? (bar.overDarkHero ? bar.navInk1 : Theme.onPrimaryContainer)
+                                   : (tabMa.containsMouse ? bar.navInk1 : bar.navInk2)
                             font.family: Theme.fontSans
                             font.pixelSize: 13
                             font.weight: navTab.sel ? Font.DemiBold : Font.Normal
-                            Behavior on color { ColorAnimation { duration: Theme.durFast } }
+                            Behavior on color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
                         }
 
                         MouseArea {
@@ -386,12 +388,12 @@ Item {
                 Rectangle {
                     anchors.fill: parent
                     radius: Theme.radiusCapsule
-                    color: bar.overDarkHero ? "#24ffffff" : Theme.bgRaised
+                    color: bar.overDarkHero ? "#24ffffff" : Theme.surfaceContainerLow
                     border.width: 1
                     border.color: searchInput.activeFocus
                                   ? (bar.overDarkHero ? "#88ffffff" : Theme.accent)
-                                  : (bar.overDarkHero ? "#24ffffff" : Theme.borderSubtle)
-                    Behavior on border.color { ColorAnimation { duration: Theme.durFast } }
+                                  : (bar.overDarkHero ? "#24ffffff" : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.50))
+                    Behavior on border.color { enabled: !Theme.reducedMotion; ColorAnimation { duration: Theme.durFast } }
 
                 Row {
                     anchors.fill: parent
@@ -502,8 +504,8 @@ Item {
                         id: shortcutChip
                         visible: !clearSearchBtn.visible && searchAnchor.width >= 180
                         height: 18; width: 38; radius: 4
-                        color: bar.overDarkHero ? "#22ffffff" : Theme.bgSunken
-                        border.width: 1; border.color: bar.overDarkHero ? "#28ffffff" : Theme.borderSubtle
+                        color: bar.overDarkHero ? "#22ffffff" : Theme.surfaceContainerHighest
+                        border.width: 1; border.color: bar.overDarkHero ? "#28ffffff" : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.45)
                         anchors.verticalCenter: parent.verticalCenter
                         Text { anchors.centerIn: parent; text: "Ctrl K"; color: bar.navInk3; font.family: Theme.fontMono; font.pixelSize: 9 }
                     }
@@ -590,7 +592,7 @@ Item {
         Rectangle {
             visible: !bar.nativeWindowFrame
             width: 1; height: 14
-            color: bar.overDarkHero ? "#2cffffff" : Theme.borderSubtle
+            color: bar.overDarkHero ? "#2cffffff" : Qt.rgba(Theme.outlineVariant.r, Theme.outlineVariant.g, Theme.outlineVariant.b, 0.45)
             anchors.verticalCenter: parent.verticalCenter
         }
 

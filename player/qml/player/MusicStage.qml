@@ -33,6 +33,7 @@ Item {
     Component.onCompleted: {
         syncSpinAnimation()
         if (PipeWire) PipeWire.setSpectrumActive(wantSpectrum)
+        syncStageAmbient()
     }
     Component.onDestruction: {
         discSpinAnim.stop()
@@ -53,6 +54,14 @@ Item {
         }
         return null
     }
+    function syncStageAmbient() {
+        if (!stage.visible) return
+        const accent = (stage.matchedLibraryItem && stage.matchedLibraryItem.accentColor)
+                       ? stage.matchedLibraryItem.accentColor : ""
+        Theme.setAmbientOrDefault(accent)
+    }
+    onMatchedLibraryItemChanged: syncStageAmbient()
+    onVisibleChanged: if (visible) syncStageAmbient()
     readonly property string albumArtUrl: {
         if (matchedLibraryItem && matchedLibraryItem.posterPath && matchedLibraryItem.posterPath.length > 0) {
             return "file://" + matchedLibraryItem.posterPath

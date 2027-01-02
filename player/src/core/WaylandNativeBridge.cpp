@@ -69,7 +69,6 @@ void WaylandNativeBridge::requestPresentationFeedback() {
 }
 
 void WaylandNativeBridge::setVideoPlaybackActive(bool playing) {
-    m_videoPlaying = playing;
     if (!m_adapter) return;
     m_adapter->setVideoContentType(playing);
     // When IdleInhibitCoordinator owns sleep inhibition (ADR-001 noDoubleInhibit),
@@ -77,16 +76,6 @@ void WaylandNativeBridge::setVideoPlaybackActive(bool playing) {
     if (!m_externalIdleCoordinator) {
         m_adapter->setIdleInhibit(playing);
     }
-}
-
-void WaylandNativeBridge::setBlurRegions(const QVariantList &rects) {
-    if (m_adapter) {
-        m_adapter->setBlurRegions(rects);
-    }
-}
-
-void WaylandNativeBridge::clearBlurRegions() {
-    setBlurRegions({});
 }
 
 } // namespace luma

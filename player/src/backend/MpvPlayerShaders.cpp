@@ -1176,20 +1176,6 @@ bool MpvPlayerController::isSafeShaderFilename(const QString &name) {
     return ShaderChainManager::isSafeShaderFilename(name);
 }
 
-bool MpvPlayerController::loadShaderExtension(const QString &manifestPath) {
-    QString error;
-    const auto extension = ShaderChainManager::loadExtension(manifestPath, customShadersDir(), &error);
-    if (!extension) {
-        showOsd(error);
-        return false;
-    }
-    setActiveCustomShaders(extension->shaderNames);
-    if (m_activeCustomShaders != extension->shaderNames) return false;
-    m_selectedShaderExtension = extension->identifier;
-    emit customShadersChanged();
-    return true;
-}
-
 void MpvPlayerController::applyDiscoveredCustomShaders(const QStringList &found) {
     if (m_customShadersScanned) {
         m_customShadersScanned->store(true, std::memory_order_release);
@@ -1206,7 +1192,6 @@ void MpvPlayerController::applyDiscoveredCustomShaders(const QStringList &found)
     m_availableCustomShaders = found;
     m_activeCustomShaders = prunedActive;
     if (activeChanged) {
-        m_selectedShaderExtension.clear();
         applyCustomShaders();
     }
     if (availChanged || activeChanged) {
@@ -1262,7 +1247,6 @@ void MpvPlayerController::toggleCustomShader(const QString &name) {
             return;
         }
     }
-    m_selectedShaderExtension.clear();
     if (disabling) {
         m_activeCustomShaders.removeAll(name);
         showOsd(QStringLiteral("已停用着色器：%1").arg(name));
@@ -1280,7 +1264,6 @@ void MpvPlayerController::moveCustomShader(const QString &name, int delta) {
     if (idx < 0) return;
     const int nextIdx = std::clamp(idx + delta, 0, static_cast<int>(m_activeCustomShaders.size()) - 1);
     if (nextIdx == idx) return;
-    m_selectedShaderExtension.clear();
     m_activeCustomShaders.move(idx, nextIdx);
     applyCustomShaders();
     emit customShadersChanged();
@@ -1296,7 +1279,6 @@ void MpvPlayerController::setActiveCustomShaders(const QStringList &names) {
         }
     }
     if (valid == m_activeCustomShaders) return;
-    m_selectedShaderExtension.clear();
     m_activeCustomShaders = valid;
     applyCustomShaders();
     emit customShadersChanged();
@@ -1305,7 +1287,6 @@ void MpvPlayerController::setActiveCustomShaders(const QStringList &names) {
 void MpvPlayerController::clearCustomShaders() {
     if (m_activeCustomShaders.isEmpty()) return;
     m_activeCustomShaders.clear();
-    m_selectedShaderExtension.clear();
     applyCustomShaders();
     emit customShadersChanged();
     showOsd(QStringLiteral("已清空自定义 GLSL 着色器链"));
