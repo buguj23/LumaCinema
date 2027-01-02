@@ -174,7 +174,18 @@ impl LibraryDb {
             ],
         )?;
         if !existed && !is_remote {
-            self.cached_item_count.fetch_add(1, Ordering::Relaxed);
+            let mut cur = self.cached_item_count.load(Ordering::Relaxed);
+            while cur >= 0 {
+                match self.cached_item_count.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => break,
+                    Err(next) => cur = next,
+                }
+            }
         }
         Ok(())
     }
@@ -438,20 +449,21 @@ impl LibraryDb {
     /// Non-blocking health-check item count: uses an immediately free read_pool connection
     /// when idle, otherwise returns the cached atomic count without contending on SQLite locks.
     pub fn item_count_fast(&self) -> i64 {
-        if !self.read_pool.is_empty() {
-            let n = self.read_pool.len();
+        let pool = self.ensure_read_pool();
+        if !pool.is_empty() {
+            let n = pool.len();
             let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % n;
             for step in 0..n {
-                if let Ok(guard) = self.read_pool[(start + step) % n].try_lock() {
+                if let Ok(guard) = pool[(start + step) % n].try_lock() {
                     return self.refresh_cached_item_count_with(&guard);
                 }
             }
-            return self.cached_item_count.load(Ordering::Relaxed);
+            return self.cached_item_count.load(Ordering::Relaxed).max(0);
         }
         if let Ok(guard) = self.conn.try_lock() {
             return self.refresh_cached_item_count_with(&guard);
         }
-        self.cached_item_count.load(Ordering::Relaxed)
+        self.cached_item_count.load(Ordering::Relaxed).max(0)
     }
 
     pub fn library_stats(&self) -> serde_json::Value {
