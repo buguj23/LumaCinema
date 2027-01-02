@@ -604,6 +604,10 @@ impl LibraryDb {
             memory_secrets: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
             subtitle_write_tx_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            iptv_channel_write_tx_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            iptv_epg_write_tx_count: Arc::new(AtomicUsize::new(0)),
         })
     }
 }

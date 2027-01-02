@@ -277,8 +277,7 @@ void VideoStageNode::renderNativeFrame(QQuickWindow *window, const QSizeF &logic
         else {
             if (m_isVulkan && m_slotRhiTextures[static_cast<size_t>(m_activeReadSlot)])
                 m_slotRhiTextures[static_cast<size_t>(m_activeReadSlot)]->setNativeLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            const bool usePost = post.enabled && QFile::exists(QStringLiteral(":/luma/luma_post.vert.qsb"))
-                && QFile::exists(QStringLiteral(":/luma/luma_post.frag.qsb"));
+            const bool usePost = post.enabled && hasPostShaders();
             if (usePost) ensurePostNode(texture, logicalSize, size, post);
             else ensurePassthroughNode(window, texture, logicalSize);
             if (m_nativeVulkanRing) m_nativeVulkanRing->markPresented(m_activeReadSlot);
