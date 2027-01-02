@@ -852,7 +852,11 @@ Item {
                 cellWidth: 196
                 cellHeight: 146
                 boundsBehavior: Flickable.StopAtBounds
-                model: Hub.allLibraryItems.length > 0 ? Hub.allLibraryItems : Hub.libraryItems
+                model: (forge.open && forge.stage === "pick_film")
+                       ? ((Hub.libraryModel && Hub.libraryModel.count > 0)
+                          ? Hub.libraryModel.displayItems(0, 120)
+                          : Hub.allLibraryItems)
+                       : []
 
                 delegate: Item {
                     id: pickCell
