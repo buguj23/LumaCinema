@@ -10,9 +10,9 @@ pub use cursor::{HistoryCursor, HistoryPageRequest, MediaCursor, MediaPageReques
 use rusqlite::{Connection, ErrorCode, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 mod collections;
@@ -426,7 +426,8 @@ const READ_POOL_SIZE: usize = 2;
 const WRITE_CACHE_SIZE_KIB: i64 = -8000; // 8 MiB private page cache for writer
 const READ_CACHE_SIZE_KIB: i64 = -4000; // 4 MiB private page cache per reader/slow_reader
 const MMAP_SIZE_BYTES: i64 = 33_554_432; // 32 MiB shared OS page cache mmap
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
+const UNINITIALIZED_ITEM_COUNT: i64 = -1;
 pub const SUBTITLE_BATCH_TX_SIZE: usize = 50;
 pub const IPTV_CHANNEL_BATCH_TX_SIZE: usize = 250;
 pub const EPG_PROGRAM_BATCH_TX_SIZE: usize = 1000;
@@ -526,9 +527,10 @@ pub fn is_forbidden_scan_root(norm_root: &str) -> bool {
 
 #[derive(Clone)]
 pub struct LibraryDb {
+    db_path: Arc<PathBuf>,
     conn: Arc<Mutex<Connection>>,
-    read_pool: Arc<Vec<Mutex<Connection>>>,
-    slow_reader: Arc<Option<Mutex<Connection>>>,
+    read_pool: Arc<OnceLock<Vec<Mutex<Connection>>>>,
+    slow_reader: Arc<OnceLock<Option<Mutex<Connection>>>>,
     read_rr: Arc<AtomicUsize>,
     cached_item_count: Arc<AtomicI64>,
     has_trigram_fts: bool,
@@ -592,6 +594,20 @@ fn recover_poisoned_conn<'a>(
     guard
 }
 
+fn open_configured_reader(db_path: &Path) -> Option<Mutex<Connection>> {
+    if db_path == Path::new(":memory:") {
+        return None;
+    }
+    let ro_flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let rconn = Connection::open_with_flags(db_path, ro_flags).ok()?;
+    let _ = rconn.pragma_update(None, "query_only", "ON");
+    let _ = rconn.pragma_update(None, "busy_timeout", 5000);
+    let _ = rconn.pragma_update(None, "temp_store", "MEMORY");
+    let _ = rconn.pragma_update(None, "cache_size", READ_CACHE_SIZE_KIB);
+    let _ = rconn.pragma_update(None, "mmap_size", MMAP_SIZE_BYTES);
+    Some(Mutex::new(rconn))
+}
+
 impl LibraryDb {
     fn lock_conn(&self) -> MutexGuard<'_, Connection> {
         self.conn
@@ -599,15 +615,45 @@ impl LibraryDb {
             .unwrap_or_else(|e| recover_poisoned_conn(e, "writer"))
     }
 
+    fn ensure_read_pool(&self) -> &[Mutex<Connection>] {
+        self.read_pool
+            .get_or_init(|| {
+                let mut readers = Vec::with_capacity(READ_POOL_SIZE);
+                if self.db_path.as_path() != Path::new(":memory:") {
+                    for _ in 0..READ_POOL_SIZE {
+                        if let Some(rconn) = open_configured_reader(&self.db_path) {
+                            readers.push(rconn);
+                        }
+                    }
+                }
+                readers
+            })
+            .as_slice()
+    }
+
+    fn ensure_slow_reader(&self) -> Option<&Mutex<Connection>> {
+        self.slow_reader
+            .get_or_init(|| open_configured_reader(&self.db_path))
+            .as_ref()
+    }
+
+    /// Eagerly initializes the WAL read-only connection pool and isolated slow reader.
+    /// Intended for post-bind background warmup or tests that inspect all reader connections.
+    pub fn warm_readers(&self) {
+        let _ = self.ensure_read_pool();
+        let _ = self.ensure_slow_reader();
+    }
+
     fn lock_reader(&self) -> MutexGuard<'_, Connection> {
-        if self.read_pool.is_empty() {
+        let pool = self.ensure_read_pool();
+        if pool.is_empty() {
             return self.lock_conn();
         }
-        let n = self.read_pool.len();
+        let n = pool.len();
         let start = self.read_rr.fetch_add(1, Ordering::Relaxed) % n;
         // Prefer an uncontended reader connection before blocking behind a slow query
         for step in 0..n {
-            match self.read_pool[(start + step) % n].try_lock() {
+            match pool[(start + step) % n].try_lock() {
                 Ok(guard) => return guard,
                 Err(std::sync::TryLockError::Poisoned(p)) => {
                     return recover_poisoned_conn(p, "reader");
@@ -615,13 +661,13 @@ impl LibraryDb {
                 Err(std::sync::TryLockError::WouldBlock) => {}
             }
         }
-        self.read_pool[start]
+        pool[start]
             .lock()
             .unwrap_or_else(|e| recover_poisoned_conn(e, "reader"))
     }
 
     fn lock_slow_reader(&self) -> MutexGuard<'_, Connection> {
-        if let Some(sr) = self.slow_reader.as_ref() {
+        if let Some(sr) = self.ensure_slow_reader() {
             return sr
                 .lock()
                 .unwrap_or_else(|e| recover_poisoned_conn(e, "slow_reader"));
@@ -677,12 +723,14 @@ impl LibraryDb {
         if try_shrink(&self.conn, "writer") {
             shrunk += 1;
         }
-        for reader in self.read_pool.iter() {
-            if try_shrink(reader, "reader") {
-                shrunk += 1;
+        if let Some(pool) = self.read_pool.get() {
+            for reader in pool.iter() {
+                if try_shrink(reader, "reader") {
+                    shrunk += 1;
+                }
             }
         }
-        if let Some(sr) = self.slow_reader.as_ref()
+        if let Some(Some(sr)) = self.slow_reader.get()
             && try_shrink(sr, "slow_reader")
         {
             shrunk += 1;
@@ -755,7 +803,7 @@ impl LibraryDb {
 
     #[cfg(test)]
     pub fn read_pool_len(&self) -> usize {
-        self.read_pool.len()
+        self.read_pool.get().map_or(0, Vec::len)
     }
 }
 
