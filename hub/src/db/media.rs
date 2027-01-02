@@ -1021,7 +1021,7 @@ impl LibraryDb {
         }
 
         match filter.unwrap_or("all") {
-            // Indexed boolean column lookup (idx_media_uhd_hdr) — zero bitmask full-table scan!
+            // Indexed boolean column lookup (idx_media_uhd_list) — zero bitmask full-table scan!
             "4k" => where_clauses.push("m.is_uhd_hdr = 1".into()),
             "series" => where_clauses
                 .push("(m.season_episode IS NOT NULL AND m.season_episode != '')".into()),
@@ -1043,7 +1043,7 @@ impl LibraryDb {
         (from_join, where_sql, bind_vals, used_fts)
     }
 
-    fn build_media_query(
+    pub(super) fn build_media_query(
         &self,
         opts: MediaQueryOpts<'_>,
         limit: usize,
