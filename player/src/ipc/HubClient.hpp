@@ -151,6 +151,7 @@ public:
     void setWatchdogIntervalForTest(int intervalMs);
     void setPingTimeoutForTest(int timeoutMs);
     bool isWatchdogTimerActiveForTest() const;
+    bool isThumbPollTimerActiveForTest() const;
     void callRpcRawForTest(const QString &method, const QVariantMap &params, int timeoutMs, Callback cb);
     int pendingDirtyProgressCount() const { return static_cast<int>(m_dirtyProgress.size()); }
     int staleDroppedPreParseCountForTest() const { return m_staleDroppedPreParseCount; }
