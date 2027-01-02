@@ -6184,6 +6184,270 @@ void testDefaultWaylandSubsurfaceRoutingDecisionMatrix() {
     }
 }
 
+void testMpvIpcTransportLinearReadCursorAndFraming() {
+    auto waitUntil = [](const std::function<bool()> &pred, int timeoutMs = 3000) {
+        QElapsedTimer t;
+        t.start();
+        while (!pred() && t.elapsed() < timeoutMs) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
+            QThread::msleep(2);
+        }
+        return pred();
+    };
+
+    // 1. Multi-line bursts, split frames across chunks, CRLF and whitespace trimming
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport framing test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-framing.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC framing server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock framing server");
+
+        QStringList receivedOrder;
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int, const QString &name, const QJsonValue &data) {
+                             receivedOrder.append(name + QLatin1Char('=') + data.toString());
+                         });
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            receivedOrder.append(QStringLiteral("file-loaded"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() {
+            ++seekCount;
+            receivedOrder.append(QStringLiteral("seek"));
+        });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() {
+            ++restartCount;
+            receivedOrder.append(QStringLiteral("playback-restart"));
+        });
+
+        // Multi-line burst with CRLF, leading/trailing spaces/tabs, and blank lines
+        const QByteArray burst =
+            "  \t {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 1\"} \t\r\n"
+            "\r\n"
+            "   \t  \n"
+            "\t{\"event\":\"file-loaded\"}\r\n"
+            "  {\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"Line 2\"}  \n";
+        serverClient->write(burst);
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return receivedOrder.size() == 3; }),
+               "MpvIpcTransport dispatches CRLF/whitespace-trimmed multi-line burst in FIFO order");
+        expect(receivedOrder == QStringList({
+                   QStringLiteral("sub-text=Line 1"),
+                   QStringLiteral("file-loaded"),
+                   QStringLiteral("sub-text=Line 2"),
+               }) && fileLoadedCount == 1,
+               "MpvIpcTransport preserves exact FIFO order and skips blank lines");
+
+        // Split frames across chunks: partial line without newline must be buffered
+        serverClient->write("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-te");
+        serverClient->flush();
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(receivedOrder.size() == 3,
+               "MpvIpcTransport buffers partial trailing frame without premature dispatch");
+
+        // Complete first split frame and start a second split frame in the same chunk
+        serverClient->write("xt\",\"data\":\"Split A\"}\r\n{\"event\":\"se");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 4; }),
+               "MpvIpcTransport completes first split frame while preserving second partial fragment");
+        expect(receivedOrder.last() == QStringLiteral("sub-text=Split A") && seekCount == 0,
+               "MpvIpcTransport dispatches completed split frame accurately");
+
+        // Finish second split frame plus a third frame
+        serverClient->write("ek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return receivedOrder.size() == 6; }),
+               "MpvIpcTransport dispatches second split frame and subsequent frame");
+        expect(seekCount == 1 && restartCount == 1
+                   && receivedOrder[4] == QStringLiteral("seek")
+                   && receivedOrder[5] == QStringLiteral("playback-restart"),
+               "MpvIpcTransport maintains FIFO order across split frame boundaries");
+
+        transport.disconnectSocket();
+    }
+
+    // 2. Oversized buffer clearing at kMaxReadBufferBytes (2 MiB) and recovery
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport overflow test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-overflow.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC overflow server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock overflow server");
+
+        int seekCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+
+        // Write > 2 MiB without any newline to trigger kMaxReadBufferBytes clearing
+        const QByteArray oversized(2 * 1024 * 1024 + 4096, 'x');
+        serverClient->write(oversized);
+        serverClient->flush();
+        expect(waitUntil([&]() { return serverClient->bytesToWrite() == 0; }, 5000),
+               "Mock overflow server drains >2 MiB payload");
+        for (int i = 0; i < 15; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(seekCount == 0 && transport.isConnected(),
+               "MpvIpcTransport clears oversized read buffer without disconnecting");
+
+        // Subsequent valid newline-terminated frame must still be parsed cleanly
+        serverClient->write("{\"event\":\"seek\"}\n");
+        serverClient->flush();
+        expect(waitUntil([&]() { return seekCount == 1; }),
+               "MpvIpcTransport recovers cleanly after kMaxReadBufferBytes overflow clear");
+
+        transport.disconnectSocket();
+    }
+
+    // 3. Re-entrant disconnectSocket() during multi-line burst stops dispatch cleanly
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport re-entrancy test");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-reentrant.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC re-entrancy server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock re-entrancy server");
+
+        int fileLoadedCount = 0;
+        int seekCount = 0;
+        int restartCount = 0;
+        QObject::connect(&transport, &MpvIpcTransport::fileLoaded, &transport, [&]() {
+            ++fileLoadedCount;
+            transport.disconnectSocket();
+        });
+        QObject::connect(&transport, &MpvIpcTransport::seekStarted, &transport, [&]() { ++seekCount; });
+        QObject::connect(&transport, &MpvIpcTransport::playbackRestarted, &transport, [&]() { ++restartCount; });
+
+        serverClient->write("{\"event\":\"file-loaded\"}\n{\"event\":\"seek\"}\n{\"event\":\"playback-restart\"}\n");
+        serverClient->flush();
+
+        expect(waitUntil([&]() { return fileLoadedCount == 1; }),
+               "MpvIpcTransport dispatches first event before re-entrant disconnectSocket()");
+        for (int i = 0; i < 10; ++i) {
+            QCoreApplication::processEvents(QEventLoop::AllEvents, 10);
+            QThread::msleep(2);
+        }
+        expect(fileLoadedCount == 1 && seekCount == 0 && restartCount == 0
+                   && !transport.isActive() && !transport.isConnected(),
+               "MpvIpcTransport stops dispatching remaining burst lines after re-entrant disconnectSocket()");
+    }
+
+    // 4. Repeatable 2,000-line (~500 KiB) JSON burst benchmark
+    {
+        QTemporaryDir tmp;
+        expect(tmp.isValid(), "Temporary dir created for MpvIpcTransport burst benchmark");
+        const QString sockPath = tmp.filePath(QStringLiteral("mpv-ipc-bench.sock"));
+        QLocalServer::removeServer(sockPath);
+        QLocalServer server;
+        expect(server.listen(sockPath), "Mock mpv IPC benchmark server listens cleanly");
+
+        QLocalSocket *serverClient = nullptr;
+        QObject::connect(&server, &QLocalServer::newConnection, &server, [&]() {
+            if (QLocalSocket *c = server.nextPendingConnection()) {
+                serverClient = c;
+            }
+        });
+
+        MpvIpcTransport transport;
+        transport.connectToSocket(sockPath);
+        expect(waitUntil([&]() { return transport.isConnected() && serverClient != nullptr; }),
+               "MpvIpcTransport connects to mock benchmark server");
+
+        constexpr int kLineCount = 2000;
+        const QByteArray pad(180, 'p');
+        QByteArray burst;
+        burst.reserve(kLineCount * 260);
+        for (int i = 0; i < kLineCount; ++i) {
+            burst.append("{\"event\":\"property-change\",\"id\":34,\"name\":\"sub-text\",\"data\":\"seq-");
+            burst.append(QByteArray::number(i));
+            burst.append('-');
+            burst.append(pad);
+            burst.append("\"}\n");
+        }
+        expect(burst.size() >= 480 * 1024 && burst.size() <= 600 * 1024,
+               "MpvIpcTransport benchmark payload is ~500 KiB for 2,000 JSON lines");
+
+        int receivedCount = 0;
+        bool fifoIntact = true;
+        QObject::connect(&transport, &MpvIpcTransport::propertyChanged, &transport,
+                         [&](int propId, const QString &name, const QJsonValue &data) {
+                             if (propId != 34 || name != QLatin1String("sub-text")) {
+                                 fifoIntact = false;
+                             } else {
+                                 const QString expectedPrefix =
+                                     QStringLiteral("seq-") + QString::number(receivedCount) + QLatin1Char('-');
+                                 if (!data.toString().startsWith(expectedPrefix)) {
+                                     fifoIntact = false;
+                                 }
+                             }
+                             ++receivedCount;
+                         });
+
+        QElapsedTimer benchTimer;
+        benchTimer.start();
+        serverClient->write(burst);
+        serverClient->flush();
+
+        const bool completed = waitUntil([&]() { return receivedCount == kLineCount; }, 5000);
+        const qint64 elapsedMs = benchTimer.elapsed();
+        std::cout << "[BENCH] MpvIpcTransport 2000-line (" << burst.size()
+                  << " bytes) JSON burst parsed in " << elapsedMs << " ms" << std::endl;
+
+        expect(completed && receivedCount == kLineCount && fifoIntact,
+               "MpvIpcTransport emits all 2,000 propertyChanged signals in exact FIFO order");
+        expect(elapsedMs < 2000,
+               "MpvIpcTransport parses 2,000-line (~500 KiB) JSON burst in linear time (<2000 ms)");
+
+        transport.disconnectSocket();
+    }
+}
+
 } // namespace
 
 int main(int argc, char *argv[]) {
@@ -6233,6 +6497,7 @@ int main(int argc, char *argv[]) {
     testAsyncDisplayColorProbeAndStaleGeneration();
     testAsyncMpvPropertyHelpersAndWorkerCancellation();
     testUnifiedMpvIpcTransportAndAdapters();
+    testMpvIpcTransportLinearReadCursorAndFraming();
     testDefaultWaylandSubsurfaceRoutingDecisionMatrix();
     return g_failures == 0 ? 0 : 1;
 }
