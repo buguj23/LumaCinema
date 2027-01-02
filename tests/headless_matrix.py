@@ -251,7 +251,8 @@ class HeadlessEnvironment:
                 terminate_proc(mock_proc)
                 self.dbus_state_file = None
 
-        # 2. Start standalone PipeWire daemon with 48kHz & 192kHz null sinks (no systemd/WirePlumber)
+        # 2. Start standalone PipeWire daemon (+ WirePlumber session manager if available)
+        #    with 48kHz & 192kHz null sinks so streams link and clock properly without systemd.
         if self.enable_pipewire and shutil.which("pipewire"):
             pw_conf_dir = config_dir / "pipewire" / "pipewire.conf.d"
             pw_conf_dir.mkdir(parents=True, exist_ok=True)
@@ -292,6 +293,27 @@ class HeadlessEnvironment:
             try:
                 wait_for_file(runtime_dir / "pipewire-0", pw_proc, timeout=6.0, socket_only=True)
                 self.pipewire_active = True
+                if shutil.which("wireplumber"):
+                    wp_proc = self._spawn("wireplumber", ["wireplumber"], self.env)
+                    wp_deadline = time.monotonic() + 3.0
+                    while time.monotonic() < wp_deadline and wp_proc.poll() is None:
+                        if shutil.which("pw-link"):
+                            try:
+                                ports = subprocess.check_output(
+                                    ["pw-link", "-i"],
+                                    env=self.env,
+                                    stderr=subprocess.DEVNULL,
+                                    text=True,
+                                    timeout=1.0,
+                                )
+                                if "ci-stereo-48k:" in ports:
+                                    break
+                            except Exception:
+                                pass
+                        else:
+                            time.sleep(0.3)
+                            break
+                        time.sleep(0.05)
             except Exception as exc:
                 print(f"[WARN] Headless PipeWire failed to start ({exc}); continuing", file=sys.stderr)
                 terminate_proc(pw_proc)
