@@ -1,9 +1,5 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
-#include "backend/MpvPlayerNative.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVideoEngine.hpp"
-#endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "display/WaylandSubsurfaceMpvHost.hpp"
@@ -279,7 +275,6 @@ void MpvPlayerController::drainMpvEvents() {
     while (m_mpv) {
         mpv_event *ev = mpv_wait_event(m_mpv, 0.0);
         if (!ev || ev->event_id == MPV_EVENT_NONE) break;
-        if (filterNativeMpvEvent(*ev)) continue;
 
         switch (ev->event_id) {
         case MPV_EVENT_LOG_MESSAGE:
@@ -414,19 +409,10 @@ void MpvPlayerController::drainMpvEvents() {
             }
             syncTimers();
             emit mediaStateChanged();
-            nativeFallbackFileLoaded();
             break;
         case MPV_EVENT_VIDEO_RECONFIG:
         case MPV_EVENT_AUDIO_RECONFIG:
         case MPV_EVENT_PLAYBACK_RESTART: {
-            if (m_native && m_native->pauseAfterFallbackSeek
-                && ev->event_id == MPV_EVENT_PLAYBACK_RESTART) {
-                m_native->pauseAfterFallbackSeek = false;
-                int pause = 1;
-                mpv_set_property_async(m_mpv, 0, "pause", MPV_FORMAT_FLAG, &pause);
-                m_paused = true;
-                m_session.setPhase(PlaybackSession::Phase::Paused);
-            }
             if (ev->event_id == MPV_EVENT_PLAYBACK_RESTART && m_seekPending) {
                 m_seekPending = false;
                 if (m_seekPendingGuardTimer) m_seekPendingGuardTimer->stop();
@@ -438,7 +424,6 @@ void MpvPlayerController::drainMpvEvents() {
             break;
         }
         case MPV_EVENT_END_FILE: {
-            if (m_native && m_native->suppressMpv) break;
             if (m_session.phase() == PlaybackSession::Phase::Resolving) break;
             if (m_seekPending) {
                 m_seekPending = false;
@@ -744,7 +729,6 @@ void MpvPlayerController::refreshVideoRect() {
 }
 
 void MpvPlayerController::refreshMediaInfo() {
-    if (nativePlaybackSelected()) { refreshNativeMetadata(); return; }
     if (!m_mpv || !m_mpvInitialized) return;
 
     struct MediaInfoBatch {
@@ -793,7 +777,7 @@ void MpvPlayerController::refreshMediaInfo() {
         if (--batch->remaining > 0) return;
         if (!MpvAsyncHelpers::isBatchCurrent(batch->generation, m_session.generation(),
                                              batch->batchSeq, m_mediaInfoBatchSeq)
-            || nativePlaybackSelected() || m_directHdrActive) {
+            || m_directHdrActive) {
             return;
         }
 
@@ -1153,7 +1137,6 @@ void MpvPlayerController::refreshMediaInfo() {
 }
 
 void MpvPlayerController::refreshTracksAndChapters() {
-    if (nativePlaybackSelected()) { refreshNativeMetadata(); return; }
     if (!m_mpv) return;
     rebuildTracksFromCache();
 }
@@ -1272,7 +1255,6 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
         ? m_viewportItem->stats() : SurfaceHostStats{};
 
     rep.video.engine = engineName();
-    rep.video.nativeEngine = QJsonObject::fromVariantMap(nativeVideoEngineDiagnostics());
     rep.video.sessionPhase = m_session.phaseName();
     rep.video.streamProxyActive = !m_activeProxyToken.isEmpty();
     if (m_directHdrActive) {
@@ -1327,53 +1309,11 @@ PipelineDiagnosticReport MpvPlayerController::collectDiagnosticsReport(const QJs
     rep.video.frameTimingSource = fp.hasPresentationFeedback ? QStringLiteral("wp_presentation")
         : (fp.sampleCount > 0 ? QStringLiteral("render_thread_clock") : QStringLiteral("none"));
     rep.video.zeroGlFinishStall = hs.zeroGlFinishStall;
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected()) {
-        const auto playback = m_native->engine->diagnostics();
-        const auto videoDecoder = playback.value(QStringLiteral("videoDecoder")).toMap();
-        const bool vaapiZeroCopy = playback.value(QStringLiteral("zeroCopy")).toBool()
-            && videoDecoder.value(QStringLiteral("mode")).toString() == QLatin1String("vaapi_dmabuf");
-        const QString requestedHwdec = playback.value(QStringLiteral("hwdecOption"), QStringLiteral("no")).toString();
-        rep.video.requestedTier = static_cast<int>(requestedHwdec == QLatin1String("no")
-            ? DecodeTier::Tier3Software : DecodeTier::Tier1ZeroCopyAlt);
-        rep.video.activeTier = static_cast<int>(vaapiZeroCopy
-            ? DecodeTier::Tier1ZeroCopyAlt : DecodeTier::Tier3Software);
-        rep.video.hwdecSelected = requestedHwdec;
-        rep.video.hwdecActive = vaapiZeroCopy ? QStringLiteral("vaapi") : QStringLiteral("no");
-        rep.video.fallbackReason = m_native->fallbackReason.isEmpty() ? m_hwdecReason : m_native->fallbackReason;
-        rep.video.outputTransfer = QStringLiteral("bt.1886");
-        rep.video.renderedFrames = playback.value(QStringLiteral("presentedFrames")).toULongLong();
-        rep.video.droppedFrames = playback.value(QStringLiteral("droppedFrames")).toULongLong();
-        rep.video.surfaceReady = m_native->bridge->renderReady();
-        rep.video.sharedGpuFrames = rep.video.surfaceReady;
-    } else
-#endif
-    if (!m_native->fallbackReason.isEmpty()) {
-        rep.video.fallbackReason = m_native->fallbackReason;
-    }
 
     if (m_pipewire) {
         rep.audioSection = m_pipewire->audioTelemetryJson();
     }
     rep.syncSection = m_lastSyncDecision.toJson(m_lastCacheBudgetMB);
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (nativePlaybackSelected()) {
-        const auto playback = m_native->engine->diagnostics();
-        const auto audio = playback.value(QStringLiteral("audio")).toMap();
-        rep.audioSection.insert(QStringLiteral("backend"), audio.isEmpty() ? QStringLiteral("none") : QStringLiteral("pipewire_native_pcm"));
-        rep.audioSection.insert(QStringLiteral("sessionMode"), QStringLiteral("standard-pcm"));
-        rep.audioSection.insert(QStringLiteral("bitPerfectActive"), false);
-        rep.audioSection.insert(QStringLiteral("sampleRateSrcHz"), m_mediaInfo.value(QStringLiteral("audioSampleRate")).toInt());
-        rep.audioSection.insert(QStringLiteral("sampleRateOutHz"), audio.isEmpty() ? 0 : 48000);
-        rep.audioSection.insert(QStringLiteral("bitDepth"), audio.isEmpty() ? 0 : 16);
-        rep.audioSection.insert(QStringLiteral("dspStagesActive"), QJsonArray{});
-        rep.audioSection.insert(QStringLiteral("nativePcm"), QJsonObject::fromVariantMap(audio));
-        rep.syncSection = QJsonObject{{QStringLiteral("backend"), QStringLiteral("native_playback_clock")},
-            {QStringLiteral("clockSource"), playback.value(QStringLiteral("clockSource")).toString()},
-            {QStringLiteral("physicalDacTimingCertified"), false},
-            {QStringLiteral("speed"), 1.0}, {QStringLiteral("audioDelayMs"), 0.0}};
-    }
-#endif
     if (!desktopSection.isEmpty()) {
         rep.desktopSection = desktopSection;
     }

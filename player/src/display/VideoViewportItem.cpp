@@ -169,29 +169,6 @@ void VideoViewportItem::setPausedState(bool paused) {
     m_bridge->paused.store(paused, std::memory_order_relaxed);
 }
 
-void VideoViewportItem::attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge) {
-    m_bridge->setNativeBridge(std::move(bridge));
-    update();
-}
-
-void VideoViewportItem::setNativeProbeOnly(bool probeOnly) {
-    m_bridge->probeOnly.store(probeOnly, std::memory_order_release);
-    update();
-}
-
-void VideoViewportItem::setMpvContextReadyCallback(std::function<void(bool)> callback) {
-    m_mpvContextReadyCallback = std::move(callback);
-}
-
-void VideoViewportItem::requestMpvContextConfirmation() {
-    m_bridge->mpvContextReadyReconfirmRequested.store(true, std::memory_order_release);
-    requestFrameUpdate();
-}
-
-void VideoViewportItem::notifyMpvContextReady(bool ready) {
-    if (m_mpvContextReadyCallback) m_mpvContextReadyCallback(ready);
-}
-
 void VideoViewportItem::setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints) {
     m_bridge->setScanoutFormatHints(hints);
 }

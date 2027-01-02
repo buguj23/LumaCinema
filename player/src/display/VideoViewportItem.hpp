@@ -20,12 +20,9 @@ struct mpv_handle;
 
 namespace luma {
 
-class NativeVideoBridge;
-
 // Lock-free / mutex-safe render bridge shared between GUI-thread VideoViewportItem,
 // Qt Quick render-thread VideoStageNode, and mpv's internal wakeup thread.
 struct VideoRenderBridge {
-    std::atomic<bool> probeOnly{false};
     std::atomic<mpv_handle *> mpv{nullptr};
     std::atomic<bool> alive{true};
     std::atomic<bool> paused{true};
@@ -33,7 +30,6 @@ struct VideoRenderBridge {
     std::atomic<bool> backoffWakeQueued{false};
     std::atomic<bool> backpressureActive{false};
     std::atomic<bool> pendingMpvWakeWhileBusy{false};
-    std::atomic<bool> mpvContextReadyReconfirmRequested{false};
     std::atomic<bool> sceneGraphFailed{false};
     std::atomic<int> offscreenOverlayPasses{0};
     std::shared_ptr<SafeEmitter<class VideoViewportItem>> emitter;
@@ -61,28 +57,9 @@ struct VideoRenderBridge {
         m_stats = s;
     }
 
-    void updateNativeStats(SurfaceHostStats &stats, bool presented = false, bool reused = false) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        if (presented) ++m_nativePresentedFrames;
-        if (reused) ++m_nativeReusedFrames;
-        stats.presentedFrames = m_nativePresentedFrames;
-        stats.reusedRenderFrames = m_nativeReusedFrames;
-        m_stats = stats;
-    }
-
     SurfaceHostStats stats() const {
         std::lock_guard<std::mutex> lock(m_mutex);
         return m_stats;
-    }
-
-    void setNativeBridge(std::shared_ptr<NativeVideoBridge> bridge) {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_nativeBridge = std::move(bridge);
-    }
-
-    std::shared_ptr<NativeVideoBridge> nativeBridge() const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_nativeBridge;
     }
 
 private:
@@ -90,9 +67,6 @@ private:
     QVector<WaylandDmabufFormat> m_scanoutHints;
     FrameCallback m_frameCb;
     SurfaceHostStats m_stats;
-    uint64_t m_nativePresentedFrames = 0;
-    uint64_t m_nativeReusedFrames = 0;
-    std::shared_ptr<NativeVideoBridge> m_nativeBridge;
 };
 
 // Route B Unified SceneGraph Video Surface Host (Qt 6.7–6.12 compatible):
@@ -146,10 +120,6 @@ public:
 
     // Decoupled C++ engine hooks (zero circular dependency on MpvPlayerController)
     void attachMpvHandle(mpv_handle *mpv);
-    void attachNativeBridge(std::shared_ptr<NativeVideoBridge> bridge);
-    void setNativeProbeOnly(bool probeOnly);
-    void setMpvContextReadyCallback(std::function<void(bool)> callback);
-    void requestMpvContextConfirmation();
     void setPausedState(bool paused);
     void setScanoutFormatHints(const QVector<WaylandDmabufFormat> &hints);
     void setFramePresentedCallback(std::function<void(bool freshFrame)> cb);
@@ -186,7 +156,6 @@ public:
     void notifyRenderBackendKind(int kind);
     void notifyStatsUpdated();
     void notifyLowVramWarning(const QString &warning);
-    void notifyMpvContextReady(bool ready);
     void scheduleBackoffRetry(int delayMs);
 
 signals:
@@ -220,7 +189,6 @@ private:
     QMetaObject::Connection m_windowSgErrorConn;
     QMetaObject::Connection m_windowScreenConn;
     QMetaObject::Connection m_windowVisConn;
-    std::function<void(bool)> m_mpvContextReadyCallback;
     VideoHoleGeometryCallback m_videoHoleGeometryCallback;
 };
 

@@ -1,9 +1,5 @@
 #include "backend/MpvPlayerController.hpp"
 #include "backend/MpvAsyncHelpers.hpp"
-#include "backend/MpvPlayerNative.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVideoEngine.hpp"
-#endif
 #include "core/MediaHelpers.hpp"
 #include "core/UrlSanitizer.hpp"
 #include "ipc/HubClient.hpp"
@@ -118,21 +114,10 @@ ColorPipelineDecision MpvPlayerController::computeColorDecision(bool surfaceSupp
     user.sdrToHdrEnabled = m_sdrToHdrEnabled;
     user.sdrToHdrPeakNits = m_sdrToHdrPeak;
     user.hdrSubtitleDim = m_hdrSubtitleDim;
-    const bool nativePlayback = nativePlaybackSelected();
-    if (nativePlayback) {
-        user.filmGamutMode = QStringLiteral("reference");
-        user.sdrToHdrEnabled = false;
-    }
-    auto decision = ColorPipelineController::resolve(
+    return ColorPipelineController::resolve(
         disp, buildCurrentVideoStreamSpec(), user,
-        /*engineSupportsLibplacebo=*/m_directHdrActive || nativePlayback,
-        surfaceSupportsHdr && !nativePlayback);
-    if (nativePlayback && decision.iccProfilePath.isEmpty()) {
-        decision.effectiveTargetPrimaries = QStringLiteral("bt.709");
-        decision.targetTrc = decision.transfer = QStringLiteral("bt.1886");
-        decision.shaderOutPrimariesIndex = ColorPipelineController::primariesToShaderIndex(decision.effectiveTargetPrimaries);
-    }
-    return decision;
+        /*engineSupportsLibplacebo=*/m_directHdrActive,
+        surfaceSupportsHdr);
 }
 
 QString MpvPlayerController::buildDirectShaderOpts() const {
@@ -176,14 +161,6 @@ QString MpvPlayerController::buildDirectShaderOpts() const {
 }
 
 void MpvPlayerController::applyCinemaToneCurve() {
-    if (nativePlaybackSelected()) {
-        if (m_toneMode != QLatin1String("standard") && m_toneMode != QLatin1String("detail")) {
-            requestNativeFallback(QStringLiteral("tone mode '%1' requires mpv").arg(m_toneMode));
-        } else {
-            applyNativeRenderSettings();
-        }
-        return;
-    }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     const double knee = (m_toneMode == QStringLiteral("detail")) ? 1.6 : 1.0;
@@ -599,7 +576,6 @@ void MpvPlayerController::resolveInterpolationSpec(bool forIpc,
 }
 
 void MpvPlayerController::applyShaderPreset() {
-    if (nativePlaybackSelected()) { m_native->shaderOverride.reset(); applyNativeRenderSettings(); return; }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     const bool debandOn = (m_shaderPreset == QStringLiteral("artcnn")
@@ -703,8 +679,6 @@ void MpvPlayerController::setToneMode(const QString &mode) {
         norm = QStringLiteral("standard");
     }
     if (m_toneMode == norm) return;
-    if (norm != QLatin1String("standard") && norm != QLatin1String("detail")
-        && deferNativeUnsupported(QStringLiteral("tone mode"), [this, norm] { setToneMode(norm); })) return;
     m_toneMode = norm;
     applyCinemaToneCurve();
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
@@ -803,12 +777,6 @@ QString MpvPlayerController::colorPipelineSummary() const {
 }
 
 void MpvPlayerController::applyColorManagement() {
-    if (nativePlaybackSelected()) {
-        const QString incompatibility = nativeCompatibilityReason(m_session.request());
-        if (!incompatibility.isEmpty()) requestNativeFallback(incompatibility);
-        else applyNativeRenderSettings();
-        return;
-    }
     m_lastColorDecision = computeColorDecision(/*surfaceSupportsHdr=*/m_directHdrActive);
     const QString &csHint = m_lastColorDecision.targetColorspaceHint;
     const QString &iccProfile = m_lastColorDecision.iccProfilePath;
@@ -837,8 +805,6 @@ void MpvPlayerController::setDisplayColorMode(const QString &mode) {
         norm = QStringLiteral("auto");
     }
     if (m_displayColorMode == norm) return;
-    if (norm != QLatin1String("auto") && norm != QLatin1String("icc")
-        && deferNativeUnsupported(QStringLiteral("display color mode"), [this, norm] { setDisplayColorMode(norm); })) return;
     m_displayColorMode = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -851,7 +817,6 @@ void MpvPlayerController::setDisplayPrimaries(const QString &prim) {
     };
     const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
     if (m_displayPrimaries == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("display primaries"), [this, norm] { setDisplayPrimaries(norm); })) return;
     m_displayPrimaries = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -864,7 +829,6 @@ void MpvPlayerController::setDisplayTrc(const QString &trc) {
     };
     const QString norm = kAllowed.contains(trc) ? trc : QStringLiteral("auto");
     if (m_displayTrc == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("display transfer function"), [this, norm] { setDisplayTrc(norm); })) return;
     m_displayTrc = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -887,7 +851,6 @@ void MpvPlayerController::setFilmGamutMode(const QString &mode) {
         norm = QStringLiteral("reference");
     }
     if (m_filmGamutMode == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("film gamut mode"), [this, norm] { setFilmGamutMode(norm); })) return;
     m_filmGamutMode = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -906,7 +869,6 @@ void MpvPlayerController::setSourcePrimariesOverride(const QString &prim) {
     };
     const QString norm = kAllowed.contains(prim) ? prim : QStringLiteral("auto");
     if (m_sourcePrimariesOverride == norm) return;
-    if (deferNativeUnsupported(QStringLiteral("source primaries override"), [this, norm] { setSourcePrimariesOverride(norm); })) return;
     m_sourcePrimariesOverride = norm;
     applyColorManagement();
     emit colorManagementChanged();
@@ -928,32 +890,6 @@ void MpvPlayerController::setShaderPreset(const QString &preset) {
         norm = QStringLiteral("none");
     }
     if (m_shaderPreset == norm) return;
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        ShaderChainRequest sreq;
-        sreq.preset = norm;
-        sreq.searchDirs = ShaderChainManager::defaultSearchDirs(QCoreApplication::applicationDirPath());
-        sreq.rendererSupportsDp4a = (m_vulkan && m_vulkan->dp4aSupported());
-        sreq.highVramHeadroom = (!m_vulkan || !m_vulkan->initialized() || m_vulkan->heavyAiAllowed());
-        QStringList shaderPaths = ShaderChainManager::resolve(sreq).shaderPaths;
-        for (const QString &path : resolveActiveCustomShaderPaths()) {
-            if (!shaderPaths.contains(path)) shaderPaths.append(path);
-        }
-        size_t totalBytes = 0;
-        for (const QString &path : shaderPaths) {
-            const QFileInfo info(path);
-            if (!info.isFile() || !info.isReadable() || info.size() > 1024 * 1024) {
-                deferNativeUnsupported(QStringLiteral("shader preset unsupported by native engine"),
-                    [this, norm] { setShaderPreset(norm); });
-                return;
-            }
-            totalBytes += static_cast<size_t>(info.size());
-        }
-        if (shaderPaths.size() > 16 || totalBytes > 4 * 1024 * 1024) {
-            deferNativeUnsupported(QStringLiteral("shader preset exceeds native budget"),
-                [this, norm] { setShaderPreset(norm); });
-            return;
-        }
-    }
     m_shaderPreset = norm;
     applyShaderPreset();
     emit enhanceChanged();
@@ -993,8 +929,6 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
         norm = QStringLiteral("oversample");
     }
     if (m_interpolationMode == norm) return;
-    if (norm != QLatin1String("off")
-        && deferNativeUnsupported(QStringLiteral("frame interpolation"), [this, norm] { setInterpolationMode(norm); })) return;
     m_interpolationMode = norm;
     applyInterpolationMode();
     emit enhanceChanged();
@@ -1016,7 +950,6 @@ void MpvPlayerController::setInterpolationMode(const QString &mode) {
 void MpvPlayerController::setHdrAnalysisMode(int mode) {
     mode = std::clamp(mode, 0, 3);
     if (m_hdrAnalysisMode == mode) return;
-    if (mode != 0 && deferNativeUnsupported(QStringLiteral("HDR analysis overlay"), [this, mode] { setHdrAnalysisMode(mode); })) return;
     m_hdrAnalysisMode = mode;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1024,7 +957,6 @@ void MpvPlayerController::setHdrAnalysisMode(int mode) {
 
 void MpvPlayerController::setAbSplitEnabled(bool enabled) {
     if (m_abSplitEnabled == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("A/B comparison view"), [this, enabled] { setAbSplitEnabled(enabled); })) return;
     m_abSplitEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1032,7 +964,6 @@ void MpvPlayerController::setAbSplitEnabled(bool enabled) {
 
 void MpvPlayerController::setAbSplitPos(double pos) {
     pos = std::clamp(pos, 0.05, 0.95);
-    if (m_abSplitEnabled && deferNativeUnsupported(QStringLiteral("A/B comparison view"), [this, pos] { setAbSplitPos(pos); })) return;
     if (qFuzzyCompare(m_abSplitPos, pos)) return;
     m_abSplitPos = pos;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
@@ -1041,7 +972,6 @@ void MpvPlayerController::setAbSplitPos(double pos) {
 
 void MpvPlayerController::setEnhanceEnabled(bool enabled) {
     if (m_enhanceEnabled == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("enhancement controls"), [this, enabled] { setEnhanceEnabled(enabled); })) return;
     m_enhanceEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1050,7 +980,6 @@ void MpvPlayerController::setEnhanceEnabled(bool enabled) {
 void MpvPlayerController::setEnhanceStrength(double strength) {
     strength = std::clamp(strength, 0.0, 1.0);
     if (qFuzzyCompare(m_enhanceStrength, strength)) return;
-    if (m_enhanceEnabled && deferNativeUnsupported(QStringLiteral("enhancement strength"), [this, strength] { setEnhanceStrength(strength); })) return;
     m_enhanceStrength = strength;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1058,7 +987,6 @@ void MpvPlayerController::setEnhanceStrength(double strength) {
 
 void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
     if (m_sdrToHdrEnabled == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("SDR-to-HDR output"), [this, enabled] { setSdrToHdrEnabled(enabled); })) return;
     m_sdrToHdrEnabled = enabled;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     if (auto *tx = activeTransport(); tx && tx->isAvailable() && tx->isIpcTransport()
@@ -1071,7 +999,6 @@ void MpvPlayerController::setSdrToHdrEnabled(bool enabled) {
 void MpvPlayerController::setSdrToHdrPeak(int nits) {
     nits = std::clamp(nits, 200, 1000);
     if (m_sdrToHdrPeak == nits) return;
-    if (m_sdrToHdrEnabled && deferNativeUnsupported(QStringLiteral("SDR-to-HDR peak level"), [this, nits] { setSdrToHdrPeak(nits); })) return;
     m_sdrToHdrPeak = nits;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1080,10 +1007,6 @@ void MpvPlayerController::setSdrToHdrPeak(int nits) {
 void MpvPlayerController::setHdrSaturation(int pct) {
     pct = std::clamp(pct, 0, 30);
     if (m_hdrSaturation == pct) return;
-    if (pct != 0 && (nativePlaybackSelected() || nativeTransitionPending())
-        && deferNativeUnsupported(QStringLiteral("HDR saturation control"), [this, pct] { setHdrSaturation(pct); })) return;
-    if ((m_displayTrc == QLatin1String("pq") || m_displayTrc == QLatin1String("hlg"))
-        && deferNativeUnsupported(QStringLiteral("HDR saturation control"), [this, pct] { setHdrSaturation(pct); })) return;
     m_hdrSaturation = pct;
     m_directLauncher->pushShaderOptsAsync(buildDirectShaderOpts());
     emit enhanceChanged();
@@ -1091,9 +1014,6 @@ void MpvPlayerController::setHdrSaturation(int pct) {
 
 void MpvPlayerController::setHdrSubtitleDim(bool enabled) {
     if (m_hdrSubtitleDim == enabled) return;
-    if (nativePlaybackSelected() || nativeTransitionPending()) {
-        if (deferNativeUnsupported(QStringLiteral("HDR subtitle peak"), [this, enabled] { setHdrSubtitleDim(enabled); })) return;
-    }
     m_hdrSubtitleDim = enabled;
     applySubtitleStyle();
     emit enhanceChanged();
@@ -1101,7 +1021,6 @@ void MpvPlayerController::setHdrSubtitleDim(bool enabled) {
 
 void MpvPlayerController::setSdrEscapeOverride(bool enabled) {
     if (m_sdrEscapeOverride == enabled) return;
-    if (enabled && deferNativeUnsupported(QStringLiteral("SDR escape override"), [this, enabled] { setSdrEscapeOverride(enabled); })) return;
     m_sdrEscapeOverride = enabled;
     applyColorManagement();
     emit colorManagementChanged();
@@ -1173,28 +1092,6 @@ void MpvPlayerController::toggleCustomShader(const QString &name) {
         if (!m_availableCustomShaders.contains(name)) return;
     }
     const bool disabling = m_activeCustomShaders.contains(name);
-    if (!disabling && (nativePlaybackSelected() || nativeTransitionPending())) {
-        const QDir dir(customShadersDir());
-        const QFileInfo info(dir.filePath(name));
-        QStringList combined = resolvePresetShaderPaths(m_vulkan && m_vulkan->dp4aSupported());
-        for (const QString &p : resolveActiveCustomShaderPaths()) {
-            if (!combined.contains(p)) combined.append(p);
-        }
-        const QString canon = info.canonicalFilePath();
-        if (!canon.isEmpty() && !combined.contains(canon)) combined.append(canon);
-        size_t totalBytes = 0;
-        bool valid = info.isFile() && info.isReadable() && info.size() <= 1024 * 1024;
-        for (const QString &p : combined) {
-            const QFileInfo fi(p);
-            if (!fi.isFile() || !fi.isReadable() || fi.size() > 1024 * 1024) { valid = false; break; }
-            totalBytes += static_cast<size_t>(fi.size());
-        }
-        if (!valid || combined.size() > 16 || totalBytes > 4 * 1024 * 1024) {
-            deferNativeUnsupported(QStringLiteral("custom shader unsupported by native budget"),
-                [this, name] { toggleCustomShader(name); });
-            return;
-        }
-    }
     m_selectedShaderExtension.clear();
     if (disabling) {
         m_activeCustomShaders.removeAll(name);
@@ -1268,8 +1165,6 @@ QStringList MpvPlayerController::resolveActiveCustomShaderPaths() const {
 }
 
 void MpvPlayerController::applyCustomShaders() {
-    if (nativePlaybackSelected()) { m_native->shaderOverride.reset(); applyNativeRenderSettings(); return; }
-    if (nativeTransitionPending()) { m_native->shaderOverride.reset(); return; }
     auto *tx = activeTransport();
     if (!tx || !tx->isAvailable()) return;
     const ResolvedShaderChain resolved = resolveUnifiedShaderChain(tx->isIpcTransport());

@@ -215,7 +215,6 @@ jobs:
           python3 tests/test_color_math.py
           python3 tests/test_e2e_images.py
           python3 tests/test_upscale_shader_regression.py
-          python3 tests/test_hil_native_hdr_checks.py
           python3 tests/test_vector_icons.py
           python3 tests/test_pipewire_snapshot.py
           python3 tests/test_package_compliance.py

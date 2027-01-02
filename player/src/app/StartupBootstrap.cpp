@@ -2,9 +2,6 @@
 
 #include "audio/PipeWireController.hpp"
 #include "backend/MpvPlayerController.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativeVulkanContext.hpp"
-#endif
 #include "display/VideoViewportItem.hpp"
 #include "display/WaylandSubsurfaceMpvHost.hpp"
 #include "gpu/VulkanTelemetry.hpp"
@@ -409,8 +406,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
 
     QCommandLineOption directHdrOpt(QStringLiteral("direct-hdr"),
                                     QStringLiteral("Launch opened file directly in Wayland/Vulkan gpu-next HDR mode"));
-    QCommandLineOption nativeVideoOpt(QStringLiteral("native-video-engine"),
-                                      QStringLiteral("Enable experimental FFmpeg/libplacebo video engine (default off, diagnosed mpv fallback)"));
     QCommandLineOption newInstanceOpt(QStringLiteral("new-instance"),
                                       QStringLiteral("Launch an independent window instead of forwarding to an existing instance"));
     QCommandLineOption enableVerifyOpt(QStringLiteral("enable-verify"),
@@ -438,7 +433,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
                                  QStringLiteral("Do not mute audio during --self-test"));
 
     parser.addOption(directHdrOpt);
-    parser.addOption(nativeVideoOpt);
     parser.addOption(newInstanceOpt);
     parser.addOption(enableVerifyOpt);
     parser.addOption(verifySockOpt);
@@ -452,8 +446,6 @@ StartupCliOptions parseStartupCli(const QCoreApplication &app) {
     parser.process(app);
 
     StartupCliOptions cli;
-    cli.nativeVideoRequested = parser.isSet(nativeVideoOpt)
-                               || qEnvironmentVariableIntValue("LUMA_NATIVE_VIDEO_ENGINE") == 1;
     cli.selfTestMode = parser.isSet(selfTestOpt);
     cli.dumpJsonPath = parser.value(dumpPipelineJsonOpt);
     cli.selfTestDurationMs = std::clamp(parser.value(selfTestDurationOpt).toInt(), 200, 30000);
@@ -529,8 +521,6 @@ std::jthread maybeAutoStartHub(const QString &hubSockPath) {
 
 void configureMainWindowGraphics(QQuickWindow *win,
                                  RhiBootstrapPlan &rhiPlan,
-                                 std::shared_ptr<NativeVulkanContext> &nativeVulkanContext,
-                                 MpvPlayerController &player,
                                  VulkanTelemetry &vulkan) {
     // Enable root window alpha so the transparent video-hole cutout cleanly
     // reveals the underlying Wayland subsurface / X11 child window without an
@@ -548,59 +538,29 @@ void configureMainWindowGraphics(QQuickWindow *win,
         }
         gfxCfg.setDeviceExtensions(exts);
         win->setGraphicsConfiguration(gfxCfg);
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (nativeVulkanContext && !nativeVulkanContext->prepareForWindow(win, exts)) {
-            const QString nativeErr = nativeVulkanContext->error();
-            win->destroy();
-            win->setVulkanInstance(nullptr);
-            win->setGraphicsDevice(QQuickGraphicsDevice());
-            nativeVulkanContext.reset();
-            player.setNativeVideoVulkanContext(nullptr);
-            rhiPlan.choice = RhiChoice::OpenGL;
-            rhiPlan.reason = QStringLiteral("NativeVulkanContext::prepareForWindow failed: %1").arg(nativeErr);
-            rhiPlan.fallbackReason = rhiPlan.reason;
-            qputenv("QSG_RHI_BACKEND", "opengl");
-            configureOpenGlSurfaceFormat();
-            QQuickWindow::setGraphicsApi(QSGRendererInterface::OpenGL);
-            win->setSurfaceType(QSurface::OpenGLSurface);
-            if (qEnvironmentVariableIntValue("LIBGL_ALWAYS_SOFTWARE") != 1) {
-                win->setFormat(QSurfaceFormat::defaultFormat());
+        qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
+                          << exts.join(", ");
+        QObject::connect(win, &QQuickWindow::sceneGraphInitialized, win, [win, &vulkan]() {
+            auto *ri = win->rendererInterface();
+            if (!ri) return;
+            auto *physPtr = static_cast<VkPhysicalDevice *>(
+                ri->getResource(win, QSGRendererInterface::PhysicalDeviceResource));
+            if (physPtr && *physPtr != VK_NULL_HANDLE) {
+                VkPhysicalDeviceIDProperties idProps{};
+                idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+                VkPhysicalDeviceProperties2 props2{};
+                props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+                props2.pNext = &idProps;
+                vkGetPhysicalDeviceProperties2(*physPtr, &props2);
+                const uint32_t vid = props2.properties.vendorID;
+                const uint32_t did = props2.properties.deviceID;
+                const QString name = QString::fromUtf8(props2.properties.deviceName);
+                const QByteArray uuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
+                QMetaObject::invokeMethod(&vulkan, [&vulkan, vid, did, name, uuid]() {
+                    vulkan.syncActiveSceneGraphDevice(vid, did, name, uuid);
+                }, Qt::QueuedConnection);
             }
-            qWarning().noquote()
-                << "[LumaCinema] Native Vulkan startup unavailable (" << nativeErr
-                << "); falling back cleanly to OpenGL RHI backend.";
-        }
-#else
-        Q_UNUSED(nativeVulkanContext);
-        Q_UNUSED(player);
-#endif
-        if (rhiPlan.choice == RhiChoice::Vulkan) {
-            qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: Vulkan; device extensions:"
-                              << exts.join(", ");
-            QObject::connect(win, &QQuickWindow::sceneGraphInitialized, win, [win, &vulkan]() {
-                auto *ri = win->rendererInterface();
-                if (!ri) return;
-                auto *physPtr = static_cast<VkPhysicalDevice *>(
-                    ri->getResource(win, QSGRendererInterface::PhysicalDeviceResource));
-                if (physPtr && *physPtr != VK_NULL_HANDLE) {
-                    VkPhysicalDeviceIDProperties idProps{};
-                    idProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
-                    VkPhysicalDeviceProperties2 props2{};
-                    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-                    props2.pNext = &idProps;
-                    vkGetPhysicalDeviceProperties2(*physPtr, &props2);
-                    const uint32_t vid = props2.properties.vendorID;
-                    const uint32_t did = props2.properties.deviceID;
-                    const QString name = QString::fromUtf8(props2.properties.deviceName);
-                    const QByteArray uuid(reinterpret_cast<const char *>(idProps.deviceUUID), VK_UUID_SIZE);
-                    QMetaObject::invokeMethod(&vulkan, [&vulkan, vid, did, name, uuid]() {
-                        vulkan.syncActiveSceneGraphDevice(vid, did, name, uuid);
-                    }, Qt::QueuedConnection);
-                }
-            }, Qt::DirectConnection);
-        } else {
-            qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: OpenGL (" << rhiPlan.reason << ")";
-        }
+        }, Qt::DirectConnection);
     } else if (rhiPlan.choice == RhiChoice::OpenGL) {
         qInfo().noquote() << "[LumaCinema] Qt Quick RHI backend: OpenGL (" << rhiPlan.reason << ")";
     } else {

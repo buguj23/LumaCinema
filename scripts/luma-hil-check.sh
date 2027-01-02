@@ -30,9 +30,6 @@ SOAK_CYCLES=60
 RENDERERS="native"
 SKIP_WAKEUP_PROBE=0
 CHECK_HOST_ONLY=0
-CHECK_NATIVE_HDR=0
-NATIVE_HDR_MODE=""
-NATIVE_HDR_MEDIA=""
 COMPARE_BASELINE=""
 WRITE_BASELINE=""
 ALLOW_HOST_MISMATCH=0
@@ -58,11 +55,6 @@ Options:
   --soak-cycles <n>                   Cycle count for --in-process-soak (default: ${SOAK_CYCLES})
   --renderers <list>                  Comma-separated renderers (default: ${RENDERERS})
   --skip-wakeup-probe                 Skip dedicated idle/playback /proc wakeup sampling
-  --check-native-hdr                  Require HDR source playback through the experimental Vulkan engine on a hardware GPU
-  --native-hdr-mode <modes>           Comma-separated native HDR check mode(s): software-fallback, vaapi-dmabuf,
-                                      output-color-space, physical-hdr-scanout (default: software-fallback,output-color-space;
-                                      implies --check-native-hdr)
-  --native-hdr-media <file>           Use a readable local HDR10 file for --check-native-hdr (default: synthetic fixture)
   --check-host-only                   Record host GPU/Wayland/PipeWire/RAPL inventory only (no player run)
   --compare <baseline.json>           Compare HIL metrics against a versioned baseline JSON file
   --write-baseline <path>             Write schema-validated HIL baseline JSON to this path
@@ -164,31 +156,6 @@ while [[ $# -gt 0 ]]; do
             SKIP_WAKEUP_PROBE=1
             shift
             ;;
-        --check-native-hdr)
-            CHECK_NATIVE_HDR=1
-            shift
-            ;;
-        --native-hdr-mode)
-            if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "--native-hdr-mode requires one or more modes (software-fallback, vaapi-dmabuf, output-color-space, physical-hdr-scanout)" >&2
-                exit 2
-            fi
-            if [[ -n "${NATIVE_HDR_MODE}" ]]; then
-                NATIVE_HDR_MODE="${NATIVE_HDR_MODE},$2"
-            else
-                NATIVE_HDR_MODE="$2"
-            fi
-            CHECK_NATIVE_HDR=1
-            shift 2
-            ;;
-        --native-hdr-media)
-            if [[ $# -lt 2 || -z "$2" ]]; then
-                echo "--native-hdr-media requires a local filename" >&2
-                exit 2
-            fi
-            NATIVE_HDR_MEDIA="$2"
-            shift 2
-            ;;
         --check-host-only)
             CHECK_HOST_ONLY=1
             shift
@@ -204,39 +171,6 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
-
-if [[ "${CHECK_HOST_ONLY}" -eq 1 && "${CHECK_NATIVE_HDR}" -eq 1 ]]; then
-    echo "--check-host-only and --check-native-hdr are mutually exclusive" >&2
-    exit 2
-fi
-
-if [[ -n "${NATIVE_HDR_MODE}" ]]; then
-    python3 - "${ROOT_DIR}" "${NATIVE_HDR_MODE}" <<'PY'
-import sys
-from pathlib import Path
-
-sys.path.insert(0, str(Path(sys.argv[1]) / "tests"))
-from hil_native_hdr_checks import parse_native_hdr_modes  # noqa: E402
-
-try:
-    parse_native_hdr_modes(sys.argv[2])
-except ValueError as exc:
-    print(f"[ERROR] {exc}", file=sys.stderr)
-    sys.exit(2)
-PY
-fi
-
-if [[ -n "${NATIVE_HDR_MEDIA}" ]]; then
-    if [[ "${CHECK_NATIVE_HDR}" -ne 1 ]]; then
-        echo "--native-hdr-media requires --check-native-hdr" >&2
-        exit 2
-    fi
-    if [[ ! -f "${NATIVE_HDR_MEDIA}" || ! -r "${NATIVE_HDR_MEDIA}" ]]; then
-        echo "--native-hdr-media requires a readable local regular file" >&2
-        exit 2
-    fi
-    NATIVE_HDR_MEDIA="$(realpath -e -- "${NATIVE_HDR_MEDIA}")"
-fi
 
 mkdir -p "${OUT_DIR}"
 
@@ -475,9 +409,7 @@ python3 - \
     "${PLAYBACK_DURATION_MS}" \
     "${LEAK_CYCLES}" \
     "${SKIP_WAKEUP_PROBE}" \
-    "${CHECK_NATIVE_HDR}" \
     "${MATRIX_JSON}" \
-    "${NATIVE_HDR_MEDIA}" \
     "${ROOT_DIR}" \
     "${IN_PROCESS_SOAK}" \
     "${SOAK_CYCLES}" \
@@ -488,8 +420,7 @@ python3 - \
     "${MAX_RSS_REGRESSION_PCT}" \
     "${MAX_RSS_REGRESSION_MB}" \
     "${MAX_FD_REGRESSION}" \
-    "${MAX_POWER_REGRESSION_PCT}" \
-    "${NATIVE_HDR_MODE}" <<'PY'
+    "${MAX_POWER_REGRESSION_PCT}" <<'PY'
 import json
 import os
 import shutil
@@ -510,23 +441,20 @@ idle_ms = int(sys.argv[7])
 playback_ms = int(sys.argv[8])
 leak_cycles = int(sys.argv[9])
 skip_wakeup_probe = int(sys.argv[10]) == 1
-check_native_hdr = int(sys.argv[11]) == 1
-matrix_json_path = Path(sys.argv[12])
-native_hdr_media = Path(sys.argv[13]) if sys.argv[13] else None
-root_dir = Path(sys.argv[14])
-in_process_soak_enabled = int(sys.argv[15]) == 1
-soak_cycles = int(sys.argv[16])
-compare_baseline_path = Path(sys.argv[17]) if sys.argv[17] else None
-write_baseline_path = Path(sys.argv[18]) if sys.argv[18] else None
-allow_host_mismatch = int(sys.argv[19]) == 1
+matrix_json_path = Path(sys.argv[11])
+root_dir = Path(sys.argv[12])
+in_process_soak_enabled = int(sys.argv[13]) == 1
+soak_cycles = int(sys.argv[14])
+compare_baseline_path = Path(sys.argv[15]) if sys.argv[15] else None
+write_baseline_path = Path(sys.argv[16]) if sys.argv[16] else None
+allow_host_mismatch = int(sys.argv[17]) == 1
 thresholds = {
-    "max_latency_regression_pct": float(sys.argv[20]),
-    "max_rss_regression_pct": float(sys.argv[21]),
-    "max_rss_regression_mb": float(sys.argv[22]),
-    "max_fd_regression": int(sys.argv[23]),
-    "max_power_regression_pct": float(sys.argv[24]),
+    "max_latency_regression_pct": float(sys.argv[18]),
+    "max_rss_regression_pct": float(sys.argv[19]),
+    "max_rss_regression_mb": float(sys.argv[20]),
+    "max_fd_regression": int(sys.argv[21]),
+    "max_power_regression_pct": float(sys.argv[22]),
 }
-native_hdr_mode_raw = sys.argv[25] if len(sys.argv) > 25 else ""
 
 sys.path.insert(0, str(root_dir / "tests"))
 from benchmark_utils import (  # noqa: E402
@@ -544,11 +472,6 @@ from benchmark_utils import (  # noqa: E402
     validate_benchmark_document,
 )
 from verify_e2e import unix_rpc  # noqa: E402
-from hil_native_hdr_checks import (  # noqa: E402
-    build_missing_media_result,
-    evaluate_native_hdr_probe,
-    format_native_hdr_markdown,
-)
 
 host_info = json.loads(host_json_path.read_text(encoding="utf-8")) if host_json_path.is_file() else {}
 
@@ -601,8 +524,6 @@ def run_sampled_probe(
     media_path: Path | None,
     duration_ms: int,
     timeout_sec: float = 45.0,
-    *,
-    native_vulkan: bool = False,
 ) -> dict[str, Any]:
     json_out = out_dir / f"hil_probe_{name}.json"
     log_out = out_dir / f"hil_probe_{name}.log"
@@ -616,11 +537,6 @@ def run_sampled_probe(
         "--self-test-duration-ms",
         str(duration_ms),
     ]
-    environment = None
-    if native_vulkan:
-        cmd.append("--native-video-engine")
-        environment = dict(os.environ, LUMA_RHI_BACKEND="vulkan", QSG_RHI_BACKEND="vulkan")
-        environment.pop("QT_QUICK_BACKEND", None)
     if media_path is not None:
         cmd.extend(["--media", str(media_path)])
 
@@ -631,7 +547,7 @@ def run_sampled_probe(
     timed_out = False
     json_out.unlink(missing_ok=True)
     with log_out.open("w", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(cmd, env=environment, stdout=log_fh, stderr=subprocess.STDOUT)
+        proc = subprocess.Popen(cmd, stdout=log_fh, stderr=subprocess.STDOUT)
         deadline = t0 + timeout_sec
         sample_idx = 0
         while proc.poll() is None:
@@ -975,22 +891,6 @@ cycle_probes: list[dict[str, Any]] = []
 h264_fixture = fixtures_dir / "h264_sdr_720p30.mkv"
 hdr_fixture = fixtures_dir / "hevc_hdr10_10bit.mkv"
 
-native_hdr = None
-if check_native_hdr:
-    media_path = native_hdr_media if native_hdr_media is not None else hdr_fixture
-    input_kind = "local_file" if native_hdr_media is not None else "synthetic_fixture"
-    if not media_path.is_file():
-        native_hdr = build_missing_media_result(input_kind, native_hdr_mode_raw)
-    else:
-        probe = run_sampled_probe("native_hdr", "hdr", media_path, playback_ms, native_vulkan=True)
-        pipeline = load_pipeline_report(Path(probe["pipelineJson"])) if probe["pipelineJson"] else {}
-        native_hdr = evaluate_native_hdr_probe(
-            probe,
-            pipeline,
-            input_kind=input_kind,
-            modes=native_hdr_mode_raw,
-        )
-
 if not skip_wakeup_probe:
     wakeup_probes.append(run_sampled_probe("idle", "probe-only", None, idle_ms))
     if h264_fixture.is_file():
@@ -1045,8 +945,6 @@ matrix_report = load_pipeline_report(matrix_json_path)
 upscale_shader_regression = matrix_report.get("upscaleShaderRegression")
 json_files = {case["json_path"] for case in matrix_report.get("results", []) if case.get("json_path")}
 sampled_probes = wakeup_probes + cycle_probes
-if native_hdr and "probe" in native_hdr:
-    sampled_probes.append(native_hdr["probe"])
 json_files.update(probe["pipelineJson"] for probe in sampled_probes if probe["pipelineJson"])
 hw_cases: list[dict[str, Any]] = []
 for jf in sorted(json_files):
@@ -1223,8 +1121,6 @@ evidence = {
     "powerTelemetry": power_telemetry,
     "hardwareDiagnostics": hw_cases,
 }
-if native_hdr is not None:
-    evidence["nativeHdrPlayback"] = native_hdr
 if baseline_comparison is not None:
     evidence["baselineComparison"] = baseline_comparison
 evidence_json_path.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
@@ -1248,9 +1144,6 @@ md_lines = [
     f"- **Software Rasterizer Observed**: `{fmt(any_sw)}`",
     "",
 ]
-
-if native_hdr is not None:
-    md_lines.extend(format_native_hdr_markdown(native_hdr))
 
 if wakeup_probes:
     md_lines.extend([
@@ -1351,11 +1244,10 @@ probe_failed = any(
     (p["exitCode"] != 0 or p["timedOut"]) for p in (wakeup_probes + cycle_probes)
 )
 soak_failed = in_process_soak is not None and not in_process_soak.get("allCompleted", False)
-native_hdr_failed = native_hdr is not None and not native_hdr["passed"]
 upscale_failed = isinstance(upscale_shader_regression, dict) and not bool(upscale_shader_regression.get("passed"))
 if compare_rc != 0:
     sys.exit(compare_rc)
-sys.exit(1 if probe_failed or soak_failed or native_hdr_failed or upscale_failed else 0)
+sys.exit(1 if probe_failed or soak_failed or upscale_failed else 0)
 PY
 PROBE_RC=$?
 set -e

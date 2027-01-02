@@ -38,7 +38,6 @@ SITE_README = REPO_ROOT / "site/README.md"
 README_MD = REPO_ROOT / "README.md"
 ARCH_MD = REPO_ROOT / "docs/ARCHITECTURE.md"
 ARCH_BOTTOM_MD = REPO_ROOT / "docs/ARCHITECTURE_BOTTOM_LAYER.md"
-NATIVE_ENGINE_MD = REPO_ROOT / "docs/NATIVE_PLACEBO_ENGINE.md"
 LICENSING_MD = REPO_ROOT / "docs/LICENSING_AND_COMPLIANCE.md"
 
 # Official CMake Presets schema version -> minimum CMake (major, minor) required.
@@ -448,7 +447,6 @@ class TestSiteDocsParity(unittest.TestCase):
             README_MD,
             ARCH_MD,
             ARCH_BOTTOM_MD,
-            NATIVE_ENGINE_MD,
             LICENSING_MD,
             *sorted(SITE_DIR.glob("*.html")),
         ]
@@ -627,7 +625,6 @@ class TestSiteDocsParity(unittest.TestCase):
         readme_text = README_MD.read_text(encoding="utf-8")
         arch_md_text = ARCH_MD.read_text(encoding="utf-8")
         arch_bottom_text = ARCH_BOTTOM_MD.read_text(encoding="utf-8")
-        native_md_text = NATIVE_ENGINE_MD.read_text(encoding="utf-8")
         index_html, _ = self.site_pages["index.html"]
         arch_html, _ = self.site_pages["architecture.html"]
 
@@ -639,24 +636,12 @@ class TestSiteDocsParity(unittest.TestCase):
             arch_bottom_text,
         )
 
-        # 2. Prominent top-level freeze banner in docs/NATIVE_PLACEBO_ENGINE.md
-        native_header = "\n".join(native_md_text.splitlines()[:15])
-        self.assertIn("ROUTE A FREEZE NOTICE", native_header)
-        self.assertIn("NativeVideoEngine", native_header)
-        self.assertIn("no new feature investment", native_header.lower())
-        self.assertNotIn(
-            "HDR-01 remains an experimental, default-off second engine.",
-            native_md_text,
-            "docs/NATIVE_PLACEBO_ENGINE.md must not frame HDR-01 as an active experimental milestone",
-        )
-
-        # 3. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
+        # 2. Consistent Route A 3-tier playback matrix and freeze notice across docs & site
         mpv_route_a_flags = "--vo=gpu-next --gpu-api=vulkan --gpu-context=waylandvk --hwdec=vulkan"
         for label, text in (
             ("README.md", readme_text),
             ("docs/ARCHITECTURE.md", arch_md_text),
             ("docs/ARCHITECTURE_BOTTOM_LAYER.md", arch_bottom_text),
-            ("docs/NATIVE_PLACEBO_ENGINE.md", native_md_text),
             ("site/public/index.html", index_html),
             ("site/public/architecture.html", arch_html),
         ):

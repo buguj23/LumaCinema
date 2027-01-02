@@ -20,7 +20,6 @@
 namespace luma {
 
 class MpvPlayerController;
-class NativeVulkanContext;
 class PipeWireController;
 class VulkanTelemetry;
 
@@ -55,7 +54,6 @@ struct RhiBootstrapPlan {
 };
 
 struct StartupCliOptions {
-    bool nativeVideoRequested = false;
     bool selfTestMode = false;
     QString dumpJsonPath;
     int selfTestDurationMs = 2000;
@@ -95,8 +93,6 @@ std::jthread maybeAutoStartHub(const QString &hubSockPath);
 
 void configureMainWindowGraphics(QQuickWindow *win,
                                  RhiBootstrapPlan &rhiPlan,
-                                 std::shared_ptr<NativeVulkanContext> &nativeVulkanContext,
-                                 MpvPlayerController &player,
                                  VulkanTelemetry &vulkan);
 
 void installSceneGraphFallbackHandler(QGuiApplication &app,

@@ -1,10 +1,6 @@
 #define GL_GLEXT_PROTOTYPES 1
 #include "display/VideoStageNodePrivate.hpp"
 #include "gpu/VulkanRingInterop.hpp"
-#if LUMA_HAS_NATIVE_PLACEBO
-#include "video/native/NativePlaceboRenderer.hpp"
-#include "video/native/NativeVulkanRing.hpp"
-#endif
 
 #include <mpv/client.h>
 #include <mpv/render.h>
@@ -95,16 +91,6 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
     attachWindowHooks(win);
     QRhi *rhi = win->rhi();
     if (!rhi) {
-#if LUMA_HAS_NATIVE_PLACEBO
-        if (const auto native = m_bridge->nativeBridge()) {
-            const auto snapshot = native->snapshot();
-            if (snapshot.probeEnabled && m_nativeProbeRevision != snapshot.probeRevision) {
-                native->reportSurfaceCapability(snapshot.probeRevision, false, VideoEngineKind::PlaceboOpenGlNative,
-                    QStringLiteral("Native engine requires a usable Qt OpenGL or shared Vulkan RHI"));
-                m_nativeProbeRevision = snapshot.probeRevision;
-            }
-        }
-#endif
         return;
     }
 
@@ -153,20 +139,6 @@ void VideoStageNode::syncAndRender(QQuickWindow *win,
 
     const QSize pxSize(static_cast<int>(std::max<long>(1L, std::lround(logicalSize.width() * dpr))),
                        static_cast<int>(std::max<long>(1L, std::lround(logicalSize.height() * dpr))));
-
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (const auto native = m_bridge->nativeBridge()) {
-        const auto snapshot = native->snapshot();
-        if (snapshot.probeEnabled && (m_nativeProbeRevision != snapshot.probeRevision || m_nativeProbeRhi != rhi))
-            probeNativeSurface(win, native, snapshot);
-        if (m_bridge->probeOnly.load(std::memory_order_acquire)) return;
-        if (snapshot.active) {
-            renderNativeFrame(win, logicalSize, pxSize, post, native, snapshot);
-            return;
-        }
-    }
-    if (m_nativeRenderer) cleanupNativeResources();
-#endif
 
     if (rhi->isDeviceLost()) {
         const QString lostReason = QStringLiteral("Qt QRhi reported device lost");
@@ -301,22 +273,6 @@ void VideoStageNode::onWindowFrameEnded() {
             }
         }
     }
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (m_nativeVulkanRing && m_nativeVulkanRing->ready()) {
-        const auto result = m_nativeVulkanRing->frameEnded();
-        if (!result.ok || result.retryAction == RetryScheduleAction::FallbackRequired) {
-            if (const auto native = m_bridge->nativeBridge())
-                nativeFailure(native, native->snapshot().generation, m_nativeVulkanRing->error());
-        } else if (result.retryAction == RetryScheduleAction::WakeNextFrame) {
-            if (m_bridge->emitter && !m_bridge->updateQueued.exchange(true, std::memory_order_acq_rel))
-                m_bridge->emitter->post([](VideoViewportItem *item) { item->onMpvUpdateRequested(); });
-        } else if (result.retryAction == RetryScheduleAction::BackoffTimer && m_bridge->emitter) {
-            const int delay = result.backoffDelayMs;
-            m_bridge->emitter->post([delay](VideoViewportItem *item) { item->scheduleBackoffRetry(delay); });
-        }
-        return;
-    }
-#endif
     if (m_isVulkan && m_vkRing) {
         const RingFrameEndResult frameRes = m_vkRing->onFrameEnded();
         if (m_vkRing->isDeviceLost() || frameRes.retryAction == RetryScheduleAction::FallbackRequired) {
@@ -368,9 +324,6 @@ void VideoStageNode::captureRingTelemetryBeforeTeardown() {
 
 void VideoStageNode::freeMpvRenderContext() {
     if (!m_renderCtx) return;
-    if (m_bridge && m_bridge->emitter) {
-        m_bridge->emitter->post([](VideoViewportItem *item) { item->notifyMpvContextReady(false); });
-    }
     mpv_render_context_set_update_callback(m_renderCtx, nullptr, nullptr);
     const bool needEglMakeCurrent = (!m_renderCtxIsSw && m_isVulkan && m_vkRing
                                      && !m_vkRing->isDeviceLost());
@@ -546,13 +499,6 @@ bool VideoStageNode::ensureGlRing(const QSize &size) {
 
 bool VideoStageNode::ensureMpvContext() {
     if (m_renderCtx && !m_renderCtxIsSw) {
-        if (m_bridge && m_bridge->mpvContextReadyReconfirmRequested.exchange(false, std::memory_order_acq_rel)
-            && m_bridge->emitter) {
-            m_bridge->emitter->post([](VideoViewportItem *item) {
-                item->notifyRenderReady();
-                item->notifyMpvContextReady(true);
-            });
-        }
         return true;
     }
     if (m_renderCtx && m_renderCtxIsSw) {
@@ -592,11 +538,9 @@ bool VideoStageNode::ensureMpvContext() {
         m_renderCtxIsSw = false;
         m_cbCtx = new CallbackContext{m_bridge};
         mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
-        m_bridge->mpvContextReadyReconfirmRequested.store(false, std::memory_order_release);
         if (m_bridge->emitter) {
             m_bridge->emitter->post([](VideoViewportItem *item) {
                 item->notifyRenderReady();
-                item->notifyMpvContextReady(true);
             });
         }
         return true;
@@ -609,13 +553,6 @@ bool VideoStageNode::ensureMpvContext() {
 
 bool VideoStageNode::ensureMpvSwContext() {
     if (m_renderCtx && m_renderCtxIsSw) {
-        if (m_bridge && m_bridge->mpvContextReadyReconfirmRequested.exchange(false, std::memory_order_acq_rel)
-            && m_bridge->emitter) {
-            m_bridge->emitter->post([](VideoViewportItem *item) {
-                item->notifyRenderReady();
-                item->notifyMpvContextReady(true);
-            });
-        }
         return true;
     }
     if (m_renderCtx && !m_renderCtxIsSw) {
@@ -635,11 +572,9 @@ bool VideoStageNode::ensureMpvSwContext() {
         m_renderCtxIsSw = true;
         m_cbCtx = new CallbackContext{m_bridge};
         mpv_render_context_set_update_callback(m_renderCtx, onMpvRenderUpdate, m_cbCtx);
-        m_bridge->mpvContextReadyReconfirmRequested.store(false, std::memory_order_release);
         if (m_bridge->emitter) {
             m_bridge->emitter->post([](VideoViewportItem *item) {
                 item->notifyRenderReady();
-                item->notifyMpvContextReady(true);
             });
         }
         return true;
@@ -909,14 +844,6 @@ QSGTexture *VideoStageNode::ensureSlotQsgTexture(QQuickWindow *win, int slotIdx,
     quint64 nativeHandle = 0;
     int nativeLayout = 0;
 
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (m_isVulkan && m_nativeVulkanRing) {
-        rhiFmt = QRhiTexture::RGBA16F;
-        nativeHandle = quint64(m_nativeVulkanRing->image(slotIdx));
-        nativeLayout = int(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-        if (!nativeHandle) return nullptr;
-    } else
-#endif
     if (m_isVulkan && m_vkRing) {
         const auto slot = m_vkRing->slotInfo(slotIdx);
         if (slot.index != slotIdx || slot.vkImage == VK_NULL_HANDLE) return nullptr;
@@ -1096,12 +1023,6 @@ void VideoStageNode::publishStats(const QSize &pxSize) {
 }
 
 void VideoStageNode::cleanupGraphicsResources() {
-#if LUMA_HAS_NATIVE_PLACEBO
-    if (const auto native = m_bridge->nativeBridge()) native->invalidateSurfaceCapability();
-    m_nativeProbeRevision = 0;
-    m_nativeProbeRhi = nullptr;
-    cleanupNativeResources();
-#endif
     captureRingTelemetryBeforeTeardown();
     dropQsgTextures();
     freeMpvRenderContext();
